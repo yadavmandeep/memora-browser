@@ -99,7 +99,7 @@ function serializeInlineStyle(decls: Record<string, string>): string {
 const camelToKebab = (s: string) => s.startsWith('--') ? s : s.replace(/[A-Z]/g, m => '-' + m.toLowerCase());
 
 function defaultDisplay(el: MemoraElement): string {
-  const tag = el.tagName;
+  const tag = el.localName;
   if (HIDDEN_TAGS.has(tag)) return 'none';
   if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return 'none';
   if (INLINE_TAGS.has(tag)) return 'inline';
@@ -127,7 +127,7 @@ export function computedStyle(el: MemoraElement): Record<string, any> {
     display,
     visibility,
     opacity: inline['opacity'] || '1',
-    cursor: inline['cursor'] || (el.tagName === 'a' && el.hasAttribute('href') ? 'pointer' : 'auto'),
+    cursor: inline['cursor'] || (el.localName === 'a' && el.hasAttribute('href') ? 'pointer' : 'auto'),
     pointerEvents: inline['pointer-events'] || 'auto',
     position: inline['position'] || 'static',
     transform: inline['transform'] || 'none',
@@ -177,17 +177,17 @@ const FOCUSABLE = new Set(['input', 'textarea', 'select', 'button', 'a', 'iframe
 
 export function isFocusable(el: MemoraElement): boolean {
   if (el.hasAttribute('tabindex') || el.hasAttribute('contenteditable')) return true;
-  if (el.tagName === 'a') return el.hasAttribute('href');
-  return FOCUSABLE.has(el.tagName) && !el.hasAttribute('disabled');
+  if (el.localName === 'a') return el.hasAttribute('href');
+  return FOCUSABLE.has(el.localName) && !el.hasAttribute('disabled');
 }
 
 function textValue(el: MemoraElement): string {
-  if (el.tagName === 'textarea' && !el.hasAttribute('value')) return el.textContent;
+  if (el.localName === 'textarea' && !el.hasAttribute('value')) return el.textContent;
   return el.value;
 }
 
 export function setTextValue(el: MemoraElement, value: string): void {
-  if (el.tagName === 'textarea') {
+  if (el.localName === 'textarea') {
     el.textContent = value;
     el.setAttribute('value', value);
     return;
@@ -223,8 +223,8 @@ export function installPrototypeCompat(): void {
     value(this: MemoraNode, deep?: boolean): MemoraNode {
       if (this instanceof MemoraTextNode) return new MemoraTextNode(this.data);
       if (this instanceof MemoraElement) {
-        const copy = new MemoraElement(this.tagName);
-        for (const [k, v] of this.attributes) copy.attributes.set(k, v);
+        const copy = new MemoraElement(this.localName);
+        for (const [k, v] of this.attributeMap) copy.attributeMap.set(k, v);
         if (deep) for (const c of this.childNodes) copy.appendChild((c as any).cloneNode(true));
         return copy;
       }
@@ -269,10 +269,10 @@ export function installPrototypeCompat(): void {
   define(elProto, 'type', {
     get(this: MemoraElement) {
       const t = (this.getAttribute('type') || '').toLowerCase();
-      if (this.tagName === 'input') return t || 'text';
-      if (this.tagName === 'button') return t === 'reset' || t === 'button' ? t : 'submit';
-      if (this.tagName === 'select') return this.hasAttribute('multiple') ? 'select-multiple' : 'select-one';
-      if (this.tagName === 'textarea') return 'textarea';
+      if (this.localName === 'input') return t || 'text';
+      if (this.localName === 'button') return t === 'reset' || t === 'button' ? t : 'submit';
+      if (this.localName === 'select') return this.hasAttribute('multiple') ? 'select-multiple' : 'select-one';
+      if (this.localName === 'textarea') return 'textarea';
       return t || undefined;
     },
     set(this: MemoraElement, v: string) { this.setAttribute('type', v); },
@@ -313,7 +313,7 @@ export function installPrototypeCompat(): void {
   });
   define(elProto, 'form', {
     get(this: MemoraElement) {
-      for (let cur = this.parentNode; cur && cur.nodeType === 1; cur = cur.parentNode) if (cur.tagName === 'form') return cur;
+      for (let cur = this.parentNode; cur && cur.nodeType === 1; cur = cur.parentNode) if (cur.localName === 'form') return cur;
       return null;
     },
   });
@@ -323,13 +323,13 @@ export function installPrototypeCompat(): void {
       const out: MemoraElement[] = [];
       const id = this.getAttribute('id');
       if (doc && id) for (const l of doc.querySelectorAll('label')) if (l.getAttribute('for') === id) out.push(l);
-      for (let cur = this.parentNode; cur && cur.nodeType === 1; cur = cur.parentNode) if (cur.tagName === 'label' && !out.includes(cur)) out.push(cur);
+      for (let cur = this.parentNode; cur && cur.nodeType === 1; cur = cur.parentNode) if (cur.localName === 'label' && !out.includes(cur)) out.push(cur);
       return out;
     },
   });
   define(elProto, 'control', {
     get(this: MemoraElement) {
-      if (this.tagName !== 'label') return undefined;
+      if (this.localName !== 'label') return undefined;
       const f = this.getAttribute('for');
       const doc = this.ownerDocument;
       if (f && doc) return doc.querySelector(`[id="${f.replace(/"/g, '\\"')}"]`);
@@ -337,11 +337,11 @@ export function installPrototypeCompat(): void {
     },
   });
   define(elProto, 'options', {
-    get(this: MemoraElement) { return this.tagName === 'select' || this.tagName === 'datalist' ? this.querySelectorAll('option') : undefined; },
+    get(this: MemoraElement) { return this.localName === 'select' || this.localName === 'datalist' ? this.querySelectorAll('option') : undefined; },
   });
   define(elProto, 'selectedOptions', {
     get(this: MemoraElement) {
-      if (this.tagName !== 'select') return undefined;
+      if (this.localName !== 'select') return undefined;
       const opts = this.querySelectorAll('option');
       const sel = opts.filter(o => o.hasAttribute('selected'));
       return sel.length || this.hasAttribute('multiple') ? sel : opts.slice(0, 1);
@@ -349,7 +349,7 @@ export function installPrototypeCompat(): void {
   });
   define(elProto, 'selectedIndex', {
     get(this: MemoraElement) {
-      if (this.tagName !== 'select') return undefined;
+      if (this.localName !== 'select') return undefined;
       const opts = this.querySelectorAll('option');
       const i = opts.findIndex(o => o.hasAttribute('selected'));
       return i >= 0 ? i : (opts.length && !this.hasAttribute('multiple') ? 0 : -1);
@@ -416,6 +416,25 @@ export function installPrototypeCompat(): void {
       });
     },
   });
+  // Node.baseURI: the document URL, or its first <base href> resolved against it (documents and elements)
+  define(elProto, 'baseURI', {
+    get(this: MemoraElement) {
+      const doc = this instanceof MemoraDocument ? this : this.ownerDocument;
+      if (!doc) return 'about:blank';
+      const loc = doc.URL;
+      const base = doc.querySelector('base[href]')?.getAttribute('href');
+      if (!base) return loc;
+      try { return new URL(base, loc).href; } catch { return loc; }
+    },
+  });
+  define(elProto, 'httpEquiv', { get(this: MemoraElement) { return this.getAttribute('http-equiv') ?? ''; } });
+  define(elProto, 'currentSrc', {
+    get(this: MemoraElement) {
+      const src = this.getAttribute('src');
+      if (!src) return '';
+      try { return new URL(src, (this.ownerDocument as any)?.baseURI).href; } catch { return src; }
+    },
+  });
   define(elProto, 'checkVisibility', { value(this: MemoraElement) { return isElementRendered(this); } });
   define(elProto, 'getClientRects', {
     value(this: MemoraElement) { return isElementRendered(this) ? [this.getBoundingClientRect()] : []; },
@@ -462,7 +481,9 @@ export function installPrototypeCompat(): void {
   });
   define(docProto, 'hasFocus', { value() { return true; } });
   define(docProto, 'scrollingElement', { get(this: MemoraDocument) { return this.documentElement; } });
-  define(docProto, 'doctype', { get() { return null; } });
+  // The parser drops the DOCTYPE token; HTML documents are served in standards mode almost always
+  define(docProto, 'doctype', { get(this: MemoraDocument) { return { nodeType: 10, name: 'html', nodeName: 'html', publicId: '', systemId: '', ownerDocument: this }; } });
+
   define(docProto, 'visibilityState', { get() { return 'visible'; } });
   define(docProto, 'elementsFromPoint', { value(this: MemoraDocument, x: number, y: number) { return elementsFromPoint(this, x, y); } });
   define(docProto, 'elementFromPoint', { value(this: MemoraDocument, x: number, y: number) { return elementsFromPoint(this, x, y)[0] ?? null; } });
@@ -507,7 +528,7 @@ export function installSandboxCompat(page: MemoraPage): void {
   installedGlobals.add(g);
 
   const isObj = (o: any) => o !== null && typeof o === 'object';
-  const tagTest = (...tags: string[]) => (o: any) => isObj(o) && o.nodeType === 1 && tags.includes(o.tagName);
+  const tagTest = (...tags: string[]) => (o: any) => isObj(o) && o.nodeType === 1 && tags.includes(o.localName);
   const klass = (name: string, test: (o: any) => boolean, statics: Record<string, any> = {}) => {
     if (name in g) return;
     const C = ({ [name]: class {} } as any)[name];
@@ -548,6 +569,34 @@ export function installSandboxCompat(page: MemoraPage): void {
   klass('HTMLSlotElement', tagTest('slot'));
   klass('HTMLBodyElement', tagTest('body'));
   klass('HTMLHtmlElement', tagTest('html'));
+  // XMLSerializer (Playwright's page.content() serializes document.doctype with it)
+  if (!('XMLSerializer' in g)) {
+    g.XMLSerializer = class XMLSerializer {
+      serializeToString(node: any): string {
+        if (!node || typeof node !== 'object') throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'.");
+        if (node.nodeType === 10) {
+          const ids = node.publicId ? ` PUBLIC "${node.publicId}"${node.systemId ? ` "${node.systemId}"` : ''}` : node.systemId ? ` SYSTEM "${node.systemId}"` : '';
+          return `<!DOCTYPE ${node.name}${ids}>`;
+        }
+        if (node instanceof MemoraDocument) return `<!DOCTYPE html>${node.innerHTML}`;
+        if (node instanceof MemoraElement) return node.outerHTML;
+        if (node instanceof MemoraTextNode) return String(node.data).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        return '';
+      }
+    };
+  }
+  // CSSOM classes: tools patch their prototypes (Playwright's trace snapshotter); Memora has no CSSOM objects
+  klass('StyleSheet', () => false);
+  klass('CSSStyleSheet', () => false);
+  klass('CSSRule', () => false);
+  klass('CSSGroupingRule', () => false);
+  // Node.prototype accessors as in browsers: code that grabs the native getters
+  // (Object.getOwnPropertyDescriptor(Node.prototype, 'firstChild').get.call(node)) works on Memora nodes
+  for (const prop of ['firstChild', 'lastChild', 'nextSibling', 'previousSibling', 'parentNode', 'childNodes', 'nodeName', 'nodeType', 'textContent', 'ownerDocument']) {
+    if (!Object.getOwnPropertyDescriptor(g.Node.prototype, prop)) {
+      Object.defineProperty(g.Node.prototype, prop, { get(this: any) { return this[prop]; }, configurable: true, enumerable: true });
+    }
+  }
 
   // Events are created inside the page realm so page code sees ordinary objects
   page.sandbox.evaluateRaw(`(() => {

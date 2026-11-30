@@ -1,4 +1,4 @@
-import { fetch as undiciFetch } from './undici.js';
+import { fetch as undiciFetch, undiciFull } from './undici.js';
 import { getStealthHeaders } from '../stealth/fingerprint.js';
 import { NetworkOptions } from '../types/index.js';
 import { DispatcherPool } from './proxy.js';
@@ -16,7 +16,8 @@ export interface FetchResponse {
 
 export interface RequestOptions {
   method?: string;
-  body?: string;
+  // Binary bodies (multipart uploads) as bytes
+  body?: string | Uint8Array;
   headers?: Record<string, string>;
   timeoutMs?: number;
   // Subresource request (script, ...): fetch-style headers instead of navigation headers
@@ -36,7 +37,7 @@ export interface InterceptedRequest {
   networkId?: string;
 }
 export type InterceptDecision =
-  | { action: 'continue'; url?: string; method?: string; headers?: Record<string, string>; body?: string }
+  | { action: 'continue'; url?: string; method?: string; headers?: Record<string, string>; body?: string | Uint8Array }
   | { action: 'fulfill'; status: number; headers: Record<string, string>; body: string }
   | { action: 'fail'; reason: string };
 export interface RequestInterceptor {
@@ -171,7 +172,9 @@ export class NetworkFetcher {
         if (body === undefined) delete headers['Content-Type'];
 
         if (this.interceptor && hop === 0) {
-          intercepted = { url: currentUrl, method, headers: { ...headers }, body, resourceType: opts.resource ? 'Script' : 'Document' };
+          // CDP postData is a string: bytes as latin1 keep offsets 1:1
+          const postData = body === undefined || typeof body === 'string' ? body : Buffer.from(body).toString('latin1');
+          intercepted = { url: currentUrl, method, headers: { ...headers }, body: postData, resourceType: opts.resource ? 'Script' : 'Document' };
           const d = await this.interceptor.intercept(intercepted);
           if (d.action === 'fail') throw new Error(`net::ERR_${d.reason.replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase()}`);
           if (d.action === 'fulfill') {
@@ -187,7 +190,7 @@ export class NetworkFetcher {
             for (const k of Object.keys(headers)) delete headers[k];
             Object.assign(headers, d.headers);
           }
-          if (d.body !== undefined) body = d.body;
+          if (d.body !== undefined && d.body !== intercepted.body) body = d.body;
         }
 
         const resp = await undiciFetch(currentUrl, {
@@ -256,6 +259,33 @@ export class NetworkFetcher {
     return this.request(url, { method: 'GET', headers, timeoutMs: opts.timeoutMs, resource: true });
   }
 
+  // Firewall domain rules for a subresource fetched outside this fetcher (screenshot renderer)
+  public isAllowedSubresource(url: string): boolean {
+    try {
+      this.pool.domains?.assertAllowed(url, { navigation: false });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // WebSocket opened by page JS: firewall domain rules, challenge cooldown, proxy, and the handshake
+  // headers a browser sends (User-Agent, Origin of the page, cookies for the socket's URL)
+  public openWebSocket(url: string, protocols: string[], pageUrl: string): any {
+    const httpUrl = url.replace(/^ws/i, 'http');
+    this.pool.domains?.assertAllowed(httpUrl, { navigation: false });
+    this.pool.cooldown.assertClear(httpUrl);
+    const headers: Record<string, string> = { 'User-Agent': this.baseHeaders(false, httpUrl)['User-Agent'] };
+    try {
+      const origin = new URL(pageUrl).origin;
+      if (origin && origin !== 'null') headers['Origin'] = origin;
+    } catch {}
+    const cookie = this.getCookieHeader(url);
+    if (cookie) headers['Cookie'] = cookie;
+    const { WebSocket } = undiciFull();
+    return new WebSocket(url, { protocols, headers, dispatcher: this.pool.forUrl(httpUrl) } as any);
+  }
+
   // fetch() exposed to page scripts: same proxy, cookies and headers as navigations
   public async pageFetch(input: any, init: any = {}, baseUrl?: string): Promise<any> {
     const rawUrl = typeof input === 'string' || input instanceof URL ? String(input) : input?.url;
@@ -272,13 +302,25 @@ export class NetworkFetcher {
     }
     let fetchUrl = target;
     let fetchInit: any = { ...init, headers };
+    // Bodies built by page JS (FormData, Blob/File, URLSearchParams) come from Node's built-in fetch
+    // classes, which the undici package does not recognise: encode them to bytes here, with the
+    // Content-Type (multipart boundary) the encoder picked unless the page set its own.
+    const pageBody = init.body;
+    if (pageBody != null && typeof pageBody !== 'string' && !(pageBody instanceof Uint8Array) && !(pageBody instanceof ArrayBuffer)
+      && (typeof FormData !== 'undefined' && pageBody instanceof FormData || pageBody instanceof Blob || pageBody instanceof URLSearchParams)) {
+      const encoded = new Request('http://localhost/', { method: 'POST', body: pageBody });
+      fetchInit.body = new Uint8Array(await encoded.arrayBuffer());
+      const ct = encoded.headers.get('content-type');
+      if (ct && !Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) headers['Content-Type'] = ct;
+    }
     let intercepted: InterceptedRequest | undefined;
     if (this.interceptor) {
+      const b = fetchInit.body;
       intercepted = {
         url: target,
         method: String(init.method || 'GET').toUpperCase(),
         headers: { ...headers },
-        body: typeof init.body === 'string' ? init.body : undefined,
+        body: typeof b === 'string' ? b : b instanceof Uint8Array ? Buffer.from(b).toString('latin1') : undefined,
         resourceType: 'Fetch',
       };
       const d = await this.interceptor.intercept(intercepted);

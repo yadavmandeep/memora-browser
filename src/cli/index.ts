@@ -233,7 +233,10 @@ async function runServer(options: any): Promise<void> {
       confirmTimeoutSec = Number(options.confirmTimeout);
       if (!Number.isInteger(confirmTimeoutSec) || confirmTimeoutSec < 5) fail(`Invalid --confirm-timeout "${options.confirmTimeout}": expected whole seconds >= 5`);
     }
-    const mcp = new MCPServer(network, options.engine || 'auto', { handoffTimeoutSec, confirmTimeoutSec, firewall: firewall ?? undefined });
+    const mcp = new MCPServer(network, options.engine || 'auto', {
+      handoffTimeoutSec, confirmTimeoutSec, firewall: firewall ?? undefined,
+      record: options.record, chromeRetry: !!options.chromeRetry,
+    });
     mcp.start();
     return;
   }
@@ -412,6 +415,8 @@ addFirewallOptions(addServerOptions(program
   .option('--eval <url>', 'Fetch a URL, distill semantic snapshot, and output to console')
   .option('--mcp', 'Run as Model Context Protocol (MCP) server over stdio for Cursor, Claude, Antigravity')
   .option('--handoff-timeout <sec>', 'MCP: seconds a person gets to complete a CAPTCHA/bot check in the memora_handoff window (default: 300)')
+  .option('--record [name]', 'MCP: Flight Recorder — trace every action to .orbis/traces/ (failed actions keep an HTML+CSS page snapshot)')
+  .option('--chrome-retry', 'MCP (native engine): retry a failed action once in headless Chrome and report whether it works there')
   .action(runServer);
 
 // Server command: `orbis serve --protocol webdriver`
@@ -957,7 +962,7 @@ program
 program
   .command('replay [traceFile]')
   .description('Open and replay an agent flight recording (.html) in your local browser')
-  .action((traceFile?: string) => {
+  .action(async (traceFile?: string) => {
     let targetHtml = traceFile;
     if (!targetHtml) {
       const traceDir = path.join(process.cwd(), '.orbis', 'traces');
@@ -984,10 +989,11 @@ program
       : process.platform === 'darwin'
       ? `open "${absPath}"`
       : `xdg-open "${absPath}"`;
-    try {
-      const { exec } = require('node:child_process');
-      exec(cmd);
-    } catch {}
+    // ESM build: `require` does not exist here (it used to throw and the browser never opened)
+    const { exec } = await import('node:child_process');
+    exec(cmd, (err) => {
+      if (err) console.error(`Could not open a browser (${err.message}). Open the file:// path above manually.`);
+    });
   });
 
 // 8. Import cookies command: `orbis import-cookies <filePath>`
@@ -996,9 +1002,9 @@ program
   .option('--url <targetUrl>', 'Target URL for domain cookies', 'https://example.com')
   .option('--profile <name>', 'Save directly to encrypted vault profile name')
   .description('Import Netscape or JSON cookies from host browser into Orbis')
-  .action((filePath: string, opts: any) => {
-    const { SessionImporter } = require('../vault/importer.js');
-    const { SessionVault } = require('../vault/index.js');
+  .action(async (filePath: string, opts: any) => {
+    const { SessionImporter } = await import('../vault/importer.js');
+    const { SessionVault } = await import('../vault/index.js');
     try {
       const session = SessionImporter.importFromFile(filePath, opts.url);
       console.log(`✓ Successfully imported ${session.cookieList?.length || Object.keys(session.cookies).length} cookies for ${session.url}`);

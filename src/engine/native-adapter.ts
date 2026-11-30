@@ -11,11 +11,15 @@ import {
 } from '../types/index.js';
 import { MarkdownOptions } from '../distiller/markdown.js';
 import type { ChallengeSignal } from '../challenge/detector.js';
+import { FlightRecorder, FlightSession, FlightDomSnapshot, FlightRetry } from '../recorder/index.js';
+import type { ActFailureHook } from './chrome-retry.js';
 
 export class NativeEngineAdapter {
   public browser: MemoraBrowser;
   public page: MemoraPage;
   private actionSelectorMap: Map<string, string> = new Map();
+  private recorder: FlightRecorder | null = null;
+  private failureHook: ActFailureHook | null = null;
 
   constructor(network: NetworkOptions = {}) {
     this.browser = new MemoraBrowser({ stealth: true, network });
@@ -28,6 +32,9 @@ export class NativeEngineAdapter {
     this.actionSelectorMap.clear();
     for (const act of snap.actions) {
       this.actionSelectorMap.set(act.actionId, act.selector);
+    }
+    if (this.recorder?.active) {
+      this.recorder.recordStep({ url: this.page.url, title: this.page.title(), ...this.traceView() });
     }
     return res;
   }
@@ -69,17 +76,98 @@ export class NativeEngineAdapter {
   }
 
   public async act(target: string, type: 'click' | 'type', text?: string): Promise<{ success: boolean; url: string; title: string }> {
-    if (type === 'type') {
-      const ok = this.page.type(target, text || '');
-      if (!ok) throw new Error(`Could not type into element "${target}"`);
-    } else {
-      await this.page.activate(target);
+    // Traces are files people share: never write what was typed into a password field
+    const traced = this.recorder?.active && type === 'type' && text && (await this.describeTarget(target))?.type?.toLowerCase() === 'password'
+      ? '••••••••'
+      : text;
+    try {
+      if (type === 'type') {
+        const ok = this.page.type(target, text || '');
+        if (!ok) throw new Error(`Could not type into element "${target}"`);
+      } else {
+        await this.page.activate(target);
+      }
+    } catch (err: any) {
+      const error = String(err?.message || err);
+      // Nothing extra runs on the failure path unless recording or a retry hook was asked for
+      if (!this.recorder?.active && !this.failureHook) throw err;
+      const url = this.page.url;
+      const title = this.page.title();
+      const domSnapshot = this.recorder?.active ? await this.captureDomSnapshot().catch(() => undefined) : undefined;
+      const retry = await this.runFailureHook(target, type, text, error);
+      if (this.recorder?.active) this.recorder.recordFailure({ url, title, action: { type, target, value: traced }, error, domSnapshot, retry, ...this.traceView() });
+      if (retry?.success) {
+        // Diagnosis only: the native page did not change, so report the failure, with the hint
+        throw new Error(`${error} [Chrome retry: the same action succeeded in Chrome — likely a Memora engine gap. Use --engine chrome for this page.]`);
+      }
+      throw err;
+    }
+    if (this.recorder?.active) {
+      this.recorder.recordStep({ url: this.page.url, title: this.page.title(), action: { type, target, value: traced, success: true }, ...this.traceView() });
     }
     return {
       success: true,
       url: this.page.url,
       title: this.page.title()
     };
+  }
+
+  private async runFailureHook(target: string, type: 'click' | 'type', text: string | undefined, error: string): Promise<FlightRetry | undefined> {
+    if (!this.failureHook) return undefined;
+    const t0 = Date.now();
+    try {
+      const out = await this.failureHook({
+        target,
+        selector: (target.startsWith('@') ? this.actionSelectorMap.get(target) : undefined) || target,
+        type,
+        text,
+        error,
+        url: this.page.url,
+        cookies: this.page.fetcher.cookieJar.list(),
+      });
+      if (!out) return undefined;
+      return { engine: 'chrome', success: out.success, error: out.error, durationMs: Date.now() - t0 };
+    } catch (e: any) {
+      return { engine: 'chrome', success: false, error: String(e?.message || e), durationMs: Date.now() - t0 };
+    }
+  }
+
+  // Self-contained HTML+CSS copy of the current page (see MemoraPage.captureDomSnapshot)
+  public async captureDomSnapshot(): Promise<FlightDomSnapshot> {
+    return this.page.captureDomSnapshot();
+  }
+
+  // Action map of the current page for the Flight Recorder (does not move the diff() baseline)
+  private traceView(): { actionMapText?: string } {
+    try {
+      return { actionMapText: this.page.peekSemanticSnapshot({ maxActions: 50, compactSelectors: true }).actionMapText };
+    } catch {
+      return {};
+    }
+  }
+
+  // memora_screenshot on the native engine: the page rendered by the installed Chrome/Edge
+  public async screenshot(options: { format?: 'png' | 'jpeg'; quality?: number } = {}): Promise<Buffer> {
+    return this.page.screenshot(options);
+  }
+
+  // Called on every failed act() (after the snapshot): e.g. createChromeRetryHook() to retry in real Chrome
+  public setFailureHook(hook: ActFailureHook | null): void {
+    this.failureHook = hook;
+  }
+
+  public enableRecording(name?: string, options: { traceDir?: string } = {}): FlightSession {
+    if (options.traceDir) this.recorder = new FlightRecorder({ traceDir: options.traceDir });
+    this.recorder ??= new FlightRecorder();
+    return this.recorder.startSession(this.page.url || 'about:blank', name);
+  }
+
+  public stopRecording(): FlightSession | null {
+    return this.recorder?.active ? this.recorder.endSession() : null;
+  }
+
+  public getFlightRecorder(): FlightRecorder {
+    return (this.recorder ??= new FlightRecorder());
   }
 
   // Tag, type attribute and form membership of an action target (firewall: is this click a form submit?)
@@ -92,7 +180,7 @@ export class NativeEngineAdapter {
       return null;
     }
     if (!el) return null;
-    return { tag: el.tagName.toLowerCase(), type: el.getAttribute('type'), inForm: !!this.page.formOwner(el) };
+    return { tag: el.localName.toLowerCase(), type: el.getAttribute('type'), inForm: !!this.page.formOwner(el) };
   }
 
   public async inspect(): Promise<SemanticPageSnapshot> {
@@ -247,7 +335,7 @@ function toPlainValue(val: any, depth = 0, seen: WeakSet<object> = new WeakSet()
   if (typeof val.nodeType === 'number' && typeof val.nodeName === 'string') {
     if (val.nodeType === 1) {
       const id = val.getAttribute?.('id');
-      return `<${String(val.tagName).toLowerCase()}${id ? `#${id}` : ''}>`;
+      return `<${String(val.localName).toLowerCase()}${id ? `#${id}` : ''}>`;
     }
     return `[${val.nodeName}]`;
   }

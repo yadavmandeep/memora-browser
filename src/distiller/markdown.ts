@@ -48,7 +48,7 @@ export function renderInline(node: MemoraNode, options?: MarkdownOptions): strin
   }
 
   if (node instanceof MemoraElement) {
-    const tag = node.tagName.toLowerCase();
+    const tag = node.localName.toLowerCase();
     if (NON_RENDERABLE_TAGS.has(tag)) return '';
     if (options?.filterHidden !== false && isElementHidden(node)) return '';
     if (isElementExcluded(node, options?.excludeSelectors)) return '';
@@ -140,7 +140,7 @@ export function convertToMarkdown(doc: MemoraDocument, options: MarkdownOptions 
     }
 
     if (node instanceof MemoraElement) {
-      const tag = node.tagName.toLowerCase();
+      const tag = node.localName.toLowerCase();
 
       if (NON_RENDERABLE_TAGS.has(tag)) return;
       if (options.filterHidden !== false && isElementHidden(node)) return;
@@ -196,7 +196,7 @@ export function convertToMarkdown(doc: MemoraDocument, options: MarkdownOptions 
         lines.push('');
         let itemIndex = 1;
         for (const child of node.childNodes) {
-          if (child instanceof MemoraElement && child.tagName.toLowerCase() === 'li') {
+          if (child instanceof MemoraElement && child.localName.toLowerCase() === 'li') {
             const indent = '  '.repeat(listLevel);
             const prefix = tag === 'ol' ? `${itemIndex++}. ` : '- ';
             const itemText = renderInlineChildren(child, options).trim();
@@ -282,7 +282,7 @@ function renderMarkdownTable(table: MemoraElement, options?: MarkdownOptions): s
   for (const tr of trElements) {
     const cells: string[] = [];
     for (const cell of tr.childNodes) {
-      if (cell instanceof MemoraElement && (cell.tagName === 'td' || cell.tagName === 'th')) {
+      if (cell instanceof MemoraElement && (cell.localName === 'td' || cell.localName === 'th')) {
         const cellText = renderInlineChildren(cell, options).trim() || '-';
         cells.push(cellText);
       }

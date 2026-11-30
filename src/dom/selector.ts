@@ -7,7 +7,7 @@ export type Adapter<Node, ElementNode extends Node> = NonNullable<Options<Node, 
 // Custom adapter connecting css-select to Memora's ultra-fast DOM
 export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
   isTag(node: MemoraNode): node is MemoraElement {
-    return node instanceof MemoraElement && !node.tagName.startsWith('#');
+    return node instanceof MemoraElement && !node.localName.startsWith('#');
   },
 
   getAttributeValue(elem: MemoraElement, name: string): string | undefined {
@@ -19,7 +19,7 @@ export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
   },
 
   getName(elem: MemoraElement): string {
-    return elem.tagName.toLowerCase();
+    return elem.localName.toLowerCase();
   },
 
   getParent(node: MemoraElement): MemoraNode | null {
@@ -36,7 +36,7 @@ export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
     const idx = siblings.indexOf(node);
     for (let i = idx - 1; i >= 0; i--) {
       const sibling = siblings[i];
-      if (sibling instanceof MemoraElement && !sibling.tagName.startsWith('#')) {
+      if (sibling instanceof MemoraElement && !sibling.localName.startsWith('#')) {
         return sibling;
       }
     }
@@ -68,7 +68,7 @@ export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
   },
 
   existsOne(test: (elem: MemoraElement) => boolean, elems: MemoraNode[]): boolean {
-    return elems.some(elem => (elem instanceof MemoraElement && !elem.tagName.startsWith('#') && test(elem)) || 
+    return elems.some(elem => (elem instanceof MemoraElement && !elem.localName.startsWith('#') && test(elem)) || 
       this.existsOne(test, elem.childNodes));
   },
 
@@ -76,7 +76,7 @@ export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
     const result: MemoraElement[] = [];
     const walk = (items: MemoraNode[]) => {
       for (const item of items) {
-        if (item instanceof MemoraElement && !item.tagName.startsWith('#')) {
+        if (item instanceof MemoraElement && !item.localName.startsWith('#')) {
           if (test(item)) {
             result.push(item);
           }
@@ -90,7 +90,7 @@ export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
 
   findOne(test: (elem: MemoraElement) => boolean, nodes: MemoraNode[]): MemoraElement | null {
     for (const item of nodes) {
-      if (item instanceof MemoraElement && !item.tagName.startsWith('#')) {
+      if (item instanceof MemoraElement && !item.localName.startsWith('#')) {
         if (test(item)) return item;
         const sub = this.findOne(test, item.childNodes);
         if (sub) return sub;

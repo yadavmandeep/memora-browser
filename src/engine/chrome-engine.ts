@@ -1,7 +1,8 @@
 import { SelfHealingLocator } from '../dom/healing.js';
 import { AgentBlackboard } from '../memory/index.js';
 import { SessionImporter } from '../vault/importer.js';
-import { FlightRecorder, FlightSession } from '../recorder/index.js';
+import { FlightRecorder, FlightSession, FlightDomSnapshot, buildDomSnapshot, SnapshotStylesheet } from '../recorder/index.js';
+import type { StoredCookie } from '../network/cookie-jar.js';
 import { PIIMasker } from '../firewall/pii/index.js';
 import fs from 'node:fs';
 import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'playwright-core';
@@ -279,7 +280,25 @@ export class ChromeEngine {
 
     await this.detectOn(page, resp);
     const status = resp ? resp.status() : 200;
+    if (this.recorder?.active) {
+      this.recorder.recordStep({ url: page.url(), title: await page.title().catch(() => ''), ...(await this.traceView(page)) });
+    }
     return { status, url: page.url() };
+  }
+
+  // Action map of the current page for the Flight Recorder (PII-masked when masking is on)
+  private async traceView(page: Page): Promise<{ actionMapText?: string }> {
+    try {
+      const snap = extractSemanticSnapshot(parseHTML(await page.content()), page.url(), { maxActions: 50, compactSelectors: true });
+      return { actionMapText: this.maskPII ? this.piiMasker.mask(snap.actionMapText).text : snap.actionMapText };
+    } catch {
+      return {};
+    }
+  }
+
+  // Typed values go to disk in traces: masked like the agent sees them when PII masking is on
+  private traceValue(text?: string): string | undefined {
+    return this.maskPII && text ? this.piiMasker.mask(text).text : text;
   }
 
   // Firewall domain rules and --obey-robots for every request of a page. Uses the CDP Fetch domain rather
@@ -540,6 +559,21 @@ export class ChromeEngine {
     }, { loc: session.localStorage, sess: session.sessionStorage });
   }
 
+  // Full-fidelity cookie import (domain, path, flags, expiry) from a Memora cookie jar
+  public async addCookies(list: StoredCookie[]): Promise<void> {
+    const page = await this.ensurePage();
+    const cookies = list.filter(c => c.domain).map(c => ({
+      name: c.name,
+      value: c.value,
+      domain: c.hostOnly ? c.domain : `.${c.domain.replace(/^\./, '')}`,
+      path: c.path || '/',
+      secure: c.secure,
+      httpOnly: c.httpOnly,
+      ...(c.expires ? { expires: Math.floor(c.expires / 1000) } : {}),
+    }));
+    if (cookies.length) await page.context().addCookies(cookies);
+  }
+
   public async saveSession(filePath: string): Promise<void> {
     const data = await this.dumpSession();
     saveSessionToFile(filePath, data);
@@ -615,6 +649,68 @@ export class ChromeEngine {
       selector = mapped;
     }
 
+    // Traces are files people share: never write what was typed into a password field
+    let traced = this.traceValue(text);
+    if (this.recorder?.active && type === 'type' && text) {
+      const fieldType = await page.$eval(selector, (e: any) => String(e.type || '')).catch(() => '');
+      if (fieldType.toLowerCase() === 'password') traced = '••••••••';
+    }
+
+    try {
+      await this.performAct(page, target, selector, type, text);
+    } catch (err: any) {
+      if (this.recorder && this.recorder.active) {
+        this.recorder.recordFailure({
+          url: page.url(),
+          title: await page.title().catch(() => ''),
+          action: { type, target, value: traced },
+          error: String(err?.message || err),
+          domSnapshot: await this.captureDomSnapshot().catch(() => undefined),
+          ...(await this.traceView(page)),
+        });
+      }
+      throw err;
+    }
+
+    // Give time for any navigation or state transition
+    await page.waitForTimeout(600);
+
+    if (this.recorder && this.recorder.active) {
+      this.recorder.recordStep({
+        url: page.url(),
+        title: await page.title().catch(() => ''),
+        action: { type, target, value: traced, success: true },
+        ...(await this.traceView(page)),
+      });
+    }
+
+    return {
+      success: true,
+      url: page.url(),
+      title: await page.title()
+    };
+  }
+
+  // Self-contained HTML+CSS copy of the current page (CSSOM, so JS-injected rules are included)
+  public async captureDomSnapshot(): Promise<FlightDomSnapshot> {
+    const page = await this.ensurePage();
+    const html = await page.content();
+    const stylesheets: SnapshotStylesheet[] = await page.evaluate(() => {
+      const out: Array<{ href: string | null; css: string }> = [];
+      for (const sheet of Array.from(document.styleSheets)) {
+        const owner = sheet.ownerNode as Element | null;
+        // <style> elements are already in the HTML; only linked sheets and constructed CSSOM need inlining
+        if (owner && owner.tagName === 'STYLE') continue;
+        try {
+          out.push({ href: sheet.href, css: Array.from(sheet.cssRules).map(r => r.cssText).join(String.fromCharCode(10)) });
+        } catch { /* cross-origin sheet: keep the <link>, <base href> lets it load in the replay */ }
+      }
+      return out;
+    }).catch(() => []);
+    return buildDomSnapshot({ html, url: page.url(), stylesheets });
+  }
+
+  private async performAct(page: Page, target: string, selector: string, type: 'click' | 'type', text?: string): Promise<void> {
     try {
       if (type === 'type') {
         await page.fill(selector, text || '', { timeout: 2500 });
@@ -640,23 +736,6 @@ export class ChromeEngine {
         throw err;
       }
     }
-
-    // Give time for any navigation or state transition
-    await page.waitForTimeout(600);
-
-    if (this.recorder && this.recorder.active) {
-      this.recorder.recordStep({
-        url: page.url(),
-        title: await page.title().catch(() => ''),
-        action: { type, target, value: text, success: true }
-      });
-    }
-
-    return {
-      success: true,
-      url: page.url(),
-      title: await page.title()
-    };
   }
 
   public async inspect(): Promise<SemanticPageSnapshot> {
@@ -923,7 +1002,8 @@ export class ChromeEngine {
     return true;
   }
 
-  public enableRecording(name?: string): FlightSession {
+  public enableRecording(name?: string, options: { traceDir?: string } = {}): FlightSession {
+    if (options.traceDir) this.recorder = new FlightRecorder({ traceDir: options.traceDir });
     if (!this.recorder) {
       this.recorder = new FlightRecorder();
     }

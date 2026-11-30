@@ -53,7 +53,7 @@ export function accessibleName(el: MemoraElement, doc: MemoraDocument): string {
   }
   let p: MemoraNode | null = el.parentNode;
   while (p && p instanceof MemoraElement) {
-    if (p.tagName.toLowerCase() === 'label') return p.textContent.trim();
+    if (p.localName.toLowerCase() === 'label') return p.textContent.trim();
     p = p.parentNode;
   }
   return (el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('placeholder') || el.getAttribute('value') || el.textContent || '').trim();
@@ -232,7 +232,7 @@ export class TextLocatorStrategy implements LocatorStrategy {
 
     // 1. Prioritize interactive elements (button, a, input, select)
     const interactive = allElements.filter(
-      e => ['button', 'a', 'input', 'select'].includes(e.tagName.toLowerCase()) || e.getAttribute('role') === 'button'
+      e => ['button', 'a', 'input', 'select'].includes(e.localName.toLowerCase()) || e.getAttribute('role') === 'button'
     );
     const interMatch = interactive.find(
       e => (e.textContent || e.getAttribute('value') || '').trim().toLowerCase() === textQuery

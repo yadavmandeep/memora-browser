@@ -2,6 +2,7 @@ import { SessionVault } from '../vault/index.js';
 import readline from 'node:readline';
 import { ChromeEngine, findSystemChrome } from '../engine/chrome-engine.js';
 import { NativeEngineAdapter } from '../engine/native-adapter.js';
+import { createChromeRetryHook, type ActFailureHook } from '../engine/chrome-retry.js';
 import { NetworkOptions } from '../types/index.js';
 import { ChallengeSignal, formatChallenge } from '../challenge/detector.js';
 import { ChallengeDetectedError } from '../challenge/errors.js';
@@ -38,6 +39,10 @@ export interface IMemoraEngine {
   saveSession(filePath: string): Promise<void>;
   loadSession(filePath: string): Promise<void>;
   close(): Promise<void>;
+  // Flight Recorder (both engines); failure hook (native engine only)
+  enableRecording?(name?: string): unknown;
+  stopRecording?(): { id: string } | null;
+  setFailureHook?(hook: ActFailureHook | null): void;
   getChallenge?(): { signal: ChallengeSignal | null; cooldownSec: number };
   describeTarget?(target: string): Promise<{ tag: string; type: string | null; inForm: boolean } | null>;
 }
@@ -57,6 +62,11 @@ export interface MCPServerOptions {
   confirmTimeoutSec?: number;
   // Test seam: where JSON-RPC lines are written (default: stdout)
   write?: (line: string) => void;
+  // Flight Recorder: trace every memora_act (failures with an HTML+CSS snapshot) to .orbis/traces/.
+  // true or a session name. Saved on shutdown; failures are saved as they happen.
+  record?: boolean | string;
+  // Native engine: retry a failed memora_act once in headless Chrome and report whether it worked there
+  chromeRetry?: boolean;
 }
 
 // Handshake-based ("legacy") MCP revisions this server speaks, newest first
@@ -118,6 +128,13 @@ export class MCPServer {
         this.engine = new NativeEngineAdapter(network);
       }
     }
+
+    if (options.chromeRetry && this.engine instanceof NativeEngineAdapter) {
+      this.engine.setFailureHook(createChromeRetryHook(network));
+    }
+    if (options.record) {
+      this.engine.enableRecording?.(typeof options.record === 'string' ? options.record : undefined);
+    }
   }
 
   public start(): void {
@@ -129,6 +146,11 @@ export class MCPServer {
 
     rl.on('line', (line) => {
       this.receive(line);
+    });
+    // Client closed the pipe: once queued tool calls finish, write the trace (exit stays as before)
+    rl.on('close', async () => {
+      await this.toolQueue.catch(() => {});
+      this.finishRecording();
     });
 
     // Don't crash on pipe close
@@ -146,7 +168,16 @@ export class MCPServer {
     for (const resolve of this.pending.values()) resolve({ error: { message: 'server closing' } });
     this.pending.clear();
     await this.handoff.close();
+    this.finishRecording();
     await this.engine.close();
+  }
+
+  private finishRecording(): void {
+    try {
+      const trace = this.engine.stopRecording?.();
+      if (trace) process.stderr.write(`[Flight Recorder] Trace saved: .orbis/traces/${trace.id}.html
+`);
+    } catch { /* never block shutdown on a trace write */ }
   }
 
   private send(obj: any): void {
@@ -1080,7 +1111,7 @@ ${snapshot.actionMapText}`;
           return `data:${mime};base64,${buf.toString('base64')}`;
         }
 
-        throw new Error('Screenshot is only supported when running with Chrome Engine.');
+        throw new Error('Screenshots are not supported by this engine.');
       }
 
       case 'memora_vault': {

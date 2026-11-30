@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { FlightSession, FlightStep, FlightAction, FlightDiffSummary } from './types.js';
+import { FlightSession, FlightStep, FlightAction, FlightDiffSummary, FlightDomSnapshot, FlightRetry } from './types.js';
 import { generateReplayHtml } from './html-template.js';
 
 export class FlightRecorder {
@@ -33,6 +33,8 @@ export class FlightRecorder {
     markdownPreview?: string;
     diffSummary?: FlightDiffSummary;
     consoleLogs?: Array<{ type: string; text: string }>;
+    domSnapshot?: FlightDomSnapshot;
+    retry?: FlightRetry;
   }): FlightStep {
     if (!this.currentSession) {
       this.startSession(details.url);
@@ -52,10 +54,37 @@ export class FlightRecorder {
       actionMapText: details.actionMapText,
       markdownPreview: details.markdownPreview,
       diffSummary: details.diffSummary,
-      consoleLogs: details.consoleLogs
+      consoleLogs: details.consoleLogs,
+      domSnapshot: details.domSnapshot,
+      retry: details.retry
     };
 
     this.currentSession!.steps.push(step);
+    return step;
+  }
+
+  // A failed action: recorded with success=false and its error, plus the page snapshot taken at the
+  // failure. Saved right away so the evidence survives a crash of the agent or the process.
+  public recordFailure(details: {
+    url: string;
+    title: string;
+    action: Omit<FlightAction, 'success' | 'error'>;
+    error: string;
+    domSnapshot?: FlightDomSnapshot;
+    retry?: FlightRetry;
+    actionMapText?: string;
+    consoleLogs?: Array<{ type: string; text: string }>;
+  }): FlightStep {
+    const step = this.recordStep({
+      url: details.url,
+      title: details.title,
+      action: { ...details.action, success: false, error: details.error },
+      actionMapText: details.actionMapText,
+      consoleLogs: details.consoleLogs,
+      domSnapshot: details.domSnapshot,
+      retry: details.retry,
+    });
+    try { this.save(); } catch { /* tracing must never turn a page error into a disk error */ }
     return step;
   }
 

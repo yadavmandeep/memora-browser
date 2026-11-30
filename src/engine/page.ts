@@ -30,11 +30,15 @@ import { DispatcherPool } from '../network/proxy.js';
 import { LocatorEngine, defaultLocatorEngine } from '../dom/locators.js';
 import { detectChallenge, ChallengeSignal } from '../challenge/detector.js';
 import { ChallengeDetectedError } from '../challenge/errors.js';
+import { toFiles, InputFiles } from './files.js';
+import { collectFormData } from '../dom/form-data.js';
+import { buildDomSnapshot, linkedStylesheetUrls, type SnapshotStylesheet } from '../recorder/snapshot.js';
+import type { FlightDomSnapshot } from '../recorder/types.js';
 
 export interface NavigateOptions {
   timeoutMs?: number;
   method?: string;
-  body?: string;
+  body?: string | Uint8Array;
   headers?: Record<string, string>;
   // 'push' adds a history entry, 'replace' overwrites the current one, 'none' leaves history alone
   history?: 'push' | 'replace' | 'none';
@@ -121,6 +125,14 @@ export class MemoraPage {
     // Unload the previous document's JS: its timers and in-flight requests must not keep running
     this._sandbox?.dispose();
     this._sandbox = null;
+    doc.locationAccessor = () => this.url;
+    // document.cookie: the context's jar, as seen from the page's current URL (http(s) only)
+    doc.cookieAccessor = {
+      get: () => (/^https?:/i.test(this.url) ? this.fetcher.cookieJar.scriptCookieString(this.url) : ''),
+      set: (value: string) => {
+        if (/^https?:/i.test(this.url)) this.fetcher.cookieJar.setFromScript(value, this.url);
+      },
+    };
     // Inline handlers (onclick="...") need the context; creating it replaces this compiler
     doc.inlineHandlerCompiler = (code: string) => {
       if (this.document !== doc) throw new Error('inline handler on a document that is no longer loaded');
@@ -361,6 +373,7 @@ export class MemoraPage {
       },
       // Page fetch()/XHR goes through the same proxy, cookies and headers as navigations
       fetch: (input: any, init?: any) => this.fetcher.pageFetch(input, init, this.url),
+      webSocket: (url: string, protocols: string[]) => this.fetcher.openWebSocket(url, protocols, this.url),
     });
   }
 
@@ -462,7 +475,7 @@ export class MemoraPage {
 
     const prevChecked = elem.hasAttribute('checked');
     const type = (elem.getAttribute('type') || '').toLowerCase();
-    const isCheckable = elem.tagName === 'input' && (type === 'checkbox' || type === 'radio');
+    const isCheckable = elem.localName === 'input' && (type === 'checkbox' || type === 'radio');
 
     // Checkbox/radio state flips before listeners run, as in browsers
     if (isCheckable) this.setChecked(elem, type === 'radio' ? true : !prevChecked);
@@ -478,7 +491,7 @@ export class MemoraPage {
       elem.dispatchEvent({ type: 'change', target: elem, bubbles: true });
     }
 
-    if (elem.tagName === 'option') {
+    if (elem.localName === 'option') {
       this.selectOption(elem);
       return false;
     }
@@ -490,7 +503,7 @@ export class MemoraPage {
       return true;
     }
 
-    const link = closest(elem, e => e.tagName === 'a' && e.hasAttribute('href'));
+    const link = closest(elem, e => e.localName === 'a' && e.hasAttribute('href'));
     if (link) {
       const href = link.getAttribute('href')!;
       if (href.startsWith('#') || href.toLowerCase().startsWith('javascript:')) return false;
@@ -499,8 +512,8 @@ export class MemoraPage {
     }
 
     const isSubmitter =
-      (elem.tagName === 'button' && (type === '' || type === 'submit')) ||
-      (elem.tagName === 'input' && (type === 'submit' || type === 'image'));
+      (elem.localName === 'button' && (type === '' || type === 'submit')) ||
+      (elem.localName === 'input' && (type === 'submit' || type === 'image'));
     if (isSubmitter && !elem.hasAttribute('disabled')) {
       const form = this.formOwner(elem);
       if (form) return this.submitForm(form, elem);
@@ -525,7 +538,7 @@ export class MemoraPage {
   }
 
   public selectOption(option: MemoraElement): void {
-    const select = closest(option, e => e.tagName === 'select');
+    const select = closest(option, e => e.localName === 'select');
     if (select && !select.hasAttribute('multiple')) {
       for (const o of select.querySelectorAll('option')) o.removeAttribute('selected');
       option.setAttribute('selected', '');
@@ -546,7 +559,7 @@ export class MemoraPage {
       const byId = this.document.querySelector(`form[id="${formId.replace(/"/g, '\\"')}"]`);
       if (byId) return byId;
     }
-    return closest(elem, e => e.tagName === 'form');
+    return closest(elem, e => e.localName === 'form');
   }
 
   // Implicit/explicit form submission: fires "submit", then navigates with the form data
@@ -571,9 +584,11 @@ export class MemoraPage {
       return false;
     }
 
+    const entries = collectFormData(form, this.document, submitter);
     const params = new URLSearchParams();
-    for (const [name, value] of collectFormData(form, this.document, submitter)) {
-      params.append(name, value);
+    for (const [name, value] of entries) {
+      // Non-multipart submissions send a file's name only, as browsers do
+      params.append(name, typeof value === 'string' ? value : value.name);
     }
 
     const method = ((submitter?.getAttribute('formmethod') || form.getAttribute('method') || 'get')).toUpperCase();
@@ -586,7 +601,15 @@ export class MemoraPage {
       return false;
     }
 
-    if (method === 'POST') {
+    const enctype = (submitter?.getAttribute('formenctype') || form.getAttribute('enctype') || '').toLowerCase();
+    if (method === 'POST' && enctype === 'multipart/form-data') {
+      const { body, contentType } = await encodeMultipart(entries);
+      await this.goto(action.toString(), {
+        method: 'POST',
+        body,
+        headers: { 'Content-Type': contentType, 'Origin': new URL(this.url).origin, 'Referer': this.url },
+      });
+    } else if (method === 'POST') {
       await this.goto(action.toString(), {
         method: 'POST',
         body: params.toString(),
@@ -654,7 +677,7 @@ export class MemoraPage {
     if (!elem) return false;
 
     // Case 1: elem is directly a <select>
-    if (elem.tagName.toLowerCase() === 'select') {
+    if (elem.localName.toLowerCase() === 'select') {
       const options = elem.querySelectorAll('option');
       const valLower = valueOrText.trim().toLowerCase();
       
@@ -674,7 +697,7 @@ export class MemoraPage {
     }
 
     // Case 2: elem is an <option>
-    if (elem.tagName.toLowerCase() === 'option') {
+    if (elem.localName.toLowerCase() === 'option') {
       this.selectOption(elem);
       return true;
     }
@@ -694,12 +717,75 @@ export class MemoraPage {
     return false;
   }
 
+  // Self-contained, script-free HTML+CSS copy of the page (test-failure evidence). Linked stylesheets
+  // are fetched through this page's fetcher (same proxy, cookies, firewall rules), at most 8,
+  // 3 s each; failures are skipped and their <link> stays (a <base href> lets it load later).
+  public async captureDomSnapshot(options: { maxBytes?: number } = {}): Promise<FlightDomSnapshot> {
+    const html = this.content();
+    const url = this.url;
+    const stylesheets: SnapshotStylesheet[] = [];
+    if (/^https?:/i.test(url)) {
+      const results = await Promise.allSettled(linkedStylesheetUrls(html, url).map(async (href) => {
+        const res = await this.fetcher.fetchResource(href, { timeoutMs: 3000, referer: url, accept: 'text/css,*/*;q=0.1' });
+        return res.status >= 200 && res.status < 300 ? { href, css: res.body } : null;
+      }));
+      for (const r of results) if (r.status === 'fulfilled' && r.value) stylesheets.push(r.value);
+    }
+    return buildDomSnapshot({ html, url, stylesheets, maxBytes: options.maxBytes });
+  }
+
+  // Real screenshot (PNG/JPEG) of the page or one element: the HTML+CSS snapshot rendered by the
+  // installed Chrome/Edge (headless, JS off; see engine/screenshot-renderer.ts). Throws when no
+  // Chrome/Edge is installed or ORBIS_SCREENSHOTS=0.
+  public async screenshot(options: { format?: 'png' | 'jpeg'; quality?: number; fullPage?: boolean; element?: string | MemoraElement } = {}): Promise<Buffer> {
+    let marked: MemoraElement | null = null;
+    if (options.element) {
+      marked = typeof options.element === 'string' ? this.resolveElement(options.element) : options.element;
+      if (!marked) throw new Error(`Element "${options.element}" not found`);
+      marked.setAttribute('data-orbis-screenshot-target', '');
+    }
+    let snapshot: FlightDomSnapshot;
+    try {
+      snapshot = await this.captureDomSnapshot();
+    } finally {
+      marked?.removeAttribute('data-orbis-screenshot-target');
+    }
+    const { renderSnapshotImage } = await import('./screenshot-renderer.js');
+    const image = await renderSnapshotImage(snapshot.html, {
+      width: 1280,
+      height: 720,
+      fullPage: options.fullPage,
+      format: options.format,
+      quality: options.quality,
+      elementSelector: marked ? '[data-orbis-screenshot-target]' : undefined,
+      allowRequest: (url) => this.fetcher.isAllowedSubresource(url),
+    });
+    if (!image) throw new Error('Screenshots need Google Chrome or Microsoft Edge installed (Memora renders the page with it). ORBIS_SCREENSHOTS=0 also disables them.');
+    return image;
+  }
+
+  // <input type=file> selection (Playwright setInputFiles / CDP DOM.setFileInputFiles / WebDriver sendKeys).
+  // Reads local paths: only for callers that already run code on this machine, never for MCP agents.
+  public async setInputFiles(target: string | MemoraElement, files: InputFiles): Promise<void> {
+    const elem = typeof target === 'string' ? this.resolveElement(target) : target;
+    if (!elem) throw new Error(`Element "${target}" not found`);
+    if (!elem.isFileInput) throw new Error('Node is not an HTMLInputElement of type "file"');
+    if (elem.hasAttribute('disabled')) throw new Error('Cannot set files on a disabled input');
+    const list = await toFiles(files);
+    if (list.length > 1 && !elem.hasAttribute('multiple')) {
+      throw new Error('Non-multiple file input can only accept single file');
+    }
+    elem.files = list;
+    elem.dispatchEvent({ type: 'input', target: elem, bubbles: true, composed: true });
+    elem.dispatchEvent({ type: 'change', target: elem, bubbles: true });
+  }
+
   public type(target: string, text: string): boolean {
     const elem = this.resolveElement(target);
     if (!elem) return false;
 
     // If target is a <select>, auto-delegate to selectDropdownOption
-    if (elem.tagName.toLowerCase() === 'select') {
+    if (elem.localName.toLowerCase() === 'select') {
       return this.selectDropdownOption(elem, text);
     }
 
@@ -752,9 +838,9 @@ export class MemoraPage {
         return el.getAttribute(attribute);
       }
       return {
-        tag: el.tagName,
+        tag: el.localName,
         text: el.textContent.trim().replace(/\s+/g, ' '),
-        attributes: Object.fromEntries(el.attributes)
+        attributes: Object.fromEntries(el.attributeMap)
       };
     });
   }
@@ -827,12 +913,12 @@ export class MemoraPage {
       }
 
       const type = (elem.getAttribute('type') || '').toLowerCase();
-      if (elem.tagName === 'input' && (type === 'checkbox' || type === 'radio')) {
+      if (elem.localName === 'input' && (type === 'checkbox' || type === 'radio')) {
         const shouldCheck = val === 'true' || val === '1' || val === 'yes' || val === 'checked' || val === 'on';
         this.setChecked(elem, shouldCheck);
         elem.dispatchEvent({ type: 'input', target: elem, bubbles: true });
         elem.dispatchEvent({ type: 'change', target: elem, bubbles: true });
-      } else if (elem.tagName === 'select') {
+      } else if (elem.localName === 'select') {
         const option = elem.querySelector(`option[value="${val}"]`) ||
           elem.querySelectorAll('option').find(o => o.textContent.trim() === val);
         if (option) {
@@ -859,7 +945,7 @@ export class MemoraPage {
       if (typeof submitTarget === 'string') {
         const submitElem = this.resolveElement(submitTarget);
         if (submitElem) {
-          if (submitElem.tagName === 'form') {
+          if (submitElem.localName === 'form') {
             await this.submitForm(submitElem);
           } else {
             await this.activate(submitElem);
@@ -869,7 +955,7 @@ export class MemoraPage {
       } else if (submitTarget === true && filled.length > 0) {
         // Find form of first filled element or first form on page
         const firstElem = this.resolveElement(filled[0]);
-        let form = firstElem ? closest(firstElem, e => e.tagName === 'form') : null;
+        let form = firstElem ? closest(firstElem, e => e.localName === 'form') : null;
         if (!form) form = this.document.querySelector('form');
         if (form) {
           await this.submitForm(form);
@@ -1040,43 +1126,26 @@ function closest(elem: MemoraElement, test: (e: MemoraElement) => boolean): Memo
   return null;
 }
 
-// Successful controls per the HTML form submission algorithm (urlencoded subset)
-export function collectFormData(form: MemoraElement, doc: MemoraDocument, submitter?: MemoraElement): Array<[string, string]> {
-  const entries: Array<[string, string]> = [];
-  const formId = form.getAttribute('id');
-  const controls = form.querySelectorAll('input, select, textarea, button');
-  if (formId) {
-    for (const el of doc.querySelectorAll(`[form="${formId.replace(/"/g, '\\"')}"]`)) {
-      if (!controls.includes(el)) controls.push(el);
+export { collectFormData };
+
+// multipart/form-data body per the HTML spec (binary-safe; empty file selections keep filename="")
+export async function encodeMultipart(entries: Array<[string, string | File]>): Promise<{ body: Uint8Array; contentType: string }> {
+  const boundary = `----OrbisFormBoundary${crypto.randomBytes(12).toString('hex')}`;
+  const esc = (v: string) => v.replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
+  const CRLF = '\r\n';
+  const parts: Buffer[] = [];
+  for (const [name, value] of entries) {
+    if (typeof value === 'string') {
+      const text = value.replace(/\r\n|\r|\n/g, CRLF);
+      parts.push(Buffer.from(`--${boundary}${CRLF}Content-Disposition: form-data; name="${esc(name)}"${CRLF}${CRLF}${text}${CRLF}`));
+    } else {
+      parts.push(Buffer.from(`--${boundary}${CRLF}Content-Disposition: form-data; name="${esc(name)}"; filename="${esc(value.name)}"${CRLF}Content-Type: ${value.type || 'application/octet-stream'}${CRLF}${CRLF}`));
+      parts.push(Buffer.from(await value.arrayBuffer()));
+      parts.push(Buffer.from(CRLF));
     }
   }
-
-  for (const el of controls) {
-    const name = el.getAttribute('name');
-    if (!name || el.hasAttribute('disabled')) continue;
-    const type = (el.getAttribute('type') || '').toLowerCase();
-
-    if (el.tagName === 'button' || (el.tagName === 'input' && ['submit', 'image', 'reset', 'button'].includes(type))) {
-      if (el === submitter && type !== 'reset' && type !== 'button') entries.push([name, el.getAttribute('value') || '']);
-      continue;
-    }
-    if (el.tagName === 'input') {
-      if (type === 'file') continue;
-      if (type === 'checkbox' || type === 'radio') {
-        if (el.hasAttribute('checked')) entries.push([name, el.getAttribute('value') ?? 'on']);
-        continue;
-      }
-      entries.push([name, el.value]);
-    } else if (el.tagName === 'select') {
-      const options = el.querySelectorAll('option');
-      const selected = options.filter(o => o.hasAttribute('selected'));
-      const picked = selected.length ? selected : (el.hasAttribute('multiple') ? [] : options.slice(0, 1));
-      for (const o of picked) entries.push([name, o.getAttribute('value') ?? o.textContent.trim()]);
-    } else if (el.tagName === 'textarea') {
-      entries.push([name, el.hasAttribute('value') ? el.value : el.textContent]);
-    }
-  }
-  return entries;
+  parts.push(Buffer.from(`--${boundary}--${CRLF}`));
+  return { body: new Uint8Array(Buffer.concat(parts)), contentType: `multipart/form-data; boundary=${boundary}` };
 }
 
 /**

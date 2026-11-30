@@ -1,3 +1,4 @@
+import { closeScreenshotRenderer } from '../engine/screenshot-renderer.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -619,6 +620,7 @@ export class CDPServer {
   }
 
   public stop(): Promise<void> {
+    void closeScreenshotRenderer();
     return new Promise((resolve) => {
       this.wss.close(() => {
         this.httpServer.close(() => {

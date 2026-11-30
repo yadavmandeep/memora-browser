@@ -214,7 +214,8 @@ orbis webdriver --port 9515 --max-sessions 8 --session-idle-timeout 300
 
 | Flag | Type | Description |
 | :--- | :--- | :--- |
-| `--record` | boolean | Activates the **Agent Flight Recorder**. Automatically saves structured session traces and interactive replay HTML files to `.orbis/traces/`. |
+| `--record [name]` | boolean \| string | MCP mode (`--mcp`): activates the **Agent Flight Recorder**. Saves structured traces and interactive replay HTML files to `.orbis/traces/`. A failed action keeps a script-free HTML+CSS snapshot of the page and is saved right away. |
+| `--chrome-retry` | boolean | MCP mode, native engine: retries a failed action once in headless Chrome/Edge and records whether it worked there. If it did, the error tells the agent it's a Memora engine gap. The native page is not changed. |
 | `--mask-pii` | boolean | Activates the **Two-Way Client-Side PII Masker**. Replaces credit cards, API keys, passwords, emails, and SSNs with tokens before passing to LLM context. Auto-unmasks on submission. |
 
 ---
@@ -389,6 +390,7 @@ Enabling `--record` creates a complete, self-contained single-file HTML replay u
 - **Scrubber Timeline:** Slide through step 1 to step N with real-time timestamp deltas.
 - **Visual Action Tags:** Instantly see where the agent clicked, typed, or navigated.
 - **DOM Diff Highlights:** Visual green/red highlights showing additions and deletions caused by each step.
+- **Failure Snapshots:** A failed action records a self-contained HTML+CSS copy of the page (linked stylesheets inlined; scripts, inline handlers and `javascript:` URLs stripped). The replay shows it in a sandboxed iframe, with the error and the `--chrome-retry` outcome.
 
 Run `orbis replay` anytime to launch the latest recording.
 

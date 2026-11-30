@@ -113,13 +113,13 @@ export async function dispatchMouseEvent(page: MemoraPage, params: any): Promise
 function activeEditable(page: MemoraPage): MemoraElement | null {
   const el: any = (page.document as any).activeElement;
   if (!el || el.nodeType !== 1) return null;
-  if (el.tagName === 'input' || el.tagName === 'textarea' || el.isContentEditable) return el;
+  if (el.localName === 'input' || el.localName === 'textarea' || el.isContentEditable) return el;
   return null;
 }
 
 function currentText(el: MemoraElement): string {
-  if (el.tagName === 'textarea' && !el.hasAttribute('value')) return el.textContent;
-  if (el.tagName !== 'input' && el.tagName !== 'textarea') return el.textContent;
+  if (el.localName === 'textarea' && !el.hasAttribute('value')) return el.textContent;
+  if (el.localName !== 'input' && el.localName !== 'textarea') return el.textContent;
   return el.value;
 }
 
@@ -135,7 +135,7 @@ function editText(page: MemoraPage, el: MemoraElement, replacement: string, mode
   const inputType = mode === 'insert' ? 'insertText' : mode === 'backspace' ? 'deleteContentBackward' : 'deleteContentForward';
   if (!fire(page, el, 'InputEvent', 'beforeinput', { data: mode === 'insert' ? replacement : null, inputType })) return;
   const next = value.slice(0, start) + replacement + value.slice(end);
-  if (el.tagName === 'input' || el.tagName === 'textarea') setTextValue(el, next);
+  if (el.localName === 'input' || el.localName === 'textarea') setTextValue(el, next);
   else el.textContent = next;
   anyEl.__selStart = anyEl.__selEnd = start + replacement.length;
   fire(page, el, 'InputEvent', 'input', { data: mode === 'insert' ? replacement : null, inputType, cancelable: false });
@@ -152,7 +152,7 @@ async function implicitSubmit(page: MemoraPage, input: MemoraElement): Promise<v
   if (!form) return;
   const submitter = form.querySelectorAll('button, input').find(b => {
     const t = (b.getAttribute('type') || '').toLowerCase();
-    return (b.tagName === 'button' && (t === '' || t === 'submit')) || (b.tagName === 'input' && (t === 'submit' || t === 'image'));
+    return (b.localName === 'button' && (t === '' || t === 'submit')) || (b.localName === 'input' && (t === 'submit' || t === 'image'));
   });
   if (submitter) {
     if (!submitter.hasAttribute('disabled')) await page.activate(submitter);
@@ -190,14 +190,14 @@ export async function dispatchKeyEvent(page: MemoraPage, params: any): Promise<v
     return;
   }
   if (key === 'Enter') {
-    if (editable && editable.tagName === 'textarea') editText(page, editable, '\n', 'insert');
-    else if (editable && editable.tagName === 'input') await implicitSubmit(page, editable);
-    else if (target.tagName === 'a' || target.tagName === 'button') await page.activate(target);
+    if (editable && editable.localName === 'textarea') editText(page, editable, '\n', 'insert');
+    else if (editable && editable.localName === 'input') await implicitSubmit(page, editable);
+    else if (target.localName === 'a' || target.localName === 'button') await page.activate(target);
     return;
   }
   if (key === 'Backspace' && editable) { editText(page, editable, '', 'backspace'); return; }
   if (key === 'Delete' && editable) { editText(page, editable, '', 'delete'); return; }
-  if (key === ' ' && !editable && target.nodeType === 1 && (target.tagName === 'button' || target.tagName === 'input')) {
+  if (key === ' ' && !editable && target.nodeType === 1 && (target.localName === 'button' || target.localName === 'input')) {
     await page.activate(target);
     return;
   }

@@ -104,7 +104,7 @@ export function extractWithSchema(
   for (const dt of dts) {
     const key = (dt.textContent || '').trim().replace(/:$/, '');
     const dd = dt.nextElementSibling;
-    if (key && dd && dd.tagName === 'dd') {
+    if (key && dd && dd.localName === 'dd') {
       keyValuePairs[key] = (dd.textContent || '').trim();
     }
   }

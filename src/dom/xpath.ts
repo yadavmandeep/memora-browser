@@ -190,7 +190,7 @@ class Parser {
 
 function isAttr(n: XNode): n is Attr { return (n as Attr).attr === true; }
 function isRealElement(n: MemoraNode): n is MemoraElement {
-  return n instanceof MemoraElement && !n.tagName.startsWith('#');
+  return n instanceof MemoraElement && !n.localName.startsWith('#');
 }
 
 function stringValue(n: XNode): string {
@@ -272,7 +272,7 @@ function axisNodes(n: XNode, axis: string): XNode[] {
     }
     case 'attribute': {
       if (isAttr(n) || !(n instanceof MemoraElement)) return [];
-      return Array.from(n.attributes.entries()).map(([name, value]) => ({ attr: true as const, name, value, owner: n }));
+      return Array.from(n.attributeMap.entries()).map(([name, value]) => ({ attr: true as const, name, value, owner: n }));
     }
     default:
       throw new XPathError(`Unsupported axis "${axis}"`);
@@ -290,7 +290,7 @@ function matchesTest(n: XNode, test: Test, axis: string): boolean {
     case 'any': return isRealElement(n);
     case 'text': return n instanceof MemoraTextNode;
     case 'comment': return n instanceof MemoraCommentNode;
-    case 'name': return isRealElement(n) && n.tagName === test.name;
+    case 'name': return isRealElement(n) && n.localName === test.name;
   }
 }
 
@@ -417,7 +417,7 @@ class Evaluator {
         const v = args.length ? arg(0) : [ctx];
         const n = Array.isArray(v) ? v[0] : undefined;
         if (!n) return '';
-        return isAttr(n) ? n.name : isRealElement(n) ? n.tagName : '';
+        return isAttr(n) ? n.name : isRealElement(n) ? n.localName : '';
       }
       case 'floor': return Math.floor(toNum(arg(0)));
       case 'ceiling': return Math.ceil(toNum(arg(0)));

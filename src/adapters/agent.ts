@@ -66,7 +66,7 @@ export class OrbisAgent {
       el = this.page.resolveElement(target);
     } catch {}
     if (!el || !this.page.formOwner(el)) return 'interact';
-    const tag = el.tagName.toLowerCase();
+    const tag = el.localName.toLowerCase();
     const type = (el.getAttribute('type') || '').toLowerCase();
     return (tag === 'button' && (!type || type === 'submit')) || (tag === 'input' && (type === 'submit' || type === 'image')) ? 'submit' : 'interact';
   }

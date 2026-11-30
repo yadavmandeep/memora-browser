@@ -1,3 +1,4 @@
+import os from 'node:os';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -128,7 +129,7 @@ async function testEngineStep3Integration() {
 
     // Enable PII masking and recording
     engine.setPIIMasking(true);
-    const session = engine.enableRecording('Test-Integration-Run');
+    const session = engine.enableRecording('Test-Integration-Run', { traceDir: path.join(os.tmpdir(), 'orbis-step3-traces') });
     assert.ok(session, 'Flight session should be initialized');
 
     const html = `

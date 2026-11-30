@@ -250,6 +250,15 @@ export function generateReplayHtml(session: FlightSession): string {
           <div id="telemetry-action" style="font-size: 14px; font-family: monospace;">-</div>
         </div>
 
+        <div class="card" id="failure-card" style="display:none;">
+          <div class="card-title">Failure Snapshot</div>
+          <div id="failure-error" style="font-family: monospace; font-size: 12px; color: var(--danger, #ef4444); white-space: pre-wrap; margin-bottom: 8px;"></div>
+          <div id="failure-retry" style="font-size: 12px; margin-bottom: 8px;"></div>
+          <div id="failure-meta" style="font-size: 11px; color: var(--text-muted); margin-bottom: 6px;"></div>
+          <!-- sandbox="" : no scripts, forms, popups or navigation from the captured page -->
+          <iframe id="failure-frame" sandbox="" referrerpolicy="no-referrer" style="width: 100%; height: 420px; border: 1px solid #333; border-radius: 6px; background: #fff;"></iframe>
+        </div>
+
         <div class="card">
           <div class="card-title">DOM Mutation Diff</div>
           <div id="telemetry-diff" style="font-size: 13px;">-</div>
@@ -289,6 +298,37 @@ export function generateReplayHtml(session: FlightSession): string {
     const telConsole = document.getElementById('telemetry-console');
     const btnPlay = document.getElementById('btn-play');
 
+    const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const failureCard = document.getElementById('failure-card');
+    const failureError = document.getElementById('failure-error');
+    const failureRetry = document.getElementById('failure-retry');
+    const failureMeta = document.getElementById('failure-meta');
+    const failureFrame = document.getElementById('failure-frame');
+
+    function renderFailure(step) {
+      const failed = step.action && !step.action.success;
+      if (!failed && !step.domSnapshot) { failureCard.style.display = 'none'; failureFrame.removeAttribute('srcdoc'); return; }
+      failureCard.style.display = '';
+      failureError.textContent = (step.action && step.action.error) || '';
+      if (step.retry) {
+        failureRetry.innerHTML = step.retry.success
+          ? '<span class="badge-ok">Chrome retry: PASSED</span> <span style="color:var(--text-muted)">→ Memora engine gap (' + esc(step.retry.durationMs) + 'ms)</span>'
+          : '<span class="badge-err">Chrome retry: FAILED</span> <span style="color:var(--text-muted)">→ page/test issue: ' + esc(step.retry.error || '') + '</span>';
+      } else {
+        failureRetry.textContent = '';
+      }
+      if (step.domSnapshot) {
+        const snap = step.domSnapshot;
+        failureMeta.textContent = 'Captured ' + snap.capturedAt + ' · ' + Math.round(snap.bytes / 1024) + ' KB · ' + snap.inlinedStylesheets + ' stylesheet(s) inlined' + (snap.truncated ? ' · TRUNCATED' : '');
+        failureFrame.style.display = '';
+        failureFrame.srcdoc = snap.html;
+      } else {
+        failureMeta.textContent = 'No DOM snapshot captured for this step.';
+        failureFrame.style.display = 'none';
+        failureFrame.removeAttribute('srcdoc');
+      }
+    }
+
     function renderStep(index) {
       if (!steps.length) return;
       currentIndex = Math.max(0, Math.min(index, steps.length - 1));
@@ -318,11 +358,13 @@ export function generateReplayHtml(session: FlightSession): string {
       // 2. Render Action details
       if (step.action) {
         const okBadge = step.action.success ? '<span class="badge-ok">✓ SUCCESS</span>' : '<span class="badge-err">✗ FAILED</span>';
-        const valText = step.action.value ? ' value: "' + step.action.value + '"' : '';
-        telAction.innerHTML = '<strong>' + step.action.type.toUpperCase() + '</strong> ' + (step.action.target || '') + valText + ' ' + okBadge;
+        const valText = step.action.value ? ' value: "' + esc(step.action.value) + '"' : '';
+        telAction.innerHTML = '<strong>' + esc(String(step.action.type).toUpperCase()) + '</strong> ' + esc(step.action.target || '') + valText + ' ' + okBadge;
       } else {
         telAction.textContent = 'Initial Navigation';
       }
+
+      renderFailure(step);
 
       // 3. Render Diff
       if (step.diffSummary) {
@@ -333,7 +375,7 @@ export function generateReplayHtml(session: FlightSession): string {
       }
 
       // 4. Render Timing
-      telTiming.innerHTML = 'Title: <strong>' + (step.title || 'Untitled') + '</strong><br>Latency: <strong>' + step.elapsedMs + 'ms</strong>';
+      telTiming.innerHTML = 'Title: <strong>' + esc(step.title || 'Untitled') + '</strong><br>Latency: <strong>' + esc(step.elapsedMs) + 'ms</strong>';
 
       // 5. Render Console
       if (step.consoleLogs && step.consoleLogs.length > 0) {

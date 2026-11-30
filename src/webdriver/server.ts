@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import * as CSSselect from 'css-select';
@@ -102,16 +103,16 @@ function isAttached(el: MemoraElement, doc: MemoraDocument): boolean {
 
 // Without layout we only know what markup and inline styles say; stylesheet rules are not applied
 export function isDisplayed(el: MemoraElement): boolean {
-  if (el.tagName === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return false;
+  if (el.localName === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return false;
   let cur: MemoraElement | null = el;
   while (cur && cur.nodeType === 1) {
-    if (NON_RENDERED.has(cur.tagName)) return false;
+    if (NON_RENDERED.has(cur.localName)) return false;
     if (cur.hasAttribute('hidden')) return false;
     if (inlineStyle(cur, 'display') === 'none') return false;
     if (cur === el && ['hidden', 'collapse'].includes(inlineStyle(cur, 'visibility') || '')) return false;
     if (cur === el && inlineStyle(cur, 'opacity') === '0') return false;
-    if (cur.tagName === 'details' && cur !== el && !cur.hasAttribute('open')) {
-      const summary = el.tagName === 'summary' || closestTag(el, 'summary');
+    if (cur.localName === 'details' && cur !== el && !cur.hasAttribute('open')) {
+      const summary = el.localName === 'summary' || closestTag(el, 'summary');
       if (!summary) return false;
     }
     cur = cur.parentNode;
@@ -122,7 +123,7 @@ export function isDisplayed(el: MemoraElement): boolean {
 function closestTag(el: MemoraElement, tag: string): MemoraElement | null {
   let cur: MemoraElement | null = el;
   while (cur && cur.nodeType === 1) {
-    if (cur.tagName === tag) return cur;
+    if (cur.localName === tag) return cur;
     cur = cur.parentNode;
   }
   return null;
@@ -139,15 +140,15 @@ export function visibleText(el: MemoraElement): string {
     }
     if (!(n instanceof MemoraElement)) return;
     if (n !== el && !isDisplayed(n)) return;
-    if (n.tagName === 'br') { out.push('\n'); return; }
-    const block = BLOCK_TAGS.has(n.tagName);
+    if (n.localName === 'br') { out.push('\n'); return; }
+    const block = BLOCK_TAGS.has(n.localName);
     if (block) out.push('\n');
-    if (n.tagName === 'td' || n.tagName === 'th') out.push(' ');
+    if (n.localName === 'td' || n.localName === 'th') out.push(' ');
     for (const c of n.childNodes) walk(c);
     if (block) out.push('\n');
   };
   walk(el);
-  if (el.tagName === 'pre') return out.join('').replace(/^\n+|\n+$/g, '');
+  if (el.localName === 'pre') return out.join('').replace(/^\n+|\n+$/g, '');
   return out.join('')
     .split('\n')
     .map(line => line.replace(/[ \t\r\f ]+/g, ' ').trim())
@@ -162,7 +163,7 @@ function isEnabled(el: MemoraElement): boolean {
     const legend = fieldset.querySelector('legend');
     if (!legend || !isAttachedUnder(el, legend)) return false;
   }
-  if (el.tagName === 'option') {
+  if (el.localName === 'option') {
     const select = closestTag(el, 'select');
     if (select && select.hasAttribute('disabled')) return false;
   }
@@ -179,8 +180,8 @@ function isAttachedUnder(el: MemoraElement, ancestor: MemoraElement): boolean {
 }
 
 function isSelected(el: MemoraElement): boolean {
-  if (el.tagName === 'option') return el.hasAttribute('selected');
-  if (el.tagName === 'input') {
+  if (el.localName === 'option') return el.hasAttribute('selected');
+  if (el.localName === 'input') {
     const type = (el.getAttribute('type') || '').toLowerCase();
     if (type === 'checkbox' || type === 'radio') return el.hasAttribute('checked');
   }
@@ -188,9 +189,9 @@ function isSelected(el: MemoraElement): boolean {
 }
 
 function isTextEditable(el: MemoraElement): boolean {
-  if (el.tagName === 'textarea') return true;
+  if (el.localName === 'textarea') return true;
   if (el.getAttribute('contenteditable') === '' || el.getAttribute('contenteditable') === 'true') return true;
-  if (el.tagName !== 'input') return false;
+  if (el.localName !== 'input') return false;
   const type = (el.getAttribute('type') || 'text').toLowerCase();
   return !['checkbox', 'radio', 'submit', 'button', 'reset', 'image', 'hidden', 'file'].includes(type);
 }
@@ -589,20 +590,26 @@ export class WebDriverServer {
     el.focus();
 
     const type = (el.getAttribute('type') || '').toLowerCase();
-    if (el.tagName === 'input' && type === 'file') {
+    if (el.localName === 'input' && type === 'file') {
+      // Selenium sends newline-separated local paths: upload the real files when they all exist
+      const paths = text.split('\n').map(p => p.trim()).filter(Boolean);
+      if (paths.length && paths.every(p => fs.existsSync(p))) {
+        await page.setInputFiles(el, paths);
+        return;
+      }
       el.setAttribute('value', text.split('\n').map(p => p.split(/[\\/]/).pop()).join(','));
       el.dispatchEvent({ type: 'input', target: el, bubbles: true });
       el.dispatchEvent({ type: 'change', target: el, bubbles: true });
       return;
     }
-    if (el.tagName === 'select') {
+    if (el.localName === 'select') {
       const option = el.querySelectorAll('option').find(o => visibleText(o).toLowerCase().startsWith(text.toLowerCase()));
       if (option) page.selectOption(option);
       return;
     }
 
-    const editable = el.getAttribute('contenteditable') !== null && el.tagName !== 'input' && el.tagName !== 'textarea';
-    const read = () => editable ? el.textContent : (el.tagName === 'textarea' && !el.hasAttribute('value') ? el.textContent : el.value);
+    const editable = el.getAttribute('contenteditable') !== null && el.localName !== 'input' && el.localName !== 'textarea';
+    const read = () => editable ? el.textContent : (el.localName === 'textarea' && !el.hasAttribute('value') ? el.textContent : el.value);
     const write = (v: string) => { if (editable) el.textContent = v; else el.value = v; };
     const keyEvent = (kind: string, key: string) =>
       el.dispatchEvent({ type: kind, key, target: el, bubbles: true, cancelable: true });
@@ -610,7 +617,7 @@ export class WebDriverServer {
     let changed = false;
     for (const ch of Array.from(text)) {
       if (ch === KEY.ENTER || ch === KEY.RETURN) {
-        if (el.tagName === 'textarea' || editable) {
+        if (el.localName === 'textarea' || editable) {
           write(read() + '\n');
           changed = true;
           continue;
@@ -627,7 +634,7 @@ export class WebDriverServer {
         continue;
       }
       if (ch === KEY.SPACE) {
-        if (!isTextEditable(el) && el.tagName === 'input' && (type === 'checkbox' || type === 'radio')) {
+        if (!isTextEditable(el) && el.localName === 'input' && (type === 'checkbox' || type === 'radio')) {
           await page.activate(el);
           continue;
         }
@@ -657,7 +664,7 @@ export class WebDriverServer {
     if (!form) return;
     const submit = form.querySelectorAll('button, input').find(b => {
       const t = (b.getAttribute('type') || '').toLowerCase();
-      return b.tagName === 'button' ? (t === '' || t === 'submit') : (t === 'submit' || t === 'image');
+      return b.localName === 'button' ? (t === '' || t === 'submit') : (t === 'submit' || t === 'image');
     });
     if (submit) {
       if (isEnabled(submit)) await this.navigate(session, () => page.activate(submit));
@@ -741,13 +748,13 @@ export class WebDriverServer {
     const page = session.page();
     switch (name) {
       case 'value':
-        if (el.tagName === 'textarea') return el.hasAttribute('value') ? el.value : el.textContent;
-        if (el.tagName === 'select') {
+        if (el.localName === 'textarea') return el.hasAttribute('value') ? el.value : el.textContent;
+        if (el.localName === 'select') {
           const sel = el.querySelectorAll('option').find(o => o.hasAttribute('selected')) || el.querySelector('option');
           return sel ? (sel.getAttribute('value') ?? sel.textContent.trim()) : '';
         }
-        if (el.tagName === 'option') return el.getAttribute('value') ?? el.textContent.trim();
-        if (el.tagName === 'input') {
+        if (el.localName === 'option') return el.getAttribute('value') ?? el.textContent.trim();
+        if (el.localName === 'input') {
           const type = (el.getAttribute('type') || '').toLowerCase();
           if ((type === 'checkbox' || type === 'radio') && !el.hasAttribute('value')) return 'on';
           return el.value;
@@ -760,9 +767,9 @@ export class WebDriverServer {
         return !isEnabled(el);
       case 'tagName':
       case 'nodeName':
-        return el.tagName.toUpperCase();
-      case 'localName':
         return el.tagName;
+      case 'localName':
+        return el.localName;
       case 'textContent':
         return el.textContent;
       case 'innerText':
@@ -783,7 +790,7 @@ export class WebDriverServer {
         try { return new URL(raw, page.url).toString(); } catch { return raw; }
       }
       case 'type':
-        return el.tagName === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : el.getAttribute('type');
+        return el.localName === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : el.getAttribute('type');
       case 'isConnected':
         return isAttached(el, page.document);
       case 'childElementCount':
@@ -990,7 +997,7 @@ export class WebDriverServer {
     });
     this.route('GET', '/element/:eid/css/:name', (s, p) => inlineStyle(el(s, p), p.name.toLowerCase()) ?? '');
     this.route('GET', '/element/:eid/text', (s, p) => visibleText(el(s, p)));
-    this.route('GET', '/element/:eid/name', (s, p) => el(s, p).tagName);
+    this.route('GET', '/element/:eid/name', (s, p) => el(s, p).localName);
     this.route('GET', '/element/:eid/rect', (s, p) => {
       const r = el(s, p).getBoundingClientRect();
       return { x: r.x, y: r.y, width: r.width, height: r.height };
@@ -1005,11 +1012,11 @@ export class WebDriverServer {
     this.route('POST', '/element/:eid/click', async (s, p) => { await this.click(s, el(s, p)); return null; });
     this.route('POST', '/element/:eid/clear', (s, p) => {
       const e = el(s, p);
-      if (!isTextEditable(e) && !(e.tagName === 'input' && e.getAttribute('type') === 'file')) {
+      if (!isTextEditable(e) && !(e.localName === 'input' && e.getAttribute('type') === 'file')) {
         throw err.notInteractable('Element is not editable');
       }
       if (!isEnabled(e) || e.hasAttribute('readonly')) throw err.notInteractable('Element is disabled or read-only');
-      if (e.getAttribute('contenteditable') !== null && e.tagName !== 'input' && e.tagName !== 'textarea') e.textContent = '';
+      if (e.getAttribute('contenteditable') !== null && e.localName !== 'input' && e.localName !== 'textarea') e.textContent = '';
       else e.value = '';
       e.dispatchEvent({ type: 'input', target: e, bubbles: true });
       e.dispatchEvent({ type: 'change', target: e, bubbles: true });
@@ -1019,14 +1026,18 @@ export class WebDriverServer {
       const text = typeof b?.text === 'string' ? b.text : Array.isArray(b?.value) ? b.value.join('') : null;
       if (text === null) throw err.invalidArgument('"text" must be a string');
       const e = el(s, p);
-      if (!isDisplayed(e) && !(e.tagName === 'input' && e.getAttribute('type') === 'file')) {
+      if (!isDisplayed(e) && !(e.localName === 'input' && e.getAttribute('type') === 'file')) {
         throw err.notInteractable('Element is not displayed');
       }
       if (!isEnabled(e) || e.hasAttribute('readonly')) throw err.notInteractable('Element is disabled or read-only');
       await this.typeInto(s, e, text);
       return null;
     });
-    this.route('GET', '/element/:eid/screenshot', () => BLANK_PNG);
+    // Real images: the page rendered by the installed Chrome/Edge; placeholder when there is none
+    this.route('GET', '/element/:eid/screenshot', async (s, p) => {
+      const e = el(s, p);
+      try { return (await s.page().screenshot({ element: e })).toString('base64'); } catch { return BLANK_PNG; }
+    });
 
     // Scripts
     this.route('POST', '/execute/sync', (s, _p, b) => this.runScript(s, b, false));
@@ -1072,8 +1083,10 @@ export class WebDriverServer {
     this.route('GET', '/alert/text', () => { throw err.noSuchAlert(); });
     this.route('POST', '/alert/text', () => { throw err.noSuchAlert(); });
 
-    // Visual output: there is no rendering, return a valid placeholder image
-    this.route('GET', '/screenshot', () => BLANK_PNG);
+    // Visual output: the page rendered by the installed Chrome/Edge; placeholder image when there is none
+    this.route('GET', '/screenshot', async (s) => {
+      try { return (await s.page().screenshot()).toString('base64'); } catch { return BLANK_PNG; }
+    });
     this.route('POST', '/print', () => { throw err.unsupported('Printing to PDF is not supported (no rendering engine)'); });
   }
 }

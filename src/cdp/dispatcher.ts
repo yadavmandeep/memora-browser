@@ -1,3 +1,4 @@
+import { renderSnapshotImage } from '../engine/screenshot-renderer.js';
 import crypto from 'node:crypto';
 import { MemoraBrowser } from '../engine/browser.js';
 import { MemoraPage } from '../engine/page.js';
@@ -375,7 +376,7 @@ export class CDPDispatcher {
     const el = node instanceof MemoraElement ? node : null;
     const id = this.nodeId(doc, node);
     const attributes: string[] = [];
-    if (el && !isDoc) for (const [k, v] of el.attributes) attributes.push(k, v);
+    if (el && !isDoc) for (const [k, v] of el.attributeMap) attributes.push(k, v);
     return {
       nodeId: 0,
       backendNodeId: id,
@@ -619,9 +620,31 @@ export class CDPDispatcher {
           };
         }
         if (action === 'captureScreenshot') {
-          // Minimal 1x1 transparent base64 PNG so tools expecting image data never throw
-          const dummy1x1Png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
-          return { data: dummy1x1Png };
+          // Real image: the page's HTML+CSS snapshot rendered by headless Chrome/Edge (JS off),
+          // started only when a screenshot is asked for. No Chrome/Edge or ORBIS_SCREENSHOTS=0:
+          // a 1x1 transparent PNG, so tools expecting image data never throw.
+          const placeholder = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+          try {
+            const snapshot = await page.captureDomSnapshot();
+            const clip = params.clip && !params.captureBeyondViewport
+              && !(params.clip.x === 0 && params.clip.y === 0 && params.clip.width === VIEWPORT.width && params.clip.height === VIEWPORT.height)
+              ? { x: Number(params.clip.x) || 0, y: Number(params.clip.y) || 0, width: Number(params.clip.width) || VIEWPORT.width, height: Number(params.clip.height) || VIEWPORT.height }
+              : undefined;
+            const image = await renderSnapshotImage(snapshot.html, {
+              width: VIEWPORT.width,
+              height: VIEWPORT.height,
+              fullPage: !!params.captureBeyondViewport,
+              clip,
+              format: params.format,
+              quality: params.quality,
+              allowRequest: (url) => page.fetcher.isAllowedSubresource(url),
+            });
+            if (image) return { data: image.toString('base64') };
+          } catch (err: any) {
+            if (process.env.DEBUG_CDP) process.stderr.write(`[CDP] captureScreenshot render failed: ${err?.message || err}
+`);
+          }
+          return { data: placeholder };
         }
         return {};
       }
@@ -815,7 +838,10 @@ export class CDPDispatcher {
           return {};
         }
         if (action === 'setFileInputFiles') {
-          throw new Error('File uploads are not supported by Memora');
+          const node = this.resolveNodeParam(page, doc, params);
+          if (!(node instanceof MemoraElement)) throw new Error('Node is not an HTMLInputElement');
+          await page.setInputFiles(node, Array.isArray(params.files) ? params.files.map(String) : []);
+          return {};
         }
         return {};
       }
@@ -888,7 +914,7 @@ export class CDPDispatcher {
             url: params.url,
             method: params.method,
             headers: headerObj(params.headers),
-            body: params.postData !== undefined ? Buffer.from(params.postData, 'base64').toString('utf8') : undefined,
+            body: params.postData !== undefined ? Buffer.from(params.postData, 'base64') : undefined,
           });
           return {};
         }
@@ -1030,6 +1056,12 @@ export class CDPDispatcher {
       case 'LP':
       case 'Memora':
       case 'Orbis': {
+        // Test-failure evidence: script-free HTML+CSS copy of the page.
+        // Playwright: (await context.newCDPSession(page)).send('Orbis.captureDomSnapshot')
+        if (action === 'captureDomSnapshot') {
+          const max = Number(params?.maxBytes);
+          return { snapshot: await page.captureDomSnapshot(Number.isFinite(max) && max > 0 ? { maxBytes: max } : {}) };
+        }
         if (action === 'getSemanticSnapshot' || action === 'getSemanticTree' || action === 'snapshot') {
           return page.getSemanticSnapshot({
             focusSelector: params.focusSelector,

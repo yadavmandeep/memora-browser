@@ -5,7 +5,7 @@ import { convertToMarkdown } from './markdown.js';
 function isElementHidden(node: MemoraElement): boolean {
   if (node.hasAttribute('hidden')) return true;
   if (node.getAttribute('aria-hidden') === 'true') return true;
-  if (node.tagName.toLowerCase() === 'input' && node.getAttribute('type') === 'hidden') return true;
+  if (node.localName.toLowerCase() === 'input' && node.getAttribute('type') === 'hidden') return true;
   const style = node.getAttribute('style') || '';
   if (/display\s*:\s*none/i.test(style) || /visibility\s*:\s*hidden/i.test(style)) return true;
   return false;
@@ -89,10 +89,10 @@ function isUnique(selector: string, node: MemoraElement, root: MemoraDocument | 
 
 function getSiblingNthOfType(element: MemoraElement): number {
   if (!element.parentNode) return 1;
-  const tag = element.tagName.toLowerCase();
+  const tag = element.localName.toLowerCase();
   let count = 0;
   for (const child of element.parentNode.childNodes) {
-    if (child instanceof MemoraElement && child.tagName.toLowerCase() === tag) {
+    if (child instanceof MemoraElement && child.localName.toLowerCase() === tag) {
       count++;
       if (child === element) return count;
     }
@@ -123,7 +123,7 @@ export function buildSelectorIndex(root: MemoraDocument | MemoraElement): Select
   while (stack.length) {
     const n = stack.pop()!;
     if (!(n instanceof MemoraElement)) continue;
-    const tag = n.tagName.toLowerCase();
+    const tag = n.localName.toLowerCase();
     const id = n.getAttribute('id');
     if (id) inc(`id:${id}`);
     for (const a of TEST_ATTRS) {
@@ -151,7 +151,7 @@ export function buildSelectorIndex(root: MemoraDocument | MemoraElement): Select
 }
 
 export function generateUniqueSelector(node: MemoraElement, root: MemoraDocument | MemoraElement, index?: SelectorIndex): string {
-  const tag = node.tagName.toLowerCase();
+  const tag = node.localName.toLowerCase();
   // With an index, a candidate is unique when it occurs once (the node itself has the attribute)
   const unique = (cand: string, key: string = cand) => (index ? index.counts.get(key) === 1 : isUnique(cand, node, root));
 
@@ -224,7 +224,7 @@ export function generateUniqueSelector(node: MemoraElement, root: MemoraDocument
   let current: MemoraElement | null = node;
 
   while (current && current !== root && current.nodeType === 1) {
-    const curTag = current.tagName.toLowerCase();
+    const curTag = current.localName.toLowerCase();
     if (current.id && SIMPLE_ID.test(current.id) && (!index || index.counts.get(`id:${current.id}`) === 1)) {
       path.unshift(`#${current.id}`);
       break;
@@ -248,7 +248,7 @@ const BUTTON_LIKE_INPUTS = ['submit', 'button', 'reset', 'image', 'checkbox', 'r
 
 // Text of the <label> for a form control: <label for="id"> or a wrapping <label>
 function labelText(el: MemoraElement, doc: MemoraDocument): string {
-  const tag = el.tagName.toLowerCase();
+  const tag = el.localName.toLowerCase();
   if (!['input', 'select', 'textarea'].includes(tag)) return '';
   const id = el.getAttribute('id');
   if (id) {
@@ -258,7 +258,7 @@ function labelText(el: MemoraElement, doc: MemoraDocument): string {
   }
   let p = el.parentNode;
   while (p && p instanceof MemoraElement) {
-    if (p.tagName.toLowerCase() === 'label') {
+    if (p.localName.toLowerCase() === 'label') {
       // The label's own words, without the text of the control inside it
       return p.childNodes.filter((c) => c !== el).map((c) => c.textContent || '').join(' ').trim();
     }
@@ -291,7 +291,7 @@ export function extractSemanticSnapshot(
 
   function walk(node: MemoraNode) {
     if (node instanceof MemoraElement) {
-      const tag = node.tagName.toLowerCase();
+      const tag = node.localName.toLowerCase();
 
       // Skip non-renderable tags
       if (['script', 'style', 'noscript', 'svg', 'canvas', 'template'].includes(tag)) {

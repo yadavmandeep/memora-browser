@@ -109,14 +109,14 @@ export function extractScrapedContent(doc: MemoraDocument, url: string): Scraped
   for (const h of headingEls) {
     const text = h.textContent.trim();
     if (text) {
-      const level = parseInt(h.tagName.charAt(1), 10);
+      const level = parseInt(h.localName.charAt(1), 10);
       headings.push({ level, text });
 
       let sibling = h.nextSibling;
       const contentParts: string[] = [];
       let count = 0;
       while (sibling && count < 5) {
-        if (sibling.nodeType === 1 && /^h[1-4]$/i.test((sibling as any).tagName)) {
+        if (sibling.nodeType === 1 && /^h[1-4]$/i.test((sibling as any).localName)) {
           break;
         }
         if (sibling.textContent) {

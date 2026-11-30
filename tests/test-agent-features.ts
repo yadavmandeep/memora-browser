@@ -853,22 +853,22 @@ async function run() {
     // 4. Playwright TestID Locator
     const btnByTestId = page.resolveElement('testid:submit-btn');
     assert.ok(btnByTestId, 'Should resolve by data-testid');
-    assert.equal(btnByTestId?.tagName, 'button');
+    assert.equal(btnByTestId?.localName, 'button');
 
     // 5. Playwright Text Locator
     const btnByText = page.resolveElement('text=Create Account');
     assert.ok(btnByText, 'Should resolve by text=');
-    assert.equal(btnByText?.tagName, 'button');
+    assert.equal(btnByText?.localName, 'button');
 
     // 6. Playwright Role Locator
     const btnByRole = page.resolveElement('role:button[name="Create Account"]');
     assert.ok(btnByRole, 'Should resolve by role:button[name="..."]');
-    assert.equal(btnByRole?.tagName, 'button');
+    assert.equal(btnByRole?.localName, 'button');
 
     // 7. XPath Locator
     const btnByXPath = page.resolveElement('//button[@data-testid="submit-btn"]');
     assert.ok(btnByXPath, 'Should resolve by XPath //');
-    assert.equal(btnByXPath?.tagName, 'button');
+    assert.equal(btnByXPath?.localName, 'button');
 
     // 8. Semantic Alias Locator (@email)
     const emailByAlias = page.resolveElement('@email');

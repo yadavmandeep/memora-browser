@@ -38,7 +38,7 @@ export class SelfHealingLocator {
       for (const el of allInteractive) {
         const text = (el.textContent || el.getAttribute('value') || '').trim().toLowerCase();
         if (text === targetText || (text.includes(targetText) && targetText.length > 3)) {
-          const tag = el.tagName.toLowerCase();
+          const tag = el.localName.toLowerCase();
           const selector = el.getAttribute('id')
             ? `#${el.getAttribute('id')}`
             : `${tag}:has-text("${el.textContent.trim().slice(0, 30)}")`;

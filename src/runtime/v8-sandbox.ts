@@ -1,5 +1,8 @@
 import vm from 'node:vm';
 import { MemoraDocument, MemoraElement } from '../dom/node.js';
+import { PageFormData, PageDataTransfer } from './file-api.js';
+import { createPageWebSocketClass, PageWebSocket, InnerWebSocket } from './websocket.js';
+import { undiciFull } from '../network/undici.js';
 import { generateStealthScript } from '../stealth/fingerprint.js';
 import { transformInlineModule } from './esm-bundler.js';
 
@@ -167,6 +170,8 @@ export interface SandboxOptions {
   sessionStorage?: MemoraStorage;
   // navigator.userAgent (follows --user-agent)
   userAgent?: string;
+  // Opens page WebSockets (proxy / cookie / firewall aware). Default: direct undici client
+  webSocket?: (url: string, protocols: string[]) => InnerWebSocket;
   // history.pushState / replaceState changed the URL without loading a page
   onUrlChange?: (url: string) => void;
   // Every console call of the page (CDP Runtime.consoleAPICalled)
@@ -311,6 +316,8 @@ export class V8Sandbox {
   private wake: (() => void) | null = null;
   private readonly abortController = new AbortController();
   private disposed = false;
+  // Open page WebSockets: closed when the page unloads
+  private readonly sockets = new Set<PageWebSocket>();
   public readonly localStorage: MemoraStorage;
   public readonly sessionStorage: MemoraStorage;
   public readonly logs: V8ConsoleLog[] = [];
@@ -396,10 +403,24 @@ export class V8Sandbox {
       Headers,
       Request,
       Response,
-      FormData,
+      FormData: PageFormData,
       AbortController,
       Blob,
+      File,
+      DataTransfer: PageDataTransfer,
       fetch: (input: any, init?: any) => this.trackedFetch(rawFetch, input, init),
+      WebSocket: createPageWebSocketClass({
+        open: (url, protocols) => {
+          if (this.disposed) throw new DOMException('The page was unloaded', 'InvalidStateError');
+          return options.webSocket
+            ? options.webSocket(url, protocols)
+            : new (undiciFull().WebSocket)(url, protocols) as unknown as InnerWebSocket;
+        },
+        baseUrl: () => this.url.href,
+        reportError: (err) => this.reportError('Uncaught', err),
+        track: (ws) => { this.sockets.add(ws); },
+        untrack: (ws) => { this.sockets.delete(ws); },
+      }),
     };
     const rawFetch = options.fetch || ((input: any, init?: any) => fetch(input, init));
 
@@ -662,6 +683,8 @@ export class V8Sandbox {
     }
     this.timers.clear();
     this.trackedTimers = 0;
+    for (const ws of this.sockets) ws.shutdown();
+    this.sockets.clear();
     this.abortController.abort();
     this.notify();
   }
@@ -682,7 +705,7 @@ function serializeV8Result(val: any): any {
     return { type: 'object', subtype: 'array', value: val.slice(0, 50).map(serializeV8Result) };
   }
   if (val instanceof MemoraElement) {
-    return { type: 'object', subtype: 'node', description: `<${val.tagName}>` };
+    return { type: 'object', subtype: 'node', description: `<${val.localName}>` };
   }
   if (typeof val === 'object') {
     try {

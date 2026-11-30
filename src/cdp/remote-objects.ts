@@ -75,7 +75,7 @@ export class RemoteObjectRegistry {
     }
     const base = { type: 'object', objectId: this.idFor(value) };
     if (value instanceof MemoraNode) {
-      const name = value instanceof MemoraElement ? value.tagName : value instanceof MemoraTextNode ? '#text' : '#node';
+      const name = value instanceof MemoraElement ? value.localName : value instanceof MemoraTextNode ? '#text' : '#node';
       return { ...base, subtype: 'node', className: 'HTMLElement', description: name };
     }
     if (Array.isArray(value)) return { ...base, subtype: 'array', className: 'Array', description: `Array(${value.length})` };

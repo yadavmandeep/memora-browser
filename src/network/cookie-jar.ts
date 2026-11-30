@@ -45,6 +45,17 @@ function domainMatches(host: string, domain: string, hostOnly: boolean): boolean
   return host === domain || host.endsWith('.' + domain);
 }
 
+// https, or localhost-like hosts (treated as secure contexts by browsers)
+function isSecureOrigin(url: string | undefined): boolean {
+  try {
+    const u = new URL(url || '');
+    const h = u.hostname.replace(/^\[|\]$/g, '');
+    return u.protocol === 'https:' || u.protocol === 'wss:' || h === 'localhost' || h === '127.0.0.1' || h === '::1';
+  } catch {
+    return false;
+  }
+}
+
 function defaultPath(url: string): string {
   try {
     const p = new URL(url).pathname;
@@ -205,8 +216,19 @@ export class CookieJar {
     return this.forUrl(url).map((c) => `${c.name}=${c.value}`).join('; ');
   }
 
-  // Stores Set-Cookie headers of a response from `url`
-  public storeSetCookies(headers: { getSetCookie?(): string[] } | any, url?: string): void {
+  // document.cookie (read): cookies `url` would receive, minus HttpOnly ones (scripts never see those)
+  public scriptCookieString(url: string): string {
+    return this.forUrl(url).filter((c) => !c.httpOnly).map((c) => `${c.name}=${c.value}`).join('; ');
+  }
+
+  // document.cookie = "..." : one Set-Cookie-style line, with the limits browsers put on scripts
+  public setFromScript(line: string, url: string): void {
+    this.storeSetCookies({ 'set-cookie': [String(line)] }, url, { fromScript: true });
+  }
+
+  // Stores Set-Cookie headers of a response from `url`. fromScript (document.cookie): HttpOnly can't be
+  // set, an existing HttpOnly cookie can't be replaced or deleted, Secure only from a secure origin.
+  public storeSetCookies(headers: { getSetCookie?(): string[] } | any, url?: string, opts: { fromScript?: boolean } = {}): void {
     const lines: string[] = typeof headers?.getSetCookie === 'function'
       ? headers.getSetCookie()
       : Array.isArray(headers?.['set-cookie'])
@@ -259,6 +281,11 @@ export class CookieJar {
       if (!path || !path.startsWith('/')) path = url ? defaultPath(url) : '/';
 
       const c: StoredCookie = { name, value, domain, hostOnly, path, secure, httpOnly, expires };
+      if (opts.fromScript) {
+        if (httpOnly) continue;
+        if (secure && !isSecureOrigin(url)) continue;
+        if (this.cookies.get(key(c))?.httpOnly) continue;
+      }
       if (expires !== undefined && expires <= now) {
         this.cookies.delete(key(c));
         continue;
