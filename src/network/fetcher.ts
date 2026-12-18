@@ -12,6 +12,20 @@ export interface FetchResponse {
   headers: Record<string, string>;
   body: string;
   contentType: string;
+  // Exact response bytes for non-HTML responses (PDF, Office files, images, ZIP, CSV...).
+  // `body` is a UTF-8 decode, which corrupts binary data; document extraction reads these bytes.
+  rawBody?: Uint8Array;
+}
+
+// HTML is the only type that never needs the raw bytes (it is parsed from `body`)
+function isHtmlType(contentType: string): boolean {
+  return /^\s*(text\/html|application\/xhtml\+xml)\b/i.test(contentType);
+}
+
+// %PDF- or PK\x03\x04 (ZIP / Office) behind a wrong text/html Content-Type
+function hasBinaryMagic(buf: Uint8Array): boolean {
+  return (buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46)
+    || (buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04);
 }
 
 export interface RequestOptions {
@@ -221,13 +235,19 @@ export class NetworkFetcher {
         });
         if (intercepted) this.interceptor?.responded?.(intercepted, { url: currentUrl, status: resp.status, headers: respHeaders });
 
+        const contentType = respHeaders['content-type'] || 'text/html';
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        // Same decode as resp.text(): UTF-8 with a leading BOM dropped
+        const start = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+        const keepRaw = !opts.resource && (!isHtmlType(contentType) || hasBinaryMagic(bytes));
         return {
           url: currentUrl,
           status: resp.status,
           statusText: resp.statusText,
           headers: respHeaders,
-          body: await resp.text(),
-          contentType: respHeaders['content-type'] || 'text/html',
+          body: Buffer.from(bytes.buffer, bytes.byteOffset + start, bytes.byteLength - start).toString('utf8'),
+          contentType,
+          ...(keepRaw ? { rawBody: bytes } : {}),
         };
       }
       throw new Error(`Too many redirects (> ${MAX_REDIRECTS}) starting at ${url}`);

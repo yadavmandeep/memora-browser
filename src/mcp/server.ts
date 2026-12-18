@@ -22,6 +22,8 @@ export interface IMemoraEngine {
   goto(url: string, timeoutMs?: number): Promise<{ status: number; url: string }>;
   getSemanticSnapshot(options?: any): Promise<any>;
   getMarkdown(options?: any): Promise<string>;
+  // Set when the current page is a PDF/Office/CSV/JSON/... document rather than HTML
+  getDocumentExtraction?(): { kind: string } | null;
   diff(previous?: any, options?: any): Promise<any>;
   fillForm(options: any): Promise<any>;
   act(target: string, type: 'click' | 'type', text?: string): Promise<{ success: boolean; url: string; title: string }>;
@@ -852,6 +854,9 @@ export class MCPServer {
           focusSelector: focus,
           excludeSelectors: exclude
         });
+        // Documents (PDF, DOCX, XLSX...) are the content itself: return all of it, not a page-sized preview
+        const isDocument = this.engine.getDocumentExtraction?.() || null;
+        const limit = isDocument ? Infinity : 4000;
 
         return [
           ...(challenge.notice ? [challenge.notice, ''] : []),
@@ -861,8 +866,8 @@ export class MCPServer {
           '',
           snapshot.actionMapText,
           '',
-          '--- Distilled Content ---',
-          markdown.slice(0, 4000) + (markdown.length > 4000 ? '\n... [content truncated]' : '')
+          isDocument ? `--- Document Content (${isDocument.kind.toUpperCase()}) ---` : '--- Distilled Content ---',
+          markdown.slice(0, limit) + (markdown.length > limit ? '\n... [content truncated]' : '')
         ].join('\n');
       }
 

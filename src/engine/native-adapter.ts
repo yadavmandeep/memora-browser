@@ -56,6 +56,10 @@ export class NativeEngineAdapter {
     return this.page.getMarkdown(options);
   }
 
+  public getDocumentExtraction() {
+    return this.page.getDocumentExtraction();
+  }
+
   public async diff(previous?: SemanticPageSnapshot, options?: SnapshotOptions): Promise<PageDiff> {
     const diff = this.page.diff(previous, options);
     this.actionSelectorMap.clear();

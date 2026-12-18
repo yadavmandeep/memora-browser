@@ -11,6 +11,7 @@ import type { OrbisContext } from './context.js';
 import { extractSemanticSnapshot } from '../distiller/semantic-tree.js';
 import { SmartWaitOptions, SmartWaitResult } from '../types/index.js';
 import { convertToMarkdown } from '../distiller/markdown.js';
+import { detectDocumentKind, extractDocument, type DocumentExtraction } from '../distiller/document-extractor.js';
 import { extractStructuredData, extractScrapedContent, extractLinks, StructuredPageData, ScrapedPageContent, LinksGraph } from '../distiller/structured-data.js';
 import { extractWithSchema, DynamicExtractionSchema, UniversalExtractedData } from '../distiller/schema-extractor.js';
 import {
@@ -119,9 +120,19 @@ export class MemoraPage {
     return this._sandbox;
   }
 
+  // Set when the current URL is a non-HTML document (PDF, Office, CSV, JSON...): the DOM holds the
+  // extractor's HTML rendering and getMarkdown() returns the extractor's Markdown verbatim
+  private documentView: DocumentExtraction | null = null;
+
+  /** The extracted document when the page shows a PDF/DOCX/PPTX/XLSX/CSV/JSON/... response, else null */
+  public getDocumentExtraction(): DocumentExtraction | null {
+    return this.documentView;
+  }
+
   // Installs a new document with a fresh (lazy) JS context, like a browser navigation
   private adoptDocument(doc: MemoraDocument): MemoraDocument {
     this.document = doc;
+    this.documentView = null;
     // Unload the previous document's JS: its timers and in-flight requests must not keep running
     this._sandbox?.dispose();
     this._sandbox = null;
@@ -400,6 +411,17 @@ export class MemoraPage {
       this.url = resp.url;
       this.lastStatus = resp.status;
       this.lastHeaders = resp.headers;
+      // Documents (PDF, Office, CSV, JSON, images...): extract instead of parsing as HTML; no scripts
+      const docKind = resp.rawBody ? detectDocumentKind({ bytes: resp.rawBody, contentType: resp.contentType, url: resp.url }) : null;
+      if (docKind && resp.rawBody) {
+        this.lastChallenge = null;
+        this.lastChallengeCooldownSec = this.fetcher.recordChallenge(null);
+        this.recordHistory(this.url, historyMode);
+        const extracted = extractDocument({ bytes: resp.rawBody, contentType: resp.contentType, url: resp.url }, {}, docKind);
+        this.adoptDocument(parseHTML(extracted.html));
+        this.documentView = extracted;
+        break;
+      }
       this.lastChallenge = detectChallenge({ url: resp.url, status: resp.status, headers: resp.headers, html: resp.body });
       this.lastChallengeCooldownSec = this.fetcher.recordChallenge(this.lastChallenge);
       this.recordHistory(this.url, historyMode);
@@ -857,6 +879,8 @@ export class MemoraPage {
   }
 
   public getMarkdown(options: MarkdownOptions = {}): string {
+    // A focus/exclude selector targets the rendered document; otherwise return the exact extraction
+    if (this.documentView && !options.focusSelector && !options.excludeSelectors?.length) return this.documentView.markdown;
     return convertToMarkdown(this.document, { baseUrl: this.url, ...options });
   }
 

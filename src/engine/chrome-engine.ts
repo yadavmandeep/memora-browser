@@ -9,6 +9,7 @@ import { chromium, type Browser, type BrowserContext, type Page, type Response }
 import { parseHTML } from '../dom/parser.js';
 import { extractSemanticSnapshot } from '../distiller/semantic-tree.js';
 import { convertToMarkdown, MarkdownOptions } from '../distiller/markdown.js';
+import { detectDocumentKind, extractDocument, type DocumentExtraction } from '../distiller/document-extractor.js';
 import { extractStructuredData, StructuredPageData } from '../distiller/structured-data.js';
 import { extractWithSchema, DynamicExtractionSchema, UniversalExtractedData } from '../distiller/schema-extractor.js';
 import { computePageDiff } from '../distiller/diff.js';
@@ -75,6 +76,9 @@ export class ChromeEngine {
   private firewallBlock: DomainDecision | null = null;
   private opCount: number = 0;
   private recycleAfter: number = 0;
+  // Non-HTML main document (PDF, Office, CSV, JSON...) extracted from the response bytes. `shownAt` is
+  // the page URL after the rendering was injected; any later navigation makes the view stale.
+  private documentView: { url: string; shownAt: string; extraction: DocumentExtraction } | null = null;
 
   constructor(network: NetworkOptions = {}, options: { headless?: boolean } = {}) {
     this.headless = options.headless ?? true;
@@ -254,6 +258,7 @@ export class ChromeEngine {
     this.domains?.assertAllowed(url, { navigation: true });
     this.cooldown.assertClear(url);
     this.firewallBlock = null;
+    this.documentView = null;
     let resp: Response | null;
     try {
       resp = await page.goto(url, {
@@ -264,7 +269,31 @@ export class ChromeEngine {
       // A redirect into a blocked domain aborts in the request router; report it as the firewall's refusal
       await this.settleBlockedNavigation(page, e);
       this.throwIfFirewallBlocked();
+      // Chrome turns PDFs, Office files, ZIPs... into downloads: fetch the bytes and extract them instead
+      if (/Download is starting|net::ERR_ABORTED/i.test(String((e as any)?.message || e))) {
+        const doc = await this.fetchDocument(page, url, this.network.timeoutMs ?? timeoutMs);
+        if (doc) return doc;
+      }
       throw e;
+    }
+
+    // Documents Chrome displays itself (text, JSON, CSV, XML, images, inline PDF viewer)
+    if (resp) {
+      const ct = resp.headers()['content-type'] || '';
+      if (!/^\s*(text\/html|application\/xhtml\+xml)\b/i.test(ct)) {
+        const body = await resp.body().catch(() => null);
+        const kind = body && body.length ? detectDocumentKind({ bytes: body, contentType: ct, url: resp.url() }) : null;
+        // Chrome's built-in PDF viewer hands Playwright its own HTML stub, not the file: fetch the bytes
+        // with the tab's cookies instead
+        if (!kind) {
+          const doc = await this.fetchDocument(page, resp.url(), this.network.timeoutMs ?? timeoutMs);
+          if (doc) return { status: resp.status(), url: doc.url };
+        }
+        if (body && kind) {
+          await this.showDocument(page, resp.url(), extractDocument({ bytes: body, contentType: ct, url: resp.url() }, {}, kind));
+          return { status: resp.status(), url: resp.url() };
+        }
+      }
     }
 
     // If an empty SPA root container (#root or #app) exists, wait for React/Vue hydration
@@ -284,6 +313,44 @@ export class ChromeEngine {
       this.recorder.recordStep({ url: page.url(), title: await page.title().catch(() => ''), ...(await this.traceView(page)) });
     }
     return { status, url: page.url() };
+  }
+
+  // Bytes of a document Chrome would only download, fetched with the context's cookies
+  private async fetchDocument(page: Page, url: string, timeoutMs: number): Promise<{ status: number; url: string } | null> {
+    let r;
+    try {
+      r = await page.context().request.get(url, { timeout: timeoutMs, maxRedirects: 20 });
+    } catch {
+      return null;
+    }
+    const finalUrl = r.url();
+    this.domains?.assertAllowed(finalUrl, { navigation: true });
+    const ct = r.headers()['content-type'] || '';
+    const body = await r.body().catch(() => null);
+    const kind = body ? detectDocumentKind({ bytes: body, contentType: ct, url: finalUrl }) : null;
+    if (!body || !kind) return null;
+    await this.showDocument(page, finalUrl, extractDocument({ bytes: body, contentType: ct, url: finalUrl }, {}, kind));
+    return { status: r.status(), url: finalUrl };
+  }
+
+  // Renders the extraction in the tab (screenshots, selectors) and keeps it for snapshot/markdown
+  private async showDocument(page: Page, url: string, extraction: DocumentExtraction): Promise<void> {
+    this.lastChallenge = null;
+    this.lastChallengeCooldownSec = 0;
+    await page.setContent(extraction.html, { waitUntil: 'domcontentloaded' }).catch(() => {});
+    this.documentView = { url, shownAt: page.url(), extraction };
+    if (this.recorder?.active) this.recorder.recordStep({ url, title: extraction.title });
+  }
+
+  /** The extracted document when the tab shows a PDF/DOCX/PPTX/XLSX/CSV/JSON/... response, else null */
+  public getDocumentExtraction(): DocumentExtraction | null {
+    const d = this.documentView;
+    if (!d) return null;
+    if (!this.page || this.page.isClosed() || this.page.url() !== d.shownAt) {
+      this.documentView = null;
+      return null;
+    }
+    return d.extraction;
   }
 
   // Action map of the current page for the Flight Recorder (PII-masked when masking is on)
@@ -373,8 +440,9 @@ export class ChromeEngine {
 
   public async getSemanticSnapshot(options: SnapshotOptions = {}): Promise<SemanticPageSnapshot> {
     const page = await this.ensurePage();
-    const html = await page.content();
-    const url = page.url();
+    const view = this.getDocumentExtraction();
+    const html = view ? view.html : await page.content();
+    const url = view ? this.documentView!.url : page.url();
     const doc = parseHTML(html);
     const snapshot = extractSemanticSnapshot(doc, url, options);
 
@@ -390,6 +458,8 @@ export class ChromeEngine {
 
   public async getMarkdown(options: MarkdownOptions = {}): Promise<string> {
     const page = await this.ensurePage();
+    const view = this.getDocumentExtraction();
+    if (view && !options.focusSelector && !options.excludeSelectors?.length) return view.markdown;
     const html = await page.content();
     const doc = parseHTML(html);
     return convertToMarkdown(doc, options);
@@ -841,6 +911,9 @@ export class ChromeEngine {
 
   public async reload(): Promise<{ status: number; url: string }> {
     const page = await this.ensurePage();
+    // A shown document is re-fetched and re-extracted, not reloaded (its tab holds injected HTML)
+    const shown = this.getDocumentExtraction() ? this.documentView!.url : null;
+    if (shown) return this.goto(shown);
     this.cooldown.assertClear(page.url());
     this.firewallBlock = null;
     let resp: Response | null;

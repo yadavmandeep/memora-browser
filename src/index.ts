@@ -12,6 +12,8 @@ export { parseHTML, parseFragmentInto } from './dom/parser.js';
 export { selectOne, selectAll } from './dom/selector.js';
 export { extractSemanticSnapshot } from './distiller/semantic-tree.js';
 export { convertToMarkdown } from './distiller/markdown.js';
+export { extractDocument, detectDocumentKind } from './distiller/document-extractor.js';
+export type { DocumentExtraction, DocumentKind, DocBlock, DocumentSource, DocumentExtractOptions } from './distiller/document-extractor.js';
 export { V8Sandbox } from './runtime/v8-sandbox.js';
 export { NetworkFetcher } from './network/fetcher.js';
 export { MCPServer } from './mcp/server.js';
