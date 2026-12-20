@@ -4,6 +4,7 @@ import readline from 'node:readline';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { ConfirmHandler } from '../firewall/firewall.js';
 import { ORBIS_VERSION } from '../version.js';
+import { McpBridge, McpLike } from '../mcp/bridge.js';
 import { ClientMessage, DaemonMessage, DaemonState, newEndpoint, removeState, writeState } from './state.js';
 
 // The session daemon: one long-lived MCP server (same tools, firewall and output as `orbis mcp`)
@@ -11,11 +12,6 @@ import { ClientMessage, DaemonMessage, DaemonState, newEndpoint, removeState, wr
 // Every message must carry the session token from the 0600 state file. Calls run one at a time; a
 // firewall "confirm" is sent back to the client whose call is running, which asks the person at its
 // terminal (a non-interactive client answers "no", so the action fails closed).
-
-interface McpLike {
-  receive(line: string): Promise<void>;
-  close(): Promise<void>;
-}
 
 export interface DaemonHostOptions {
   session: string;
@@ -27,13 +23,11 @@ export interface DaemonHostOptions {
 }
 
 export class DaemonHost {
-  private mcp!: McpLike;
+  private readonly bridge = new McpBridge();
   private server: net.Server | null = null;
   private readonly token = randomBytes(24).toString('hex');
   private readonly endpoint: string;
   private readonly startedAt = new Date().toISOString();
-  private nextId = 1;
-  private readonly rpcWaiters = new Map<string, (msg: any) => void>();
   private readonly confirmWaiters = new Map<string, (approved: boolean) => void>();
   private queue: Promise<unknown> = Promise.resolve();
   private active: net.Socket | null = null;
@@ -48,17 +42,15 @@ export class DaemonHost {
 
   // Handlers to pass to the MCP server: its JSON-RPC output, and the confirmation channel
   public readonly io: { write: (line: string) => void; confirm: ConfirmHandler } = {
-    write: (line) => this.onRpc(line),
+    write: (line) => this.bridge.write(line),
     confirm: (req) => this.askActiveClient(
       `Orbis firewall: the AI agent wants to ${req.summary}.\nCapability "${req.capability}" needs your approval (${req.reason}). Approve only if you asked for this.`,
     ),
   };
 
   public async start(mcp: McpLike): Promise<void> {
-    this.mcp = mcp;
     // Handshake once, without elicitation: confirmations go through io.confirm
-    await this.rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'orbis-daemon', version: ORBIS_VERSION } });
-    await this.mcp.receive(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }));
+    await this.bridge.attach(mcp, 'orbis-daemon');
 
     if (process.platform !== 'win32') { try { fs.unlinkSync(this.endpoint); } catch { /* none */ } }
     this.server = net.createServer((sock) => this.onConnection(sock));
@@ -84,29 +76,6 @@ export class DaemonHost {
     process.on('SIGTERM', () => this.shutdown('SIGTERM'));
     process.on('SIGINT', () => this.shutdown('SIGINT'));
     process.stderr.write(`[Orbis daemon] session "${this.options.session}" listening (pid ${process.pid})\n`);
-  }
-
-  private onRpc(line: string): void {
-    let msg: any;
-    try { msg = JSON.parse(line); } catch { return; }
-    if (msg.id !== undefined && msg.id !== null) {
-      const w = this.rpcWaiters.get(String(msg.id));
-      if (w) {
-        this.rpcWaiters.delete(String(msg.id));
-        w(msg);
-      }
-    }
-  }
-
-  private rpc(method: string, params: unknown): Promise<any> {
-    const id = `d${this.nextId++}`;
-    return new Promise((resolve) => {
-      this.rpcWaiters.set(id, resolve);
-      this.mcp.receive(JSON.stringify({ jsonrpc: '2.0', id, method, params })).catch((e) => {
-        this.rpcWaiters.delete(id);
-        resolve({ error: { message: e?.message || String(e) } });
-      });
-    });
   }
 
   private authorized(msg: any): boolean {
@@ -152,17 +121,16 @@ export class DaemonHost {
           return;
         case 'tools':
           this.enqueue(sock, async () => {
-            const r = await this.rpc('tools/list', {});
-            send({ type: 'tools', tools: (r.result?.tools || []).map((t: any) => ({ name: t.name, description: t.description })) });
+            const tools = await this.bridge.listTools();
+            send({ type: 'tools', tools: tools.map((t) => ({ name: t.name, description: t.description })) });
           });
           return;
         case 'call':
           if (typeof msg.tool !== 'string' || !msg.tool) { send({ type: 'error', message: 'missing tool name' }); return; }
           this.enqueue(sock, async () => {
             this.calls++;
-            const r = await this.rpc('tools/call', { name: msg.tool, arguments: msg.args ?? {} });
-            if (r.error) send({ type: 'result', text: r.error.message || 'error', isError: true });
-            else send({ type: 'result', text: (r.result?.content || []).map((c: any) => c.text ?? (c.type === 'image' ? `[image ${c.mimeType}]` : '')).join('\n'), isError: !!r.result?.isError });
+            const r = await this.bridge.callTool(msg.tool, msg.args ?? {});
+            send({ type: 'result', text: r.text, isError: r.isError });
           });
           return;
         default:
@@ -209,7 +177,7 @@ export class DaemonHost {
     removeState(this.options.session, process.pid);
     this.server?.close();
     await this.queue.catch(() => {});
-    await this.mcp?.close().catch(() => {});
+    await this.bridge.close();
     if (process.platform !== 'win32') { try { fs.unlinkSync(this.endpoint); } catch { /* gone */ } }
     process.exit(0);
   }

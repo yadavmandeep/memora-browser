@@ -1073,6 +1073,58 @@ program
     }
   });
 
+// ── A2A: other agents use Orbis through the Agent2Agent protocol ────────────────────────────────
+addPhase3Options(addAgentBrowserOptions(addFirewallOptions(addNetworkOptions(program
+  .command('a2a')
+  .description('Serve Orbis as an A2A 1.0 agent: Agent Card at /.well-known/agent-card.json, JSON-RPC (SendMessage) at /a2a. Needs a bearer token (ORBIS_A2A_TOKEN; one is generated and printed when unset)')
+  .option('--port <number>', 'Port', '8787')
+  .option('--host <string>', 'Address to listen on (non-loopback addresses need ORBIS_A2A_TOKEN set)', '127.0.0.1')
+  .option('--public-url <url>', 'URL of the /a2a endpoint as other agents reach it (default: http://host:port/a2a)')
+  .option('--engine <engine>', 'Engine backend: native, chrome, or auto', 'auto')
+  .option('--max-sessions <n>', 'Concurrent A2A contexts (one browser each; default 8)')
+  .option('--handoff-timeout <sec>', 'Seconds for human handoff challenge resolution', '300')))))
+  .action(async (opts: any) => {
+    let network: NetworkOptions;
+    let firewall: PromptFirewall | null;
+    let agentBrowser: AgentBrowserOptions;
+    try {
+      network = parseNetworkOptions(opts);
+      agentBrowser = parseAgentBrowserOptions(opts);
+      firewall = buildFirewall(opts, network);
+    } catch (e: any) {
+      fail(e.message);
+    }
+    const port = Number(opts.port);
+    if (!Number.isInteger(port) || port < 0 || port > 65535) fail(`Invalid --port "${opts.port}"`);
+    const maxSessions = opts.maxSessions !== undefined ? Number(opts.maxSessions) : undefined;
+    if (maxSessions !== undefined && (!Number.isInteger(maxSessions) || maxSessions < 1)) fail(`Invalid --max-sessions "${opts.maxSessions}"`);
+    const loopback = ['127.0.0.1', 'localhost', '::1'].includes(String(opts.host));
+    let token = process.env.ORBIS_A2A_TOKEN || '';
+    if (!token) {
+      if (!loopback) fail(`Set ORBIS_A2A_TOKEN before serving A2A on a non-loopback address (${opts.host})`);
+      const { randomBytes } = await import('node:crypto');
+      token = randomBytes(24).toString('hex');
+      process.stderr.write(`[Orbis A2A] Generated bearer token (set ORBIS_A2A_TOKEN to choose one): ${token}\n`);
+    }
+    if (firewall?.enabled) process.stderr.write(`[Orbis] ${firewall.describe().split('\n')[0]}; "confirm" actions are refused over A2A (no person to ask)\n`);
+    const { A2AServer } = await import('../a2a/server.js');
+    // One firewall for every session: one audit chain, and page text read in one A2A context is
+    // tracked when another context tries to send it elsewhere
+    const server = new A2AServer({
+      port, host: opts.host, token, publicUrl: opts.publicUrl, maxSessions,
+      createMcp: async (write) => createMcpServer(opts, network, firewall, agentBrowser, { write }),
+    });
+    try {
+      await server.start();
+    } catch (e: any) {
+      fail(e.code === 'EADDRINUSE' ? `Port ${port} is already in use (try --port ${port + 1})` : `Could not start the A2A server: ${e.message}`);
+    }
+    process.stderr.write(`[Orbis A2A] Agent Card: ${server.url}/.well-known/agent-card.json\n[Orbis A2A] JSON-RPC:   ${server.url}/a2a\n`);
+    const shutdown = async () => { await server.stop(); process.exit(0); };
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+  });
+
 // ── Session daemon: one long-lived browser shared by short CLI commands ─────────────────────────
 // `orbis daemon start` runs the MCP server (same tools, firewall and output) in the background;
 // `orbis open / snap / click / type / press / do` send it one call each. Page, cookies and @refs
