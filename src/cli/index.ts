@@ -218,7 +218,7 @@ async function checkOrbisVersion(): Promise<void> {
 
 // The MCP server for `orbis mcp` and the session daemon (`orbis daemon`), built from the same flags.
 // `extra` lets the daemon route JSON-RPC output and firewall confirmations through its socket.
-async function createMcpServer(options: any, network: NetworkOptions, firewall: PromptFirewall | null, agentBrowser: AgentBrowserOptions, extra: { write?: (line: string) => void; confirm?: ConfirmHandler } = {}) {
+async function createMcpServer(options: any, network: NetworkOptions, firewall: PromptFirewall | null, agentBrowser: AgentBrowserOptions, extra: { write?: (line: string) => void; confirm?: ConfirmHandler; throwOnError?: boolean } = {}) {
   const { MCPServer } = await import('../mcp/server.js');
   let handoffTimeoutSec: number | undefined;
   if (options.handoffTimeout !== undefined) {
@@ -243,6 +243,8 @@ async function createMcpServer(options: any, network: NetworkOptions, firewall: 
       ...(extra.confirm ? { confirm: extra.confirm } : {}),
     });
   } catch (e: any) {
+    // The A2A server builds one MCP server per session: a failure there must not exit the process
+    if (extra.throwOnError) throw e;
     fail(e.message);
   }
 }
@@ -1114,7 +1116,7 @@ addPhase3Options(addAgentBrowserOptions(addFirewallOptions(addNetworkOptions(pro
     // tracked when another context tries to send it elsewhere
     const server = new A2AServer({
       port, host: opts.host, token, publicUrl: opts.publicUrl, maxSessions,
-      createMcp: async (write) => createMcpServer(opts, network, firewall, agentBrowser, { write }),
+      createMcp: async (write) => createMcpServer(opts, network, firewall, agentBrowser, { write, throwOnError: true }),
     });
     try {
       await server.start();
@@ -1223,7 +1225,7 @@ addDaemonRunOptions(daemonCmd
   .command('run', { hidden: true })
   .description('Run the daemon in the foreground (used by "orbis daemon start")'))
   .action(async (opts: any) => {
-    const { validateSession } = await import('../daemon/state.js');
+    const { validateSession, redactDaemonArgs } = await import('../daemon/state.js');
     const { DaemonHost } = await import('../daemon/host.js');
     let network: NetworkOptions;
     let firewall: PromptFirewall | null;
@@ -1238,7 +1240,7 @@ addDaemonRunOptions(daemonCmd
       fail(e.message);
     }
     if (firewall?.enabled) process.stderr.write(`[Orbis] ${firewall.describe().split('\n')[0]}\n`);
-    const host = new DaemonHost({ session, args: rawArgsAfter('run'), idleTimeoutSec: parseIdleTimeout(opts.idleTimeout) });
+    const host = new DaemonHost({ session, args: redactDaemonArgs(rawArgsAfter('run')), idleTimeoutSec: parseIdleTimeout(opts.idleTimeout) });
     const mcp = await createMcpServer(opts, network, firewall, agentBrowser, host.io);
     try {
       await host.start(mcp);

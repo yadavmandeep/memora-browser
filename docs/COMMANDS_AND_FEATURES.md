@@ -207,6 +207,8 @@ orbis daemon stop --session shop    # or --all
 - One browser per session. Calls in a session run one at a time.
 - The daemon stops by itself after `--idle-timeout` seconds without a command (default 1800, `0` = never).
 - A tool error gives exit code 1.
+- Commands started at the same time for one session start one daemon: the others wait for it.
+- `daemon status` and `daemon list` show the start flags with secret values masked (`--proxy-bearer-token`, `--otp-auth`, `--http-header` values, and credentials or query strings in `--http-proxy` / `--otp-url`).
 - **Firewall confirmations** go to the terminal that ran the command. Only an interactive terminal can approve (`Approve? [y/N]`). A non-interactive caller, such as an AI agent's shell or a pipe, declines, so the action fails closed. Allow capabilities up front with `--firewall-allow` or a policy file.
 
 ---
@@ -291,7 +293,7 @@ orbis webdriver --port 9515 --max-sessions 8 --session-idle-timeout 300
 
 The Chrome flags cannot be combined with `--engine native`.
 
-**`--declutter [hide|reject]`** (MCP, daemon, A2A; both engines): hides cookie/consent banners and page-blocking overlays on every page as it loads, before the agent reads it. Details are in the `memora_declutter` row of the tools catalog.
+**`--declutter [hide|reject]`** (MCP, daemon, A2A; both engines): hides cookie/consent banners and page-blocking overlays on every page as it loads, before the agent reads it. After the first click or key press on a page, it only hides consent-platform banners, so a dialog the agent opens (for example an email-only login step) stays visible. Details are in the `memora_declutter` row of the tools catalog.
 
 ---
 

@@ -35,6 +35,7 @@ const PAGES: Record<string, string> = {
   '/keep': page(`<header style="position:fixed;top:0;left:0;width:100%;height:60px"><a href="/1">1</a><a href="/2">2</a><a href="/3">3</a><a href="/4">4</a><a href="/5">5</a><a href="/6">6</a></header>
     ${ARTICLE}<div class="login" style="position:fixed;top:0;left:0;width:100%;height:100%"><form><input type="text"><input type="password"><button>Sign in</button></form></div>
     <div style="position:sticky;top:0">sticky note</div>`),
+  '/opener': page(`${ARTICLE}<button id="open" onclick="var d = document.createElement('div'); d.className = 'signin'; d.setAttribute('style', 'position:fixed;top:0;left:0;width:100%;height:100%;background:#fff'); d.innerHTML = '<p>Enter your email to continue</p><input type=email><button>Continue</button>'; document.body.appendChild(d);">Log in</button>`),
   '/late': page(`${ARTICLE}<script>setTimeout(function () { var d = document.createElement('div'); d.id = 'CybotCookiebotDialog'; d.innerHTML = '<p>Late banner text</p><button>OK</button>'; document.body.appendChild(d); }, 300);</script>`),
 };
 const site = createServer((req, res) => {
@@ -122,6 +123,13 @@ async function suite(engine: 'native' | 'chrome') {
         await call(auto, 'memora_browse', { url: `${base}/late` });
         await call(auto, 'memora_wait', { kind: 'time', value: '1200' });
         assert.doesNotMatch((await call(auto, 'memora_snapshot', {})).text, /Late banner text/);
+      });
+
+      await test('chrome: a dialog the agent opens (email-only login) is not auto-hidden', async () => {
+        await call(auto, 'memora_browse', { url: `${base}/opener` });
+        assert.equal((await call(auto, 'memora_act', { actionId: '#open', type: 'click' })).isError, false);
+        await call(auto, 'memora_wait', { kind: 'time', value: '800' });
+        assert.match((await call(auto, 'memora_snapshot', {})).text, /Enter your email to continue/);
       });
     }
   } finally {

@@ -102,6 +102,38 @@ export function urlFlowValues(raw: string): string[] {
 
 const LETTER_OR_DIGIT = /[\p{L}\p{M}\p{N}]/gu;
 
+// Rolling hashes of every k-character window of a string (two independent 32-bit hashes per window).
+// `fn` returning true stops the walk.
+function forEachWindow(s: string, k: number, fn: (i: number, h1: number, h2: number) => boolean | void): void {
+  const B1 = 0x01000193;
+  const B2 = 0x5bd1e995;
+  let p1 = 1;
+  let p2 = 1;
+  for (let j = 0; j < k - 1; j++) { p1 = Math.imul(p1, B1); p2 = Math.imul(p2, B2); }
+  let h1 = 0;
+  let h2 = 0;
+  for (let j = 0; j < s.length; j++) {
+    if (j >= k) {
+      const o = s.charCodeAt(j - k);
+      h1 = (h1 - Math.imul(o, p1)) | 0;
+      h2 = (h2 - Math.imul(o, p2)) | 0;
+    }
+    const c = s.charCodeAt(j);
+    h1 = (Math.imul(h1, B1) + c) | 0;
+    h2 = (Math.imul(h2, B2) + c) | 0;
+    if (j >= k - 1 && fn(j - k + 1, fmix32(h1), fmix32(h2 ^ 0x9e3779b9))) return;
+  }
+}
+
+function fmix32(h: number): number {
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
 export class DataFlowGuard {
   public readonly minLength: number;
   private readonly maxChars: number;
@@ -110,6 +142,12 @@ export class DataFlowGuard {
   // Per-site concatenation of its chunks, rebuilt when old chunks are dropped
   private bySite = new Map<string, { text: string; url: string }>();
   private approved = new Set<string>();
+  // Bloom filter of every k-character window of the tracked text. Most windows of an outgoing value are
+  // in no site's text, and two bit lookups rule them out instead of scanning up to maxChars characters
+  // per window (seconds per value for two-byte scripts). No false negatives: a hit is confirmed by an
+  // exact search of each site's text.
+  private bloom: Uint32Array | null = null;
+  private bloomMask = 0;
 
   constructor(options: DataFlowOptions = {}) {
     this.minLength = Math.max(4, Math.floor(options.minLength ?? 10));
@@ -140,6 +178,7 @@ export class DataFlowGuard {
     }
     this.chunks.push({ site, url, text: n });
     this.total += n.length;
+    this.addToBloom(n);
     if (existing) {
       existing.text += '\u0000' + n;
       existing.url = url;
@@ -152,8 +191,33 @@ export class DataFlowGuard {
     }
   }
 
+  private addToBloom(text: string): void {
+    if (!this.bloom) {
+      // About 16 bits per tracked character (4 MB for the default 2M characters): ~1% false hits
+      let bits = 1 << 20;
+      while (bits < this.maxChars * 16 && bits < 1 << 28) bits *= 2;
+      this.bloom = new Uint32Array(bits / 32);
+      this.bloomMask = bits - 1;
+    }
+    const b = this.bloom;
+    const m = this.bloomMask;
+    forEachWindow(text, this.minLength, (_i, h1, h2) => {
+      b[(h1 & m) >>> 5] |= 1 << (h1 & 31);
+      b[(h2 & m) >>> 5] |= 1 << (h2 & 31);
+    });
+  }
+
+  private bloomHas(h1: number, h2: number): boolean {
+    const b = this.bloom;
+    if (!b) return false;
+    const m = this.bloomMask;
+    return (b[(h1 & m) >>> 5] & (1 << (h1 & 31))) !== 0 && (b[(h2 & m) >>> 5] & (1 << (h2 & 31))) !== 0;
+  }
+
   private rebuild(): void {
     this.bySite = new Map();
+    this.bloom?.fill(0);
+    for (const c of this.chunks) this.addToBloom(c.text);
     for (const c of this.chunks) {
       const e = this.bySite.get(c.site);
       if (e) {
@@ -188,12 +252,13 @@ export class DataFlowGuard {
       if (typeof raw !== 'string') continue;
       const n = normalizeFlowText(raw);
       if (n.length < k) continue;
-      // Long values (eval code) are sampled every k/2 characters: a copied run of 1.5k characters or
-      // more is still found
-      const stride = n.length <= 4096 ? 1 : Math.max(1, Math.floor(k / 2));
-      for (let i = 0; i + k <= n.length; i += stride) {
+      // Very long values are sampled every k/2 characters: a copied run of 1.5k characters or more is still found
+      const stride = n.length <= 65_536 ? 1 : Math.max(1, Math.floor(k / 2));
+      let found: FlowMatch | null = null;
+      forEachWindow(n, k, (i, h1, h2) => {
+        if (i % stride || !this.bloomHas(h1, h2)) return false;
         const w = n.slice(i, i + k);
-        if (!this.meaningful(w) || own.includes(w)) continue;
+        if (!this.meaningful(w) || own.includes(w)) return false;
         for (const [site, e] of this.bySite) {
           if (site === sinkSite || !e.text.includes(w)) continue;
           // Extend the match to show the person how much was copied (capped)
@@ -203,15 +268,18 @@ export class DataFlowGuard {
             if (!e.text.includes(next)) break;
             len++;
           }
-          return {
+          found = {
             sourceSite: site,
             sourceUrl: e.url,
             sinkSite,
             matched: n.slice(i, i + len),
             valueHash: createHash('sha256').update(n).digest('hex'),
           };
+          return true;
         }
-      }
+        return false;
+      });
+      if (found) return found;
     }
     return null;
   }
@@ -234,6 +302,7 @@ export class DataFlowGuard {
     this.chunks = [];
     this.total = 0;
     this.bySite = new Map();
+    this.bloom?.fill(0);
     this.approved.clear();
   }
 }

@@ -30,7 +30,7 @@ async function test(name: string, fn: () => void | Promise<void>) {
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbis-daemon-'));
 process.env.ORBIS_DAEMON_DIR = dir;
 const { request, liveState } = await import('../src/daemon/client.js');
-const { readState } = await import('../src/daemon/state.js');
+const { readState, redactDaemonArgs } = await import('../src/daemon/state.js');
 
 const cliPath = path.resolve('src/cli/index.ts');
 // Async on purpose: the test's HTTP server must keep answering while the CLI runs
@@ -129,6 +129,27 @@ try {
     assert.equal((ok as any).isError, false, (ok as any).text);
     assert.match((ok as any).text, /42/);
     assert.equal(asked.length, 1);
+  });
+
+  await test('two commands starting the same session at once start one daemon', async () => {
+    const [x, y] = await Promise.all([orbis('open', `${base}/`, '--session', 'race'), orbis('open', `${base}/next`, '--session', 'race')]);
+    assert.equal(x.code, 0, x.err);
+    assert.equal(y.code, 0, y.err);
+    const started = [x, y].filter((r) => /started daemon for session "race"/.test(r.err)).length;
+    assert.equal(started, 1, x.err + y.err);
+    assert.equal((await orbis('daemon', 'list')).out.split('\n').filter((l) => l.startsWith('race\t')).length, 1);
+    assert.equal(fs.existsSync(path.join(dir, 'race.lock')), false, 'the start lock is released');
+  });
+
+  await test('daemon status and list mask secret flag values', async () => {
+    assert.deepEqual(
+      redactDaemonArgs(['--proxy-bearer-token', 'tok123', '--http-header', 'X-Api-Key: k123', '--http-proxy=http://u:pw@proxy:8080', '--otp-url', 'https://mail.test/otp?key=abc', '--engine', 'native']),
+      ['--proxy-bearer-token', '***', '--http-header', 'X-Api-Key: ***', '--http-proxy=http://***:***@proxy:8080/', '--otp-url', 'https://mail.test/otp?***', '--engine', 'native'],
+    );
+    assert.equal((await orbis('daemon', 'start', '--session', 'sec', '--proxy-bearer-token', 'tok123', '--http-header', 'X-Api-Key: k123')).code, 0);
+    const st = (await orbis('daemon', 'status', '--session', 'sec')).out + (await orbis('daemon', 'list')).out + fs.readFileSync(path.join(dir, 'sec.json'), 'utf8');
+    assert.match(st, /--proxy-bearer-token \*\*\*/);
+    assert.doesNotMatch(st, /tok123|k123/);
   });
 
   await test('stop removes the session; idle timeout stops a daemon by itself', async () => {

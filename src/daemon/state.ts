@@ -91,3 +91,40 @@ export function listSessions(): string[] {
     return [];
   }
 }
+
+// The daemon's flags as `orbis daemon status / list` show them (and as its state file keeps them):
+// agents read that output, so secret values are masked. The daemon itself gets the real flags.
+const SECRET_VALUE_FLAGS = new Set(['--proxy-bearer-token', '--otp-auth']);
+const URL_VALUE_FLAGS = new Set(['--http-proxy', '--otp-url']);
+
+export function redactDaemonArgs(args: string[]): string[] {
+  const maskUrl = (v: string) => {
+    try {
+      const u = new URL(v);
+      if (u.username) u.username = '***';
+      if (u.password) u.password = '***';
+      if (u.search) u.search = '?***';
+      return u.toString();
+    } catch {
+      return '***';
+    }
+  };
+  const mask = (flag: string, v: string) => {
+    if (SECRET_VALUE_FLAGS.has(flag)) return '***';
+    if (URL_VALUE_FLAGS.has(flag)) return maskUrl(v);
+    if (flag === '--http-header') return v.includes(':') ? `${v.slice(0, v.indexOf(':'))}: ***` : '***';
+    return v;
+  };
+  const out: string[] = [];
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    const eq = a.indexOf('=');
+    if (a.startsWith('--') && eq > 0) {
+      out.push(`${a.slice(0, eq)}=${mask(a.slice(0, eq), a.slice(eq + 1))}`);
+      continue;
+    }
+    out.push(a);
+    if ((SECRET_VALUE_FLAGS.has(a) || URL_VALUE_FLAGS.has(a) || a === '--http-header') && k + 1 < args.length) out.push(mask(a, args[++k]));
+  }
+  return out;
+}

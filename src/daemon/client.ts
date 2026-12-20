@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import net from 'node:net';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
@@ -81,10 +82,43 @@ export async function liveState(session: string): Promise<DaemonState | null> {
 
 // Start a daemon in the background (detached), or return the running one. `args` are the flags for
 // `orbis daemon run` (engine, firewall, proxy, ...). `entry` is the CLI script to run.
+// Commands started at the same time (agents run shell commands in parallel) must not each spawn a
+// daemon: a lock file lets one of them spawn while the others wait for that daemon.
 export async function ensureDaemon(session: string, args: string[], entry: string, opts: { waitMs?: number } = {}): Promise<{ state: DaemonState; started: boolean }> {
-  const running = await liveState(session);
-  if (running) return { state: running, started: false };
+  const waitMs = opts.waitMs ?? 30_000;
+  const deadline = Date.now() + waitMs + 5_000;
   fs.mkdirSync(daemonDir(), { recursive: true, mode: 0o700 });
+  const lock = path.join(daemonDir(), `${session}.lock`);
+  for (;;) {
+    const running = await liveState(session);
+    if (running) return { state: running, started: false };
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(lock, 'wx', 0o600);
+    } catch (e: any) {
+      if (e?.code !== 'EEXIST') throw e;
+    }
+    if (fd !== null) {
+      fs.closeSync(fd);
+      try {
+        // Another command may have finished starting it between the check above and the lock
+        const now = await liveState(session);
+        if (now) return { state: now, started: false };
+        return { state: await spawnDaemon(session, args, entry, waitMs), started: true };
+      } finally {
+        try { fs.unlinkSync(lock); } catch { /* gone */ }
+      }
+    }
+    // Someone else is starting it. A lock left by a command that was killed mid-start goes stale.
+    try {
+      if (Date.now() - fs.statSync(lock).mtimeMs > waitMs + 5_000) fs.unlinkSync(lock);
+    } catch { /* removed meanwhile */ }
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for another command to start the Orbis daemon for session "${session}" (lock ${lock})`);
+    await new Promise((r) => setTimeout(r, 150));
+  }
+}
+
+async function spawnDaemon(session: string, args: string[], entry: string, waitMs: number): Promise<DaemonState> {
   const log = fs.openSync(logPath(session), 'a', 0o600);
   const child = spawn(process.execPath, [...process.execArgv, entry, 'daemon', 'run', '--session', session, ...args], {
     detached: true, stdio: ['ignore', log, log], windowsHide: true, env: process.env,
@@ -93,13 +127,13 @@ export async function ensureDaemon(session: string, args: string[], entry: strin
   fs.closeSync(log);
   let exited: number | null = null;
   child.once('exit', (code) => { exited = code ?? -1; });
-  const deadline = Date.now() + (opts.waitMs ?? 30_000);
+  const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
     if (exited !== null) break;
     const s = readState(session);
     if (s && s.pid === child.pid) {
       const live = await liveState(session);
-      if (live) return { state: live, started: true };
+      if (live) return live;
     }
     await new Promise((r) => setTimeout(r, 150));
   }

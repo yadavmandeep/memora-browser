@@ -56,7 +56,7 @@ export class A2AServer {
 
   public async start(): Promise<void> {
     // The tool list (skills) comes from a throwaway session so the card is complete before any call
-    const probe = await this.newSession();
+    const probe = this.newSession();
     await probe.ready;
     this.skills = (await probe.bridge.listTools()).map((t) => {
       const id = t.name.replace(/^memora_/, '');
@@ -107,7 +107,7 @@ export class A2AServer {
     };
   }
 
-  private async newSession(): Promise<Session> {
+  private newSession(): Session {
     const bridge = new McpBridge();
     const ready = (async () => {
       const mcp = await this.options.createMcp(bridge.write);
@@ -119,13 +119,21 @@ export class A2AServer {
   private async session(contextId: string): Promise<Session> {
     let s = this.sessions.get(contextId);
     if (!s) {
+      // Nothing is awaited between the lookup and set(): concurrent first messages of one context share
+      // one session. An evicted session closes once its running call has finished (bridge.close waits).
       const max = this.options.maxSessions ?? 8;
       while (this.sessions.size >= max) {
         const oldest = [...this.sessions.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
-        await this.dropSession(oldest[0]);
+        void this.dropSession(oldest[0]);
       }
-      s = await this.newSession();
-      this.sessions.set(contextId, s);
+      const created = this.newSession();
+      this.sessions.set(contextId, created);
+      // A session that failed to start is forgotten, so the next message of this context tries again
+      created.ready.catch(() => {
+        if (this.sessions.get(contextId) === created) this.sessions.delete(contextId);
+        created.bridge.close().catch(() => {});
+      });
+      s = created;
     }
     s.lastUsed = Date.now();
     await s.ready;

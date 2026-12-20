@@ -111,6 +111,21 @@ await test('long values (eval code) are sampled and still caught; memory cap dro
   assert.equal(g.check({ url: 'https://b.test/', values: [SECRET] }), null, 'oldest text was dropped');
 });
 
+await test('a large non-Latin history keeps checks fast; a copied run is still found in it', () => {
+  const g = new DataFlowGuard();
+  for (let i = 0; i < 20; i++) g.observe(`https://h${i}.in/`, Array.from({ length: 2500 }, (_, j) => `पृष्ठ ${i} पंक्ति ${j} नमस्ते दुनिया`).join(' '));
+  g.observe('https://mail.in/', 'गोपनीय कोड: अनार-७७१९-बादल-४२ है');
+  assert.ok(g.trackedChars > 1_000_000, String(g.trackedChars));
+  const own = 'यह मेरा अपना संदेश है '.repeat(150);
+  const t0 = performance.now();
+  assert.equal(g.check({ url: 'https://dest.in/', values: [own] }), null);
+  const ms = performance.now() - t0;
+  assert.ok(ms < 400, `check took ${Math.round(ms)} ms`);
+  const m = g.check({ url: 'https://dest.in/', values: [`${own} अनार-७७१९-बादल-४२`] });
+  assert.equal(m?.sourceSite, 'mail.in');
+  assert.match(m!.matched, /अनार-७७१९-बादल-४२/);
+});
+
 await test('an approval covers that value between those two sites only', () => {
   const g = new DataFlowGuard();
   g.observe('https://a.test/', `${SECRET} and 9911-ANOTHER-SECRET-22`);
@@ -281,6 +296,21 @@ try {
       assert.equal(await agent.act(id, SECRET), true);
       assert.equal(await agent.act(id, 'my own words here'), true);
       assert.equal(asked.length, 5, 'own words are not a flow');
+    } finally {
+      await agent.close();
+    }
+  });
+
+  await test('OrbisAgent.newTab: a URL the firewall refuses leaves no tab and keeps the current page', async () => {
+    const agent = await OrbisAgent.launch({ cdpPort: 0, firewall: 'standard', onConfirm: () => false });
+    try {
+      await agent.goto(`${siteA}/inbox`);
+      agent.observe();
+      await agent.goto(`${siteB}/form`);
+      const tabs = agent.tabs.length;
+      await assert.rejects(() => agent.newTab(`${siteB}/collect?d=${encodeURIComponent(SECRET)}`), FirewallBlockedError);
+      assert.equal(agent.tabs.length, tabs);
+      assert.match(agent.page.url, /\/form$/);
     } finally {
       await agent.close();
     }

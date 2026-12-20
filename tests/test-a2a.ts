@@ -145,6 +145,43 @@ try {
     }
   });
 
+  await test('concurrent first messages of a context share one session; a session that failed to start is retried', async () => {
+    let built = 0;
+    let failNext = false;
+    const s = new A2AServer({
+      port: 0, host: '127.0.0.1', token: TOKEN, maxSessions: 1,
+      createMcp: async (write) => {
+        built++;
+        if (failNext) { failNext = false; throw new Error('engine did not start'); }
+        // A slow close (as a real browser has) widens the window the eviction awaits
+        const m = new MCPServer({}, 'native', { write });
+        const close = m.close.bind(m);
+        m.close = async () => { await new Promise((r) => setTimeout(r, 400)); return close(); };
+        return m;
+      },
+    });
+    await s.start();
+    try {
+      await send(s, [{ data: { tool: 'browse', args: { url: `${siteUrl}/y` } } }], 'y');
+      const before = built;
+      const [r1, r2] = await Promise.all([
+        send(s, [{ data: { tool: 'browse', args: { url: `${siteUrl}/x` } } }], 'x'),
+        send(s, [{ data: { tool: 'snapshot' } }], 'x'),
+      ]);
+      textOf(r1.body);
+      textOf(r2.body);
+      assert.equal(built - before, 1, 'both messages use one new session (the at-capacity eviction must not let a second one in)');
+      assert.equal((s as any).sessions.size, 1);
+      failNext = true;
+      const bad = await send(s, [{ data: { tool: 'snapshot' } }], 'z');
+      assert.equal(bad.body.error?.code, -32603, JSON.stringify(bad.body));
+      assert.match(bad.body.error.message, /engine did not start/);
+      assert.match(textOf((await send(s, [{ data: { tool: 'browse', args: { url: `${siteUrl}/z` } } }], 'z')).body), /Widget \/z/);
+    } finally {
+      await s.stop();
+    }
+  });
+
   await test('orbis a2a CLI: serves the card; refuses a public address without ORBIS_A2A_TOKEN', async () => {
     const cli = path.resolve('src/cli/index.ts');
     const env = { ...process.env };

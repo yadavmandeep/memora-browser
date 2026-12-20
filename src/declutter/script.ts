@@ -166,15 +166,23 @@ export function declutterCall(cfg: DeclutterConfig): string {
 }
 
 // Installed in every document when Orbis runs with --declutter: runs when the page is parsed and loaded,
-// twice more for late popups, and (where MutationObserver works) on new nodes for the first 15 s.
+// twice more for late popups, and (where MutationObserver works) on new nodes for the first 15 s. After
+// the first click or key press on the page, these runs hide only consent-platform banners: an overlay
+// that appears then was most likely opened by the agent (memora_declutter still checks layout).
 export function declutterInitScript(cfg: DeclutterConfig): string {
   const c = JSON.stringify({ mode: cfg.mode, structural: cfg.structural !== false });
   return `${INIT_ALWAYS_MARKER}(() => {
   if (window.__orbisDeclutterInstalled) return;
   window.__orbisDeclutterInstalled = true;
   const fn = ${DECLUTTER_FN};
+  const cfg = ${c};
   const log = [];
-  const run = () => { try { const r = fn(${c}); if (r.hidden.length || r.rejected.length) log.push(r); } catch (e) {} };
+  // Once the page has been clicked or typed in, an overlay that shows up is most likely one the agent
+  // opened (a login or address dialog), so later runs only handle consent platforms, not layout
+  let touched = false;
+  const touch = () => { touched = true; };
+  for (const t of ['pointerdown', 'mousedown', 'click', 'keydown', 'input', 'submit']) window.addEventListener(t, touch, true);
+  const run = () => { try { const r = fn(touched ? Object.assign({}, cfg, { structural: false }) : cfg); if (r.hidden.length || r.rejected.length) log.push(r); } catch (e) {} };
   Object.defineProperty(window, '__orbisDeclutterLog', { value: log, enumerable: false });
   // Native engine: the document is already parsed when init scripts run, and it fires no load events
   if (document.body && document.body.firstChild) { run(); setTimeout(run, 0); setTimeout(run, 500); }

@@ -6,6 +6,7 @@ import { RemoteOrbisAgent, RemoteAgentOptions } from './remote-agent.js';
 import type { ChallengeSignal } from '../challenge/detector.js';
 import { PromptFirewall, ActionRequest, ConfirmHandler, ContentResult } from '../firewall/firewall.js';
 import { urlFlowValues, type FlowSink } from '../firewall/dataflow.js';
+import { FirewallBlockedError } from '../firewall/errors.js';
 import type { Capability, FirewallPolicyInput, FirewallPreset } from '../firewall/policy.js';
 import {
   BrowserOptions,
@@ -264,11 +265,21 @@ export class OrbisAgent {
    */
   public async newTab(url?: string, options?: { isolated?: boolean; switch?: boolean }): Promise<OrbisPage> {
     const page = this.browser.newPage({ isolated: options?.isolated });
+    if (url) {
+      try {
+        await this.guarded(this.request('newTab', 'navigate', { url }), () => page.goto(url), { url, values: urlFlowValues(url), navigation: true });
+      } catch (err) {
+        // A URL the firewall refused leaves no tab behind, and the current page stays current
+        if (err instanceof FirewallBlockedError) {
+          page.close();
+          throw err;
+        }
+        if (options?.switch !== false) this.page = page;
+        throw err;
+      }
+    }
     if (options?.switch !== false) {
       this.page = page;
-    }
-    if (url) {
-      await this.guarded(this.request('newTab', 'navigate', { url }), () => page.goto(url), { url, values: urlFlowValues(url), navigation: true });
     }
     return page;
   }
