@@ -8,7 +8,7 @@ import { NetworkOptions } from '../types/index.js';
 import { redactProxyUrl, validateProxyUrl } from '../network/proxy.js';
 import { renderOrbisBanner } from './banner.js';
 import { formatChallenge } from '../challenge/detector.js';
-import { PromptFirewall } from '../firewall/firewall.js';
+import { PromptFirewall, type ConfirmHandler } from '../firewall/firewall.js';
 import { CAPABILITIES, Capability, FirewallPolicyInput, isPreset, loadPolicyFile, resolvePolicy } from '../firewall/policy.js';
 import { verifyAuditLog } from '../firewall/audit.js';
 import { ORBIS_VERSION } from '../version.js';
@@ -214,6 +214,37 @@ async function checkOrbisVersion(): Promise<void> {
   }
 }
 
+// The MCP server for `orbis mcp` and the session daemon (`orbis daemon`), built from the same flags.
+// `extra` lets the daemon route JSON-RPC output and firewall confirmations through its socket.
+async function createMcpServer(options: any, network: NetworkOptions, firewall: PromptFirewall | null, agentBrowser: AgentBrowserOptions, extra: { write?: (line: string) => void; confirm?: ConfirmHandler } = {}) {
+  const { MCPServer } = await import('../mcp/server.js');
+  let handoffTimeoutSec: number | undefined;
+  if (options.handoffTimeout !== undefined) {
+    handoffTimeoutSec = Number(options.handoffTimeout);
+    if (!Number.isInteger(handoffTimeoutSec) || handoffTimeoutSec < 10) fail(`Invalid --handoff-timeout "${options.handoffTimeout}": expected whole seconds >= 10`);
+  }
+  let confirmTimeoutSec: number | undefined;
+  if (options.confirmTimeout !== undefined) {
+    confirmTimeoutSec = Number(options.confirmTimeout);
+    if (!Number.isInteger(confirmTimeoutSec) || confirmTimeoutSec < 5) fail(`Invalid --confirm-timeout "${options.confirmTimeout}": expected whole seconds >= 5`);
+  }
+  try {
+    // WebMCP, login helpers, live view / video and payments (its init script, the WebMCP shim, is
+    // installed in every engine the server runs)
+    const phase3 = buildPhase3Module(options, network, network.requestSigner as RequestSigner | undefined);
+    return new MCPServer(network, agentBrowser.engine, {
+      handoffTimeoutSec, confirmTimeoutSec, firewall: firewall ?? undefined,
+      record: options.record, chromeRetry: !!options.chromeRetry,
+      chrome: agentBrowser.chrome, emulation: agentBrowser.emulation, maskPII: agentBrowser.maskPII,
+      toolModules: [phase3],
+      ...(extra.write ? { write: extra.write } : {}),
+      ...(extra.confirm ? { confirm: extra.confirm } : {}),
+    });
+  } catch (e: any) {
+    fail(e.message);
+  }
+}
+
 async function runServer(options: any): Promise<void> {
   checkOrbisVersion().catch(() => {});
 
@@ -231,31 +262,7 @@ async function runServer(options: any): Promise<void> {
 
   // MCP stdio mode for AI Coding Assistants (Cursor, Claude Desktop, Antigravity, Windsurf)
   if (options.mcp) {
-    const { MCPServer } = await import('../mcp/server.js');
-    let handoffTimeoutSec: number | undefined;
-    if (options.handoffTimeout !== undefined) {
-      handoffTimeoutSec = Number(options.handoffTimeout);
-      if (!Number.isInteger(handoffTimeoutSec) || handoffTimeoutSec < 10) fail(`Invalid --handoff-timeout "${options.handoffTimeout}": expected whole seconds >= 10`);
-    }
-    let confirmTimeoutSec: number | undefined;
-    if (options.confirmTimeout !== undefined) {
-      confirmTimeoutSec = Number(options.confirmTimeout);
-      if (!Number.isInteger(confirmTimeoutSec) || confirmTimeoutSec < 5) fail(`Invalid --confirm-timeout "${options.confirmTimeout}": expected whole seconds >= 5`);
-    }
-    let mcp;
-    try {
-      // WebMCP, login helpers, live view / video and payments (its init script, the WebMCP shim, is
-      // installed in every engine the server runs)
-      const phase3 = buildPhase3Module(options, network, network.requestSigner as RequestSigner | undefined);
-      mcp = new MCPServer(network, agentBrowser.engine, {
-        handoffTimeoutSec, confirmTimeoutSec, firewall: firewall ?? undefined,
-        record: options.record, chromeRetry: !!options.chromeRetry,
-        chrome: agentBrowser.chrome, emulation: agentBrowser.emulation, maskPII: agentBrowser.maskPII,
-        toolModules: [phase3],
-      });
-    } catch (e: any) {
-      fail(e.message);
-    }
+    const mcp = await createMcpServer(options, network, firewall, agentBrowser);
     mcp.start();
     return;
   }
@@ -1065,5 +1072,251 @@ program
       process.exit(1);
     }
   });
+
+// ── Session daemon: one long-lived browser shared by short CLI commands ─────────────────────────
+// `orbis daemon start` runs the MCP server (same tools, firewall and output) in the background;
+// `orbis open / snap / click / type / press / do` send it one call each. Page, cookies and @refs
+// persist between commands, and each command's output is only that call's text (no MCP framing).
+
+function addDaemonRunOptions(cmd: Command): Command {
+  return addPhase3Options(addAgentBrowserOptions(addFirewallOptions(addNetworkOptions(cmd
+    .option('--session <name>', 'Session name (default: $ORBIS_SESSION or "default"); each session is its own browser')
+    .option('--engine <engine>', 'Engine backend: native, chrome, or auto', 'auto')
+    .option('--handoff-timeout <sec>', 'Seconds for human handoff challenge resolution', '300')
+    .option('--idle-timeout <sec>', 'Stop the daemon after this many seconds without a command (default: 1800, 0: never)')))));
+}
+
+// Raw flags after a subcommand word, without --session (the daemon is given its own)
+function rawArgsAfter(word: string): string[] {
+  const argv = process.argv.slice(2);
+  const i = argv.indexOf(word);
+  const rest = i >= 0 ? argv.slice(i + 1) : [];
+  const out: string[] = [];
+  for (let k = 0; k < rest.length; k++) {
+    if (rest[k] === '--session') { k++; continue; }
+    if (rest[k].startsWith('--session=')) continue;
+    out.push(rest[k]);
+  }
+  return out;
+}
+
+function parseIdleTimeout(v: unknown): number | undefined {
+  if (v === undefined) return undefined;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 0) fail(`Invalid --idle-timeout "${v}": expected whole seconds >= 0`);
+  return n;
+}
+
+async function daemonState(session: string, autoStart: boolean) {
+  const { liveState, ensureDaemon } = await import('../daemon/client.js');
+  if (!autoStart) {
+    const s = await liveState(session);
+    if (!s) {
+      const { NoDaemonError } = await import('../daemon/client.js');
+      fail(new NoDaemonError(session).message);
+    }
+    return s;
+  }
+  const { state, started } = await ensureDaemon(session, [], process.argv[1]);
+  if (started) process.stderr.write(`[Orbis] started daemon for session "${session}" (default settings; use "orbis daemon start" for engine/firewall flags)\n`);
+  return state;
+}
+
+// One tool call through the session daemon; prints the text and exits 1 on a tool error
+async function daemonCall(sessionOpt: string | undefined, tool: string, args: Record<string, unknown>): Promise<void> {
+  let session: string;
+  try {
+    const { validateSession } = await import('../daemon/state.js');
+    session = validateSession(sessionOpt);
+  } catch (e: any) {
+    fail(e.message);
+  }
+  try {
+    const state = await daemonState(session, true);
+    const { request } = await import('../daemon/client.js');
+    const name = tool.startsWith('memora_') || tool.startsWith('orbis_') ? tool : `memora_${tool}`;
+    const r = await request(state, { method: 'call', tool: name, args });
+    if (r.type !== 'result') fail(`Unexpected daemon reply: ${r.type}`);
+    process.stdout.write(r.text.endsWith('\n') ? r.text : r.text + '\n');
+    process.exit(r.isError ? 1 : 0);
+  } catch (e: any) {
+    fail(e.message);
+  }
+}
+
+const daemonCmd = program
+  .command('daemon')
+  .description('Session daemon: a long-lived browser that short commands share (orbis open / snap / click / type / press / do)');
+
+addDaemonRunOptions(daemonCmd
+  .command('start')
+  .description('Start the daemon for a session in the background (no-op if it is running)'))
+  .action(async (opts: any) => {
+    const { validateSession } = await import('../daemon/state.js');
+    const { ensureDaemon } = await import('../daemon/client.js');
+    try {
+      const session = validateSession(opts.session);
+      parseIdleTimeout(opts.idleTimeout);
+      const { state, started } = await ensureDaemon(session, rawArgsAfter('start'), process.argv[1]);
+      console.log(started ? `✓ Orbis daemon started for session "${session}" (pid ${state.pid})` : `Orbis daemon for session "${session}" is already running (pid ${state.pid}); stop it first to change its flags`);
+      process.exit(0);
+    } catch (e: any) {
+      fail(e.message);
+    }
+  });
+
+addDaemonRunOptions(daemonCmd
+  .command('run', { hidden: true })
+  .description('Run the daemon in the foreground (used by "orbis daemon start")'))
+  .action(async (opts: any) => {
+    const { validateSession } = await import('../daemon/state.js');
+    const { DaemonHost } = await import('../daemon/host.js');
+    let network: NetworkOptions;
+    let firewall: PromptFirewall | null;
+    let agentBrowser: AgentBrowserOptions;
+    let session: string;
+    try {
+      session = validateSession(opts.session);
+      network = parseNetworkOptions(opts);
+      agentBrowser = parseAgentBrowserOptions(opts);
+      firewall = buildFirewall(opts, network);
+    } catch (e: any) {
+      fail(e.message);
+    }
+    if (firewall?.enabled) process.stderr.write(`[Orbis] ${firewall.describe().split('\n')[0]}\n`);
+    const host = new DaemonHost({ session, args: rawArgsAfter('run'), idleTimeoutSec: parseIdleTimeout(opts.idleTimeout) });
+    const mcp = await createMcpServer(opts, network, firewall, agentBrowser, host.io);
+    try {
+      await host.start(mcp);
+    } catch (e: any) {
+      fail(`Could not start the daemon for session "${session}": ${e.message}`);
+    }
+  });
+
+daemonCmd
+  .command('stop')
+  .description('Stop the daemon of a session')
+  .option('--session <name>', 'Session name')
+  .option('--all', 'Stop every running session')
+  .action(async (opts: any) => {
+    const { validateSession, listSessions } = await import('../daemon/state.js');
+    const { liveState, request } = await import('../daemon/client.js');
+    try {
+      const sessions = opts.all ? listSessions() : [validateSession(opts.session)];
+      let stopped = 0;
+      for (const s of sessions) {
+        const state = await liveState(s);
+        if (!state) { if (!opts.all) console.log(`No daemon running for session "${s}"`); continue; }
+        await request(state, { method: 'stop' }, { timeoutMs: 10_000 }).catch(() => null);
+        console.log(`✓ Stopped session "${s}"`);
+        stopped++;
+      }
+      if (opts.all && !stopped) console.log('No daemons running');
+      process.exit(0);
+    } catch (e: any) {
+      fail(e.message);
+    }
+  });
+
+daemonCmd
+  .command('status')
+  .description('Show the daemon of a session (exit code 1 if none is running)')
+  .option('--session <name>', 'Session name')
+  .action(async (opts: any) => {
+    const { validateSession } = await import('../daemon/state.js');
+    const { liveState, request } = await import('../daemon/client.js');
+    try {
+      const session = validateSession(opts.session);
+      const state = await liveState(session);
+      if (!state) { console.log(`No daemon running for session "${session}"`); process.exit(1); }
+      const r = await request(state, { method: 'status' });
+      if (r.type !== 'status') fail('unexpected reply');
+      console.log(`Session "${r.session}": pid ${r.pid}, Orbis ${r.version}, started ${r.startedAt}, ${r.calls} call(s), idle ${r.idleSec}s${r.args.length ? `, flags: ${r.args.join(' ')}` : ''}`);
+      process.exit(0);
+    } catch (e: any) {
+      fail(e.message);
+    }
+  });
+
+daemonCmd
+  .command('list')
+  .description('List running session daemons')
+  .action(async () => {
+    const { listSessions } = await import('../daemon/state.js');
+    const { liveState } = await import('../daemon/client.js');
+    const rows: string[] = [];
+    for (const s of listSessions()) {
+      const state = await liveState(s);
+      if (state) rows.push(`${s}\tpid ${state.pid}\tsince ${state.startedAt}${state.args.length ? `\t${state.args.join(' ')}` : ''}`);
+    }
+    console.log(rows.length ? rows.join('\n') : 'No daemons running');
+    process.exit(0);
+  });
+
+daemonCmd
+  .command('tools')
+  .description('List the tools the daemon offers (names usable with "orbis do")')
+  .option('--session <name>', 'Session name')
+  .action(async (opts: any) => {
+    const { validateSession } = await import('../daemon/state.js');
+    const { request } = await import('../daemon/client.js');
+    try {
+      const state = await daemonState(validateSession(opts.session), true);
+      const r = await request(state, { method: 'tools' });
+      if (r.type !== 'tools') fail('unexpected reply');
+      console.log(r.tools.map((t) => `${t.name.replace(/^memora_/, '')}\t${t.description.split('. ')[0]}`).join('\n'));
+      process.exit(0);
+    } catch (e: any) {
+      fail(e.message);
+    }
+  });
+
+program
+  .command('do <tool> [json]')
+  .description('Call any tool on the session daemon, e.g. orbis do wait \'{"kind":"text","value":"Done"}\' (tool name with or without "memora_")')
+  .option('--session <name>', 'Session name')
+  .action(async (tool: string, json: string | undefined, opts: any) => {
+    let args: Record<string, unknown> = {};
+    if (json !== undefined) {
+      try {
+        args = JSON.parse(json);
+      } catch (e: any) {
+        fail(`Arguments must be a JSON object: ${e.message}`);
+      }
+      if (!args || typeof args !== 'object' || Array.isArray(args)) fail('Arguments must be a JSON object');
+    }
+    await daemonCall(opts.session, tool, args);
+  });
+
+program
+  .command('open <url>')
+  .description('Session daemon: load a URL and print the page (starts the daemon if needed)')
+  .option('--session <name>', 'Session name')
+  .action(async (url: string, opts: any) => daemonCall(opts.session, 'browse', { url }));
+
+program
+  .command('snap')
+  .description('Session daemon: print the current page (or only what changed since the last view with --delta)')
+  .option('--session <name>', 'Session name')
+  .option('--delta', 'Only what changed since the last view')
+  .action(async (opts: any) => daemonCall(opts.session, 'snapshot', opts.delta ? { mode: 'delta' } : {}));
+
+program
+  .command('click <target>')
+  .description('Session daemon: click an element by @ref or CSS selector')
+  .option('--session <name>', 'Session name')
+  .action(async (target: string, opts: any) => daemonCall(opts.session, 'act', { actionId: target, type: 'click' }));
+
+program
+  .command('type <target> <text>')
+  .description('Session daemon: type text into a field (@ref or CSS selector), replacing its value')
+  .option('--session <name>', 'Session name')
+  .action(async (target: string, text: string, opts: any) => daemonCall(opts.session, 'act', { actionId: target, type: 'type', text }));
+
+program
+  .command('press <key> [target]')
+  .description('Session daemon: press a key or chord (e.g. Enter, Control+A), optionally on an element')
+  .option('--session <name>', 'Session name')
+  .action(async (key: string, target: string | undefined, opts: any) => daemonCall(opts.session, 'act', { type: 'press', key, ...(target ? { actionId: target } : {}) }));
 
 program.parse(process.argv);
