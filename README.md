@@ -144,6 +144,9 @@ Orbis runs as a local stdio MCP server for coding and desktop agents. Add this t
 - `memora_extract_schema` / `orbis_extract_schema`: Extracts structured JSON matching a schema from JSON-LD, microdata, and DOM.
 - `memora_firewall`: Inspects the active prompt-injection firewall policy and audit log status.
 - `memora_handoff`: Opens a visible browser window when human intervention is needed for 2FA or a CAPTCHA challenge.
+- `memora_a11y`: Accessibility audit of the page (WCAG criterion, impact and element per issue; text contrast on the Chrome engine). Automated checks find only part of the barriers people meet.
+- `memora_vitals`: Chrome engine: LCP, CLS, INP, FCP and TTFB of the current load, rated against Google's thresholds (a lab measurement, not field data).
+- `memora_visual`: Visual regression: save a screenshot baseline, compare later, and get the changed pixels, changed area and a diff image.
 
 ---
 

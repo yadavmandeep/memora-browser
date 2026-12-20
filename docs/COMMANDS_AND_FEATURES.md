@@ -427,6 +427,9 @@ Orbis exposes its MCP tools over stdio (the catalog below; `tools/list` is the a
 | | `memora_webmcp` | Lists / calls the page's WebMCP tools (shim installed before page scripts) | `action` (`list`, `call`), `name`, `args` |
 | | `memora_live` / `memora_record_video` | Token-protected live view on 127.0.0.1 (take-over on Chrome); MP4 or HTML replay recording | `action`, `takeover`, `snapshot`; `name` |
 | | `memora_pay` | HTTP 402 (x402, pay per crawl): quote, then pay after a person approves | `action` (`quote`, `pay`), `url`, `option` |
+| **QA** | `memora_a11y` | Accessibility audit: alt text, form labels, button/link names, page language and title, heading order, ARIA roles and references, focusable content in `aria-hidden`, positive `tabindex`, zoom-blocking viewport, duplicate ids; text contrast on Chrome. Each issue has WCAG criterion, impact and element | `contrast`, `maxFindings` |
+| | `memora_vitals` | Chrome: LCP, CLS, INP (after interactions), FCP, TTFB with good / needs improvement / poor ratings; lab measurement, not field data | `settleMs` |
+| | `memora_visual` | Visual regression: save a screenshot baseline, compare later (changed pixels, changed area, `<name>.diff.png` with changes in red) | `action` (`baseline`, `compare`, `list`, `delete`), `name`, `fullPage`, `actionId`, `threshold`, `maxDiffPercent` |
 | **Memory & Context** | `memora_blackboard` | **Cross-tab shared working memory & fact tracker** | `action` (`summary`, `record_fact`, `set_var`, `get_var`, `clear`) |
 | **Safety & Control** | `memora_fork` | Clones current page into new tab in 5ms | `none` |
 | | `memora_eval` | Executes JavaScript inside page context | `script` |
