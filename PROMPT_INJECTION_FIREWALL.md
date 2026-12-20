@@ -140,6 +140,30 @@ Each MCP tool and SDK method maps to one **capability**; the policy gives each c
 
 Blocked calls return an MCP tool error (`isError: true`) that tells the model not to retry another way and to tell the user. The `memora_firewall` tool lets the model read the policy and recent audit entries; there is deliberately **no** tool to change the policy.
 
+### Cross-site data-flow gate
+
+`src/firewall/dataflow.ts`. Capability gates decide *whether* an agent may type or navigate; they do not look at *what* it sends. An injected page can ask the agent to copy text it read on another site (an inbox, a dashboard, a one-time code) into a form or URL it controls. This gate stops that flow.
+
+1. **Tracking.** Every piece of page text handed to the model (everything that goes through `processContent`) is remembered under its **site**, the registrable domain of the page (`login.example.com` and `www.example.com` are one site; `alice.github.io` and `mallory.github.io` are two). Output that mixes several sites (`memora_smart_search`, `memora_blackboard`, `memora_tabs`) is stored as "several sites" and matches any destination. At most 2,000,000 characters are kept; the oldest text is dropped first.
+2. **Sinks.** Before a call runs, the values it sends out are checked against the text read on *other* sites:
+
+   | Tool | Values checked | Destination |
+   |---|---|---|
+   | `memora_act` `type` / `fill` / `select` | `text` / `value` | current page |
+   | `memora_fill_form` | every field value | current page |
+   | `memora_eval`, `memora_wait` (`function`) | the code | current page |
+   | `memora_storage` / `memora_cookies` `set` | key / name and value | current page |
+   | `memora_browse`, `memora_tabs` `new`, `memora_download` `url` | query keys and values, fragment, path | the URL's site |
+   | `memora_smart_search` | `query` / `queries` | "web search" |
+
+3. **Matching.** Characters, not words, so every language and script is handled the same way with no word lists. Both sides are NFKC-folded, lower-cased, stripped of format characters (zero-width, bidi) and whitespace-collapsed. A flow is a run of at least `dataFlow.minLength` characters (default 10, at least half letters, marks or digits) that appears in the outgoing value and in another site's text, **and not** in the destination site's own text (text both sites show is not a leak). Navigating to a URL that appears verbatim in page text is link following and is not checked.
+4. **Verdict.** `dataFlow.crossSite`: `confirm` (default in `standard` and `strict`) asks the person through the same channel as other `confirm` actions:
+   > Orbis firewall: the AI agent wants to type into @3 on https://b.example/contact, using text it read on a.example ("zx81-quokka-7731-plum-99"). …
+
+   An approval covers that exact value between those two sites for the rest of the session; any other value asks again. `deny` refuses without asking; `allow` turns the gate off. In `monitor` mode flows are logged and let through. Each decision is a `dataflow` audit entry with the two sites, the match length and a value-hash prefix; the copied text itself is logged only with `includeArgs: "full"`.
+
+Limits: text the agent changes before sending (translation, summary, re-encoding such as base64, splitting into runs shorter than `minLength`) is not matched; values shorter than `minLength` (a 6-digit code) are not checked unless `minLength` is lowered; with PII masking on, both sides are compared in masked form; tool modules (`memora_pay`, `memora_vault_fill`, …) and SDK / CDP / WebDriver clients are not covered; the site rule approximates the Public Suffix List with a short built-in list.
+
 ## 5. Domain allow / block lists
 
 `DomainGuard` decides per request; `NetworkOptions.domainPolicy` carries the rules into every engine.
@@ -238,6 +262,7 @@ Every finding set is written to the audit log (`type: 'finding'`, first 10 excer
 | `confirmation` | each confirm question and its answer |
 | `navigation` | each request refused (or, in monitor mode, that would have been) by the domain rules — including redirect hops and subresources |
 | `finding` | injection findings in content handed to the model |
+| `dataflow` | a cross-site data flow (§4): `deny`, `confirm-approved`, `confirm-declined` or `monitor`, with `detail.sourceSite`, `sinkSite`, `matchedChars`, `valueHash` |
 
 **Tamper evidence.** Each entry stores `prev` (hash of the previous entry) and `hash = H(canonical JSON of the entry without hash)`. Editing, deleting, inserting or reordering any entry breaks the chain from that point. `H` is SHA-256, or **HMAC-SHA256 when `ORBIS_AUDIT_KEY` is set** — then nobody without the key can rebuild a valid chain after editing. The key is read from the environment only; a policy file containing `audit.key` is rejected.
 
@@ -260,6 +285,7 @@ Presets: `off` (default), `standard`, `strict` — see the capability table in �
 | `domains.blockSensitive` | true | true |
 | `domains.blockPrivateNetwork` | false (agents test localhost apps) | true |
 | `content.isolate` / `sanitize` / `scanHidden` | true / `redact` / true | true / `redact` / true |
+| `dataFlow.crossSite` / `minLength` | `confirm` / 10 | `confirm` / 10 |
 
 Policy file (every key optional; unknown keys and values are rejected, so a typo cannot silently weaken a policy). Example in `examples/firewall-policy.json`:
 
@@ -275,6 +301,7 @@ Policy file (every key optional; unknown keys and values are rejected, so a typo
     "blockPrivateNetwork": false
   },
   "content": { "isolate": true, "sanitize": "redact", "scanHidden": true },
+  "dataFlow": { "crossSite": "confirm", "minLength": 10 },
   "audit": { "path": "./orbis-audit.jsonl", "includeArgs": "redacted" }
 }
 ```
@@ -388,6 +415,7 @@ State these plainly anywhere the firewall is described (website, sales material)
 9. **Audit truncation** (and emptying the file) is only detected against an externally recorded head hash. A SHA-256 chain without `ORBIS_AUDIT_KEY` can be recomputed by anyone who can write the file, so without the key it only detects accidental or careless edits. Both are pinned by tests (`limit:` cases in `tests/test-firewall.ts`).
 10. **CDP / WebDriver clients** get domain rules only. Their own LLM context is theirs to protect (use `PromptFirewall.processContent`).
 11. **Downloads:** `download: confirm` behaves as `deny` (a download cannot be paused for a question).
+12. **Cross-site data flow** catches copied runs of characters only: paraphrased, translated, encoded or chopped-up text passes, and so do values shorter than `minLength`. It covers the built-in MCP tools, not tool modules, the SDK, CDP or WebDriver (§4).
 
 ## 12. Testing
 
@@ -456,6 +484,7 @@ So on these pages the scanner did not touch ordinary content, but it does remove
 | `src/firewall/domains.ts` | `DomainGuard`, pattern matching, `SENSITIVE_DOMAINS` |
 | `src/firewall/scanner.ts` | invisible-character stripping, tag decoding, phrase rules, hidden-HTML scan |
 | `src/firewall/audit.ts` | `AuditLog` (hash chain / HMAC), `verifyAuditLog` |
+| `src/firewall/dataflow.ts` | `DataFlowGuard`: per-site text tracking, `siteOf`, cross-site matching, approvals |
 | `scripts/measure-firewall.ts`, `scripts/measure-firewall-pages.ts` | measurement (§12.1) |
 | `src/firewall/firewall.ts` | `PromptFirewall`: `applyToNetwork`, `decide`, `authorize(Sync)`, `recordResult`, `processContent`, `describe` |
 | `src/firewall/errors.ts` | `FirewallBlockedError` |
@@ -468,6 +497,7 @@ So on these pages the scanner did not touch ordinary content, but it does remove
 | `src/cli/index.ts` | flags, `orbis firewall scan / verify / policy` |
 | `python/memora/agent.py` | `FirewallBlockedError` |
 | `tests/test-firewall.ts` | test suite |
+| `tests/test-dataflow.ts` | cross-site data-flow suite (`npm run test:dataflow`) |
 | `examples/firewall-policy.json`, `examples/firewall-agent.ts` | examples |
 
 ## 14. Open questions

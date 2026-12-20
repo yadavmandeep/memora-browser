@@ -47,12 +47,20 @@ export interface AuditRules {
   includeArgs?: 'redacted' | 'full' | 'none';
 }
 
+export interface DataFlowRules {
+  // Text read on one site and sent to another (typed, filled, put in a URL, eval code, storage, search query)
+  crossSite?: Verdict;
+  // Shortest run of matching characters that counts as copied text (6-200, default 10)
+  minLength?: number;
+}
+
 export interface FirewallPolicyInput {
   preset?: FirewallPreset;
   mode?: FirewallMode;
   actions?: Partial<Record<Capability, Verdict>>;
   domains?: DomainRules;
   content?: ContentRules;
+  dataFlow?: DataFlowRules;
   audit?: AuditRules;
 }
 
@@ -63,6 +71,7 @@ export interface FirewallPolicy {
   actions: Record<Capability, Verdict>;
   domains: Required<Pick<DomainRules, 'blockSensitive' | 'blockPrivateNetwork'>> & { allow: string[]; block: string[] };
   content: Required<ContentRules>;
+  dataFlow: Required<DataFlowRules>;
   audit: { path?: string; includeArgs: 'redacted' | 'full' | 'none' };
 }
 
@@ -75,6 +84,7 @@ const PRESETS: Record<Exclude<FirewallPreset, 'off'>, Omit<FirewallPolicy, 'enab
     },
     domains: { allow: [], block: [], blockSensitive: true, blockPrivateNetwork: false },
     content: { isolate: true, sanitize: 'redact', scanHidden: true },
+    dataFlow: { crossSite: 'confirm', minLength: 10 },
   },
   strict: {
     mode: 'enforce',
@@ -84,6 +94,7 @@ const PRESETS: Record<Exclude<FirewallPreset, 'off'>, Omit<FirewallPolicy, 'enab
     },
     domains: { allow: [], block: [], blockSensitive: true, blockPrivateNetwork: true },
     content: { isolate: true, sanitize: 'redact', scanHidden: true },
+    dataFlow: { crossSite: 'confirm', minLength: 10 },
   },
 };
 
@@ -105,6 +116,7 @@ export function resolvePolicy(input: FirewallPolicyInput = {}): FirewallPolicy {
       actions: Object.fromEntries(CAPABILITIES.map((c) => [c, 'allow'])) as Record<Capability, Verdict>,
       domains: { allow: [], block: [], blockSensitive: false, blockPrivateNetwork: false },
       content: { isolate: false, sanitize: 'off', scanHidden: false },
+      dataFlow: { crossSite: 'allow', minLength: 10 },
       audit,
     };
   }
@@ -121,6 +133,7 @@ export function resolvePolicy(input: FirewallPolicyInput = {}): FirewallPolicy {
       blockPrivateNetwork: input.domains?.blockPrivateNetwork ?? base.domains.blockPrivateNetwork,
     },
     content: { ...base.content, ...(input.content || {}) },
+    dataFlow: { ...base.dataFlow, ...(input.dataFlow || {}) },
     audit,
   };
 }
@@ -147,7 +160,7 @@ function validatePolicyInput(input: any, source = 'firewall policy'): void {
     throw new Error(`Invalid ${source}: ${msg}`);
   };
   if (!input || typeof input !== 'object' || Array.isArray(input)) fail('expected a JSON object');
-  const known = ['preset', 'mode', 'actions', 'domains', 'content', 'audit', '$schema', 'description'];
+  const known = ['preset', 'mode', 'actions', 'domains', 'content', 'dataFlow', 'audit', '$schema', 'description'];
   for (const k of Object.keys(input)) if (!known.includes(k)) fail(`unknown key "${k}"`);
   if (input.preset !== undefined && !isPreset(input.preset)) fail(`preset must be "off", "standard" or "strict"`);
   if (input.mode !== undefined && input.mode !== 'enforce' && input.mode !== 'monitor') fail(`mode must be "enforce" or "monitor"`);
@@ -169,6 +182,13 @@ function validatePolicyInput(input: any, source = 'firewall policy'): void {
     const c = input.content;
     for (const k of Object.keys(c)) if (!['isolate', 'sanitize', 'scanHidden'].includes(k)) fail(`unknown key "content.${k}"`);
     if (c.sanitize !== undefined && !['off', 'flag', 'redact'].includes(c.sanitize)) fail('content.sanitize must be "off", "flag" or "redact"');
+  }
+  if (input.dataFlow !== undefined) {
+    const f = input.dataFlow;
+    if (!f || typeof f !== 'object' || Array.isArray(f)) fail('dataFlow must be an object');
+    for (const k of Object.keys(f)) if (!['crossSite', 'minLength'].includes(k)) fail(`unknown key "dataFlow.${k}"`);
+    if (f.crossSite !== undefined && !['allow', 'confirm', 'deny'].includes(f.crossSite)) fail('dataFlow.crossSite must be "allow", "confirm" or "deny"');
+    if (f.minLength !== undefined && (!Number.isInteger(f.minLength) || f.minLength < 6 || f.minLength > 200)) fail('dataFlow.minLength must be a whole number from 6 to 200');
   }
   if (input.audit !== undefined) {
     const a = input.audit;

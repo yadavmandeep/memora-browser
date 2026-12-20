@@ -370,6 +370,7 @@ Orbis includes an opt-in firewall layer between web pages and your agent ([full 
 | Action gates | Maps 9 capabilities (`read`, `navigate`, `interact`, `submit`, `storage`, `cookies`, `script`, `session`, `download`) to `allow`, `confirm`, or `deny` |
 | Domain rules | Enforces `--allow-domain`, `--block-domain`, and `--block-sensitive-domains` at the network layer on every request and redirect |
 | Text sanitization | Strips zero-width/bidi/Unicode-tag characters and scans CSS-hidden HTML, `aria-hidden`, and comments |
+| Cross-site data flow | Asks the user before text the agent read on one site is typed, filled, put in a URL or search query, or run as code on another site (MCP tools; copied runs of 10+ characters) |
 | Audit log | Appends hash-chained JSONL entries (HMAC-signed with `ORBIS_AUDIT_KEY`); verify with `orbis firewall verify` |
 
 ```bash

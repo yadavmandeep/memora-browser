@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { NetworkOptions } from '../types/index.js';
 import { AuditLog, AuditEntry } from './audit.js';
 import { DomainGuard, DomainDecision } from './domains.js';
+import { DataFlowGuard, FlowMatch, FlowSink, MULTI_SITE } from './dataflow.js';
 import { FirewallBlockedError } from './errors.js';
 import {
   Capability,
@@ -46,6 +47,7 @@ export interface ContentOptions {
   source?: string;  // URL shown in the wrapper
   tool?: string;
   html?: string;    // raw page HTML for the hidden-text scan
+  multiSite?: boolean; // output mixes several sites (search results, tab list, blackboard): for the data-flow guard
 }
 
 const SENSITIVE_ARG_KEYS = new Set(['text', 'value', 'code', 'password', 'fields']);
@@ -76,6 +78,8 @@ export class PromptFirewall {
   public readonly policy: FirewallPolicy;
   public readonly audit: AuditLog;
   public readonly domains: DomainGuard | null;
+  // Remembers page text per site and gates cross-site flows of it (null when off)
+  public readonly flows: DataFlowGuard | null;
   // Per-session delimiter suffix: a page cannot predict it, so it cannot forge a closing tag
   public readonly nonce = randomBytes(5).toString('hex');
 
@@ -83,8 +87,9 @@ export class PromptFirewall {
     this.policy = resolvePolicy(input);
     this.audit = new AuditLog(this.policy.audit.path, options.auditKey ?? (process.env.ORBIS_AUDIT_KEY || undefined));
     this.domains = this.policy.enabled ? new DomainGuard(this.domainPolicy()) : null;
+    this.flows = this.policy.enabled && this.policy.dataFlow.crossSite !== 'allow' ? new DataFlowGuard({ minLength: this.policy.dataFlow.minLength }) : null;
     if (this.policy.enabled) {
-      this.audit.record({ type: 'session', detail: { preset: this.policy.preset, mode: this.policy.mode, actions: this.policy.actions, domains: this.policy.domains, content: this.policy.content } });
+      this.audit.record({ type: 'session', detail: { preset: this.policy.preset, mode: this.policy.mode, actions: this.policy.actions, domains: this.policy.domains, content: this.policy.content, dataFlow: this.policy.dataFlow } });
     }
   }
 
@@ -218,6 +223,56 @@ export class PromptFirewall {
     return d;
   }
 
+  // Cross-site data-flow gate: runs after authorize() for actions that send values out (typing, form
+  // fills, URLs, eval code, storage/cookie writes, search queries). Text read on another site needs the
+  // policy's dataFlow.crossSite verdict; an approval covers that value between those two sites for the
+  // session. Returns the match that was let through (approved or monitor mode), or null.
+  public async authorizeFlow(req: ActionRequest, sink: FlowSink, confirm?: ConfirmHandler): Promise<FlowMatch | null> {
+    if (!this.flows) return null;
+    const m = this.flows.check(sink);
+    if (!m || this.flows.isApproved(m)) return null;
+    const verdict = this.policy.dataFlow.crossSite;
+    const from = m.sourceSite === MULTI_SITE ? m.sourceUrl : m.sourceSite;
+    const reason = `it carries text the agent read on ${from}, and it would go to ${m.sinkSite} (cross-site data flow)`;
+    const excerpt = m.matched.length > 48 ? `${m.matched.slice(0, 48)}…` : m.matched;
+    const detail = {
+      sourceSite: from, sinkSite: m.sinkSite, matchedChars: m.matched.length, valueHash: m.valueHash.slice(0, 16),
+      ...(this.policy.audit.includeArgs === 'full' ? { excerpt } : {}),
+    };
+    const base = { type: 'dataflow' as const, tool: req.tool, capability: req.capability, url: req.url, args: this.redactArgs(req.args), detail };
+    if (this.monitor) {
+      this.audit.record({ ...base, decision: 'monitor', rule: `dataflow:cross-site:${verdict}`, reason });
+      return m;
+    }
+    if (verdict === 'deny') {
+      this.audit.record({ ...base, decision: 'deny', rule: 'dataflow:cross-site', reason });
+      throw new FirewallBlockedError(`Blocked by Orbis firewall: ${describeAction(req)} — ${reason}`, 'dataflow:cross-site', { url: req.url, capability: req.capability, tool: req.tool });
+    }
+    let approved = false;
+    let error: string | undefined;
+    if (confirm) {
+      try {
+        approved = (await confirm({
+          ...req, reason,
+          summary: `${describeAction(req)}, using text it read on ${from} ("${excerpt}")`,
+        })) === true;
+      } catch (e: any) {
+        error = e?.message || String(e);
+      }
+    } else {
+      error = 'no confirmation channel';
+    }
+    this.audit.record({ ...base, decision: approved ? 'confirm-approved' : 'confirm-declined', rule: 'dataflow:cross-site', reason: error || reason });
+    if (!approved) {
+      const why = error === 'no confirmation channel'
+        ? 'a person has to approve that and no confirmation channel is available'
+        : error ? `confirmation failed: ${error}` : 'the user declined it';
+      throw new FirewallBlockedError(`Blocked by Orbis firewall: ${describeAction(req)} — ${reason}; ${why}`, 'dataflow:cross-site-declined', { url: req.url, capability: req.capability, tool: req.tool });
+    }
+    this.flows.approve(m);
+    return m;
+  }
+
   // One entry per completed tool call, after authorize() let it through
   public recordResult(req: ActionRequest, d: Decision, outcome: { ok: boolean; error?: string; durationMs?: number; findings?: Finding[] }): AuditEntry | null {
     if (!this.enabled) return null;
@@ -250,6 +305,8 @@ export class PromptFirewall {
   // flagged (and high-severity ones removed in redact mode), the whole thing fenced as untrusted data.
   public processContent(raw: string, opts: ContentOptions = {}): ContentResult {
     const c = this.policy.content;
+    // Remember what the agent is shown, per site, for the cross-site data-flow gate
+    if (this.flows && raw && (opts.source || opts.multiSite)) this.flows.observe(opts.source || '', raw, { multiSite: opts.multiSite, label: opts.tool ? `several sites (${opts.tool} output)` : undefined });
     if (!this.enabled || (c.sanitize === 'off' && !c.isolate)) return { text: raw, findings: [], invisibleRemoved: 0, redacted: 0 };
 
     const modify = c.sanitize !== 'off' && !this.monitor;
@@ -335,6 +392,7 @@ export class PromptFirewall {
       `Domain block list: ${p.domains.block.join(', ') || '(none)'}`,
       `Sensitive domains blocked: ${p.domains.blockSensitive ? 'yes' : 'no'} | Private network blocked: ${p.domains.blockPrivateNetwork ? 'yes' : 'no'}`,
       `Content: isolation ${p.content.isolate ? 'on' : 'off'}, sanitize ${p.content.sanitize}, hidden-text scan ${p.content.scanHidden ? 'on' : 'off'}`,
+      `Cross-site data flow: ${p.dataFlow.crossSite}${this.flows ? ` (runs of ${p.dataFlow.minLength}+ characters; tracking text from ${this.flows.siteCount} site(s))` : ''}`,
       `Audit: ${this.audit.path ? this.audit.path : 'in memory only'} | ${this.audit.count} entries | head ${this.audit.head.slice(0, 16)}… | ${this.audit.alg === 'hmac-sha256' ? 'HMAC-signed' : 'SHA-256 chain (set ORBIS_AUDIT_KEY to sign)'}`,
     ].join('\n');
   }

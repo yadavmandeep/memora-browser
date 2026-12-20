@@ -9,6 +9,7 @@ import { ChallengeDetectedError } from '../challenge/errors.js';
 import { ChallengeCooldownError } from '../challenge/cooldown.js';
 import { HumanHandoff, HandoffStatus } from '../challenge/handoff.js';
 import { PromptFirewall, ActionRequest, ConfirmHandler, Decision } from '../firewall/firewall.js';
+import { FlowSink, urlFlowValues } from '../firewall/dataflow.js';
 import { FirewallBlockedError } from '../firewall/errors.js';
 import { resolveSessionPath } from '../network/server-guard.js';
 import type { Capability, FirewallPolicyInput } from '../firewall/policy.js';
@@ -138,6 +139,8 @@ export interface MCPServerOptions {
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 // Tools whose output is the server's own text, not page content
 const TRUSTED_OUTPUT_TOOLS = new Set(['memora_firewall']);
+// Output that mixes text from several sites: for the data-flow guard it matches any destination
+const MULTI_SITE_TOOLS = new Set(['memora_smart_search', 'memora_blackboard', 'memora_tabs']);
 // Tools after which the page may have changed: rescan its HTML for hidden instructions
 const PAGE_CHANGING_TOOLS = new Set([
   'memora_browse', 'memora_reload', 'memora_act', 'memora_fill_form', 'memora_handoff', 'memora_smart_search',
@@ -1432,6 +1435,9 @@ export class MCPServer {
     const decision: Decision = await this.firewall.authorize(request, this.confirmHandler());
     // An action with a second effect (e.g. a download started by a submit button) needs every gate
     for (const extra of also || []) await this.firewall.authorize(extra, this.confirmHandler());
+    // Values this call sends out must not carry text read on another site without the person's approval
+    const sink = mod ? null : this.flowSink(tool, args);
+    if (sink) await this.firewall.authorizeFlow(request, sink, this.confirmHandler());
     const t0 = performance.now();
     let text: string;
     // An "interact" action (select, checkbox, typing...) can still post a form through a page script
@@ -1473,9 +1479,42 @@ export class MCPServer {
     // The handoff hint is the server's own text: keep it out of the scan and outside the untrusted fence
     const hasHint = text.includes(HANDOFF_HINT);
     const pageText = hasHint ? text.split(`\n${HANDOFF_HINT}`).join('').split(HANDOFF_HINT).join('') : text;
-    const out = this.firewall.processContent(pageText, { source: this.currentUrl || request.url, tool, html });
+    const out = this.firewall.processContent(pageText, { source: this.currentUrl || request.url, tool, html, multiSite: MULTI_SITE_TOOLS.has(tool) });
     this.firewall.recordResult(request, decision, { ok: true, durationMs: performance.now() - t0, findings: out.findings });
     return hasHint ? `${out.text}\n${HANDOFF_HINT}` : out.text;
+  }
+
+  // What a call sends out of the agent, for the cross-site data-flow gate. The destination is the
+  // current page for page writes, the target URL for navigations, and "web search" for search queries.
+  private flowSink(tool: string, args: any): FlowSink | null {
+    const str = (v: unknown): string[] => (typeof v === 'string' && v ? [v] : []);
+    const page = this.currentUrl || undefined;
+    switch (tool) {
+      case 'memora_act':
+        if (args.type === 'type' || args.type === 'fill') return { url: page, values: str(args.text) };
+        if (args.type === 'select') return { url: page, values: Array.isArray(args.value) ? args.value.filter((v: unknown) => typeof v === 'string') : str(args.value) };
+        return null;
+      case 'memora_fill_form':
+        return { url: page, values: Object.values(args.fields && typeof args.fields === 'object' ? args.fields : {}).filter((v): v is string => typeof v === 'string') };
+      case 'memora_eval':
+        return { url: page, values: str(args.code) };
+      case 'memora_wait':
+        return args.kind === 'function' ? { url: page, values: str(args.value) } : null;
+      case 'memora_storage':
+        return args.action === 'set' ? { url: page, values: [...str(args.key), ...str(args.value)] } : null;
+      case 'memora_cookies':
+        return args.action === 'set' ? { url: page, values: [...str(args.name), ...str(args.value)] } : null;
+      case 'memora_browse':
+        return args.url ? { url: args.url, values: urlFlowValues(String(args.url)), navigation: true } : null;
+      case 'memora_tabs':
+        return args.action === 'new' && args.url ? { url: args.url, values: urlFlowValues(String(args.url)), navigation: true } : null;
+      case 'memora_download':
+        return args.url ? { url: args.url, values: urlFlowValues(String(args.url)), navigation: true } : null;
+      case 'memora_smart_search':
+        return { site: 'web search', values: [...str(args.query), ...(Array.isArray(args.queries) ? args.queries.filter((q: unknown) => typeof q === 'string') : [])] };
+      default:
+        return null;
+    }
   }
 
   // The submit gate for a form post started during an "interact" call. Allowed when the policy allows

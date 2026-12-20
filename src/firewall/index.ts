@@ -3,9 +3,11 @@ export type { ActionRequest, Decision, ConfirmHandler, ContentResult, ContentOpt
 export { resolvePolicy, loadPolicyFile, isPreset, CAPABILITIES } from './policy.js';
 export type {
   Capability, Verdict, FirewallPreset, FirewallMode, SanitizeMode,
-  DomainRules, ContentRules, AuditRules, FirewallPolicyInput, FirewallPolicy,
+  DomainRules, ContentRules, DataFlowRules, AuditRules, FirewallPolicyInput, FirewallPolicy,
 } from './policy.js';
 export { DomainGuard, SENSITIVE_DOMAINS } from './domains.js';
+export { DataFlowGuard, siteOf, normalizeFlowText, urlFlowValues, MULTI_SITE } from './dataflow.js';
+export type { FlowSink, FlowMatch, DataFlowOptions } from './dataflow.js';
 export type { DomainPolicy, DomainDecision } from './domains.js';
 export { scanText, scanHiddenHtml, stripInvisible, summarizeFindings } from './scanner.js';
 export type { Finding, Severity } from './scanner.js';

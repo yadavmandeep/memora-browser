@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 
 export interface AuditEvent {
-  type: 'session' | 'tool' | 'navigation' | 'finding' | 'confirmation';
+  type: 'session' | 'tool' | 'navigation' | 'finding' | 'confirmation' | 'dataflow';
   tool?: string;
   capability?: string;
   decision?: 'allow' | 'deny' | 'confirm-approved' | 'confirm-declined' | 'monitor';

@@ -24,6 +24,10 @@
     "sanitize": "redact",
     "scanHidden": true
   },
+  "dataFlow": {
+    "crossSite": "confirm",
+    "minLength": 10
+  },
   "audit": {
     "path": "./orbis-audit.jsonl",
     "includeArgs": "redacted"
