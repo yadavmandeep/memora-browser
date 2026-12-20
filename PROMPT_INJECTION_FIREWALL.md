@@ -162,7 +162,17 @@ Blocked calls return an MCP tool error (`isError: true`) that tells the model no
 
    An approval covers that exact value between those two sites for the rest of the session; any other value asks again. `deny` refuses without asking; `allow` turns the gate off. In `monitor` mode flows are logged and let through. Each decision is a `dataflow` audit entry with the two sites, the match length and a value-hash prefix; the copied text itself is logged only with `includeArgs: "full"`.
 
-Limits: text the agent changes before sending (translation, summary, re-encoding such as base64, splitting into runs shorter than `minLength`) is not matched; values shorter than `minLength` (a 6-digit code) are not checked unless `minLength` is lowered; with PII masking on, both sides are compared in masked form; tool modules (`memora_pay`, `memora_vault_fill`, …) and SDK / CDP / WebDriver clients are not covered; the site rule approximates the Public Suffix List with a short built-in list.
+Where it applies:
+- **MCP server**, including the session daemon and the A2A server.
+- **Tool modules** that declare `flowSink()`. `memora_webmcp` `call` checks its arguments against the page's site. Modules that only send stored secrets or codes (`memora_vault_fill`, `memora_totp`, `memora_otp`) or payments (`memora_pay`) declare none.
+- **`OrbisAgent` SDK:** text shown through `observe()` is tracked. `act` (typing), `fillForm`, `selectOption`, `goto` and `newTab` are gated; use `onConfirm` to answer. Text you take from `snapshot()` or `markdown()` and give to a model is not tracked, so use `observe()` for model input.
+- **Not covered: CDP and WebDriver clients.** Orbis cannot tell which of their reads reach a model: Playwright and Selenium read the DOM constantly for their own work, so tracking all of it would flag almost everything. Use `DataFlowGuard` from `@memoracompany/memora-orbis` in your own agent loop.
+
+Limits:
+- Text the agent changes before sending is not matched: translation, summary, re-encoding such as base64, or splitting into runs shorter than `minLength`.
+- Values shorter than `minLength` (such as a 6-digit code) are not checked unless `minLength` is lowered.
+- With PII masking on, both sides are compared in masked form.
+- The site rule approximates the Public Suffix List with a short built-in list.
 
 ## 5. Domain allow / block lists
 
@@ -415,7 +425,7 @@ State these plainly anywhere the firewall is described (website, sales material)
 9. **Audit truncation** (and emptying the file) is only detected against an externally recorded head hash. A SHA-256 chain without `ORBIS_AUDIT_KEY` can be recomputed by anyone who can write the file, so without the key it only detects accidental or careless edits. Both are pinned by tests (`limit:` cases in `tests/test-firewall.ts`).
 10. **CDP / WebDriver clients** get domain rules only. Their own LLM context is theirs to protect (use `PromptFirewall.processContent`).
 11. **Downloads:** `download: confirm` behaves as `deny` (a download cannot be paused for a question).
-12. **Cross-site data flow** catches copied runs of characters only: paraphrased, translated, encoded or chopped-up text passes, and so do values shorter than `minLength`. It covers the built-in MCP tools, not tool modules, the SDK, CDP or WebDriver (§4).
+12. **Cross-site data flow** catches copied runs of characters only: paraphrased, translated, encoded or chopped-up text passes, and so do values shorter than `minLength`. It covers the MCP server (and the daemon and A2A server built on it), tool modules that declare `flowSink()`, and `OrbisAgent` text read through `observe()`. It does not cover CDP or WebDriver clients (§4).
 
 ## 12. Testing
 

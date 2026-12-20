@@ -23,6 +23,7 @@ A fast, lightweight headless browser for AI agents and web automation (`@memorac
 - [Autonomous Agent Loop (`OrbisAgent`)](#autonomous-agent-loop-orbisagent)
 - [Universal Locators](#universal-locators)
 - [Local Agent Features](#local-agent-features)
+- [Session Daemon & A2A](#session-daemon-and-a2a)
 - [Playwright and Puppeteer Integration](#playwright-and-puppeteer-integration)
 - [Selenium and W3C WebDriver](#selenium-and-w3c-webdriver)
 - [Python SDK](#python-sdk)
@@ -246,6 +247,23 @@ For multimodal models that do inspect screenshots, render bounding-box badges ov
 const { imageBase64, actionMap } = await agent.screenshot({ withBoundingBoxes: true });
 await agent.act('@v1');
 ```
+
+---
+
+## Session Daemon and A2A
+
+**Session daemon.** Short shell commands share one background browser, so agents that work through a shell do not pay for MCP framing on every step:
+
+```bash
+orbis open https://example.com     # starts the "default" session on first use
+orbis type @3 "hello" && orbis press Enter @3
+orbis snap --delta
+orbis daemon stop
+```
+
+Firewall confirmations are asked in the calling terminal. A non-interactive caller declines them. See [COMMANDS_AND_FEATURES.md](docs/COMMANDS_AND_FEATURES.md#orbis-daemon--open--snap--click--type--press--do-session-daemon).
+
+**A2A.** `orbis a2a` publishes an A2A 1.0 Agent Card (`/.well-known/agent-card.json`) and answers `SendMessage`. Other agents call browser tools with a data part `{"tool": "browse", "args": {...}}`, and each `contextId` is its own browser session. Bearer token required; firewall `confirm` actions are refused over A2A.
 
 ---
 
