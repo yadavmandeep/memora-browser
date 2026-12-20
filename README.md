@@ -146,6 +146,7 @@ Orbis runs as a local stdio MCP server for coding and desktop agents. Add this t
 - `memora_handoff`: Opens a visible browser window when human intervention is needed for 2FA or a CAPTCHA challenge.
 - `memora_a11y`: Accessibility audit of the page (WCAG criterion, impact and element per issue; text contrast on the Chrome engine). Automated checks find only part of the barriers people meet.
 - `memora_vitals`: Chrome engine: LCP, CLS, INP, FCP and TTFB of the current load, rated against Google's thresholds (a lab measurement, not field data).
+- `memora_declutter`: Hides cookie/consent banners and blocking overlays so the agent reads the page, not the popup. Never accepts cookies (`reject` mode uses the consent platform's own reject-all). Start with `--declutter` to run it on every page load.
 - `memora_visual`: Visual regression: save a screenshot baseline, compare later, and get the changed pixels, changed area and a diff image.
 
 ---

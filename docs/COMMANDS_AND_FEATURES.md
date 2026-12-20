@@ -291,6 +291,8 @@ orbis webdriver --port 9515 --max-sessions 8 --session-idle-timeout 300
 
 The Chrome flags cannot be combined with `--engine native`.
 
+**`--declutter [hide|reject]`** (MCP, daemon, A2A; both engines): hides cookie/consent banners and page-blocking overlays on every page as it loads, before the agent reads it. Details are in the `memora_declutter` row of the tools catalog.
+
 ---
 
 ### Network, Proxy & Stealth Flags
@@ -430,6 +432,7 @@ Orbis exposes its MCP tools over stdio (the catalog below; `tools/list` is the a
 | **QA** | `memora_a11y` | Accessibility audit: alt text, form labels, button/link names, page language and title, heading order, ARIA roles and references, focusable content in `aria-hidden`, positive `tabindex`, zoom-blocking viewport, duplicate ids; text contrast on Chrome. Each issue has WCAG criterion, impact and element | `contrast`, `maxFindings` |
 | | `memora_vitals` | Chrome: LCP, CLS, INP (after interactions), FCP, TTFB with good / needs improvement / poor ratings; lab measurement, not field data | `settleMs` |
 | | `memora_visual` | Visual regression: save a screenshot baseline, compare later (changed pixels, changed area, `<name>.diff.png` with changes in red) | `action` (`baseline`, `compare`, `list`, `delete`), `name`, `fullPage`, `actionId`, `threshold`, `maxDiffPercent` |
+| **Page cleanup** | `memora_declutter` | Hides cookie/consent banners and blocking overlays; restores scrolling they locked. **Never accepts**: `hide` only hides (no consent choice is recorded), `reject` first calls the consent platform's own reject-all (OneTrust, Cookiebot, Didomi, Usercentrics, consentmanager). Banners are found by consent-platform markup (18 platforms), and other overlays by layout (fixed, covering half the viewport, or a full-width bar at an edge), so any language works. Navigation bars, page headers, login dialogs (password fields) and the focused field are kept. Elements are hidden, not removed | `mode` (`hide`, `reject`), `structural` |
 | **Memory & Context** | `memora_blackboard` | **Cross-tab shared working memory & fact tracker** | `action` (`summary`, `record_fact`, `set_var`, `get_var`, `clear`) |
 | **Safety & Control** | `memora_fork` | Clones current page into new tab in 5ms | `none` |
 | | `memora_eval` | Executes JavaScript inside page context | `script` |

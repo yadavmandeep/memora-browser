@@ -13,6 +13,7 @@ import { CAPABILITIES, Capability, FirewallPolicyInput, isPreset, loadPolicyFile
 import { verifyAuditLog } from '../firewall/audit.js';
 import { ORBIS_VERSION } from '../version.js';
 import { buildQAModule } from '../qa/module.js';
+import { buildDeclutterModule } from '../declutter/module.js';
 import { addAgentBrowserOptions, parseAgentBrowserOptions, type AgentBrowserOptions } from './agent-options.js';
 import { addPhase3Options, addWebBotAuthOptions, applyWebBotAuth, buildPhase3Module, credentialsFile, promptHidden } from './phase3-options.js';
 import type { RequestSigner } from '../auth/web-bot-auth.js';
@@ -237,7 +238,7 @@ async function createMcpServer(options: any, network: NetworkOptions, firewall: 
       handoffTimeoutSec, confirmTimeoutSec, firewall: firewall ?? undefined,
       record: options.record, chromeRetry: !!options.chromeRetry,
       chrome: agentBrowser.chrome, emulation: agentBrowser.emulation, maskPII: agentBrowser.maskPII,
-      toolModules: [phase3, buildQAModule()],
+      toolModules: [phase3, buildQAModule(), buildDeclutterModule(agentBrowser.declutter)],
       ...(extra.write ? { write: extra.write } : {}),
       ...(extra.confirm ? { confirm: extra.confirm } : {}),
     });

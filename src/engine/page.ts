@@ -42,6 +42,10 @@ import { acceptLanguageFor, envFromEmulation, type SandboxEnv, type ScreenSize }
 import { fire } from '../cdp/input.js';
 import { registerFramePage } from '../cdp/dom-compat.js';
 
+
+// An init script containing this marker also runs on pages without scripts of their own (the JS
+// context is otherwise only created when the page has scripts, to keep script-free pages cheap)
+export const INIT_ALWAYS_MARKER = '/*orbis:init-always*/';
 export interface NavigateOptions {
   timeoutMs?: number;
   method?: string;
@@ -132,6 +136,10 @@ export class MemoraPage {
   // Scripts run in every new JS context of this page before any page script (addInitScript). Shared by
   // reference with the tab's iframes, so a script added later reaches them too.
   public initScripts: string[] = [];
+
+  private ensureInitContext(): void {
+    if (!this._sandbox && this.initScripts.some((s) => s.includes(INIT_ALWAYS_MARKER))) this.sandbox;
+  }
   // Firewall (set on a tab's top page): a POST navigation (form post) waits for it and is dropped when it throws
   public submitGuard: ((req: { url: string; method: string }) => Promise<void>) | null = null;
 
@@ -248,6 +256,7 @@ export class MemoraPage {
     const doc = this.adoptDocument(parseHTML(html));
     const scripts = collectRunnableScripts(doc);
     if (scripts.length) this.sandbox.executeScriptElements(scripts);
+    this.ensureInitContext();
   }
 
   // Navigation load: parses the HTML, then runs every classic <script> like a browser parser
@@ -556,6 +565,7 @@ export class MemoraPage {
       // Parse HTML into high-speed DOM, then run its scripts (inline + external; SPAs /
       // client-side hydration) in a fresh V8 context
       await this.loadDocumentWithScripts(resp.body, deadline);
+      this.ensureInitContext();
 
       // Settle: let the fetch()/promise/timer work the scripts started finish before "load",
       // bounded by the settle timeout and never past the navigation timeout

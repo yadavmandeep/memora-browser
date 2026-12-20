@@ -13,6 +13,7 @@ export function addAgentBrowserOptions(cmd: Command): Command {
     .option('--timezone <tz>', 'Emulated timezone (IANA, e.g. Asia/Kolkata)')
     .option('--geolocation <lat,lng>', 'Emulated geolocation "latitude,longitude[,accuracy]"')
     .option('--color-scheme <scheme>', 'Emulated prefers-color-scheme: light, dark or no-preference')
+    .option('--declutter [mode]', 'Hide cookie/consent banners and blocking overlays on every page as it loads. "hide" (default) only hides them; "reject" first uses the consent platform\'s reject-all. Never accepts')
     .option('--mask-pii', 'MCP: replace emails, phone numbers, card numbers, keys and tokens in page output with [PII:TYPE:N] placeholders (restored when the agent types them back)');
 }
 
@@ -21,6 +22,7 @@ export interface AgentBrowserOptions {
   chrome?: { cdpUrl?: string; userDataDir?: string; headless?: boolean };
   emulation?: EmulationOptions;
   maskPII: boolean;
+  declutter?: { mode: 'hide' | 'reject' } | null;
 }
 
 // Parsed commander options -> engine choice, Chrome options, emulation and masking. Pure; throws on bad input.
@@ -87,5 +89,12 @@ export function parseAgentBrowserOptions(opts: any): AgentBrowserOptions {
     ...(wantsChrome ? { chrome } : {}),
     ...(Object.keys(emulation).length ? { emulation } : {}),
     maskPII: !!opts.maskPii,
+    ...(opts.declutter !== undefined && opts.declutter !== false ? { declutter: { mode: parseDeclutter(opts.declutter) } } : {}),
   };
+}
+
+function parseDeclutter(v: unknown): 'hide' | 'reject' {
+  if (v === true || v === 'hide') return 'hide';
+  if (v === 'reject') return 'reject';
+  throw new Error(`Invalid --declutter "${v}": use hide or reject`);
 }
