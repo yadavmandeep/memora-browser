@@ -23,6 +23,13 @@ export function setSelectorEngine(engine: {
   selectorEngine = engine;
 }
 
+// Bumped on every tree or attribute change of any document: geometry caches (layout.ts) compare it
+let mutationVersion = 0;
+let geometryProvider: ((el: MemoraElement) => BoundingRect) | null = null;
+export function setGeometryProvider(fn: (el: MemoraElement) => BoundingRect): void { geometryProvider = fn; }
+export function domVersion(): number { return mutationVersion; }
+export function bumpDomVersion(): void { mutationVersion++; }
+
 export abstract class MemoraNode {
   public abstract nodeType: NodeType;
   public parentNode: MemoraElement | null = null;
@@ -37,6 +44,7 @@ export abstract class MemoraNode {
     }
     child.parentNode = this as any;
     this.childNodes.push(child);
+    mutationVersion++;
     return child;
   }
 
@@ -45,6 +53,7 @@ export abstract class MemoraNode {
     if (idx !== -1) {
       this.childNodes.splice(idx, 1);
       child.parentNode = null;
+      mutationVersion++;
     }
     return child;
   }
@@ -62,6 +71,7 @@ export abstract class MemoraNode {
     }
     newChild.parentNode = this as any;
     this.childNodes.splice(idx, 0, newChild);
+    mutationVersion++;
     return newChild;
   }
 
@@ -183,6 +193,7 @@ export class MemoraTextNode extends MemoraNode {
 
   public set textContent(val: string) {
     this.data = val;
+    mutationVersion++;
   }
 }
 
@@ -353,6 +364,7 @@ export class MemoraElement extends MemoraNode {
 
   public setAttribute(name: string, value: string): void {
     (this._attrs ??= new Map()).set(name.toLowerCase(), String(value));
+    mutationVersion++;
   }
 
   public hasAttribute(name: string): boolean {
@@ -361,6 +373,7 @@ export class MemoraElement extends MemoraNode {
 
   public removeAttribute(name: string): void {
     this._attrs?.delete(name.toLowerCase());
+    mutationVersion++;
   }
 
   public get textContent(): string {
@@ -374,6 +387,7 @@ export class MemoraElement extends MemoraNode {
   public set textContent(val: string) {
     for (const child of this.childNodes) child.parentNode = null;
     this.childNodes = [];
+    mutationVersion++;
     if (val !== null && val !== undefined && val !== '') {
       this.appendChild(new MemoraTextNode(String(val)));
     }
@@ -402,6 +416,7 @@ export class MemoraElement extends MemoraNode {
 
   public set innerHTML(html: string) {
     this.childNodes = [];
+    mutationVersion++;
     if (fragmentParser) {
       fragmentParser(html, this);
     }
@@ -518,7 +533,9 @@ export class MemoraElement extends MemoraNode {
   }
 
   public getBoundingClientRect(): BoundingRect {
-    return { ...this.layoutBox };
+    // An explicitly assigned box wins; otherwise the estimated layout (dom/layout.ts) when installed
+    if (this._layoutBox || !geometryProvider) return { ...this.layoutBox };
+    return geometryProvider(this);
   }
 
   // EventTarget implementation

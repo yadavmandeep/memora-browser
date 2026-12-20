@@ -5,6 +5,8 @@ import { createPageWebSocketClass, PageWebSocket, InnerWebSocket } from './webso
 import { undiciFull } from '../network/undici.js';
 import { generateStealthScript } from '../stealth/fingerprint.js';
 import { transformInlineModule } from './esm-bundler.js';
+import { baselineEnv, evaluateMediaQuery, type SandboxEnv } from '../engine/native-emulation.js';
+import { installWindow, type WindowControl } from '../engine/native-window.js';
 
 export class MemoraStorage {
   private data: Map<string, string> = new Map();
@@ -174,9 +176,20 @@ export interface SandboxOptions {
   webSocket?: (url: string, protocols: string[]) => InnerWebSocket;
   // history.pushState / replaceState changed the URL without loading a page
   onUrlChange?: (url: string) => void;
+  // location was assigned: a navigation is pending (see takePendingNavigation)
+  onNavigationRequested?: () => void;
   // Every console call of the page (CDP Runtime.consoleAPICalled)
   onConsole?: (type: string, args: any[]) => void;
+  // Viewport, screen, navigator, locale, timezone, media features... (see engine/native-emulation.ts).
+  // Omitted: the baseline every page had before emulation existed
+  env?: SandboxEnv;
+  // alert/confirm/prompt, answered synchronously. Omitted: accepted (confirm true, prompt its default)
+  onDialog?: (type: 'alert' | 'confirm' | 'prompt', message: string, defaultValue?: string) => { accept: boolean; promptText?: string };
+  // window.open() / navigation into a new browsing context. Return false to block it (window.open returns null)
+  onWindowOpen?: (url: string) => boolean;
 }
+
+export type DialogKind = 'alert' | 'confirm' | 'prompt';
 
 // Context setup scripts are identical for every page: compile them once and only run
 // them per context (saves a parse/compile per navigation).
@@ -322,6 +335,8 @@ export class V8Sandbox {
   public readonly sessionStorage: MemoraStorage;
   public readonly logs: V8ConsoleLog[] = [];
   private consoleHook?: (type: string, args: any[]) => void;
+  private env: SandboxEnv;
+  private windowControl!: WindowControl;
 
   constructor(document: MemoraDocument, initialUrl: string = 'about:blank', enableStealth: boolean = true, options: SandboxOptions = {}) {
     this.document = document;
@@ -329,6 +344,7 @@ export class V8Sandbox {
     this.consoleHook = options.onConsole;
     this.localStorage = options.localStorage ?? new MemoraStorage();
     this.sessionStorage = options.sessionStorage ?? new MemoraStorage();
+    this.env = options.env ?? baselineEnv(options.userAgent);
 
 
     const self = this;
@@ -336,6 +352,7 @@ export class V8Sandbox {
     const navigate = (v: string) => {
       try {
         self.pendingNavigation = new URL(String(v), self.url).toString();
+        options.onNavigationRequested?.();
       } catch {
         // invalid URL: browsers throw, scripts usually don't care
       }
@@ -356,16 +373,14 @@ export class V8Sandbox {
       toString: () => self.url.href,
     };
 
+    // userAgent, language(s), onLine, maxTouchPoints and geolocation are live accessors (installWindow)
     const navigatorObj = {
-      userAgent: options.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
-      language: 'en-US',
-      languages: ['en-US', 'en'],
       webdriver: false,
       hardwareConcurrency: 8,
       deviceMemory: 8,
       platform: 'Win32',
       cookieEnabled: true,
-      onLine: true,
+      get onLine(): boolean { return !self.env.offline; },
     };
 
     const screenObj = {
@@ -439,6 +454,28 @@ export class V8Sandbox {
     // window/self/top/parent aliases + window EventTarget, compiled once per process
     PRELUDE_SCRIPT.runInContext(this.context);
     WEB_APIS_SCRIPT.runInContext(this.context);
+    this.windowControl = installWindow(this.context, {
+      env: () => self.env,
+      mq: (q: string) => evaluateMediaQuery(q, self.env),
+      dialog: (type: DialogKind, message: string, defaultValue?: string) => {
+        self.log('info', [`[${type}] ${message}`]);
+        const decision = options.onDialog ? options.onDialog(type, message, defaultValue) : { accept: true };
+        if (type === 'confirm') return decision.accept;
+        if (type === 'prompt') return decision.accept ? (decision.promptText ?? defaultValue ?? '') : null;
+        return undefined;
+      },
+      open: (url: string, target: string) => {
+        let href: string;
+        try { href = new URL(url, self.url).href; } catch { throw new DOMException(`Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '${url}'.`, 'SyntaxError'); }
+        if (target === '_self' || target === '_top' || target === '_parent') {
+          navigate(href);
+          return href;
+        }
+        if (!options.onWindowOpen) return null;
+        return options.onWindowOpen(href) ? href : null;
+      },
+    }, navigatorObj);
+    this.applyEnvToRealm();
 
     // Lets the DOM run inline handlers like onclick="..." inside this page's context
     this.document.inlineHandlerCompiler = (code: string) =>
@@ -451,6 +488,36 @@ export class V8Sandbox {
         process.stderr.write(`[Stealth Init Warning]: ${err.message}\n`);
       }
     }
+    // The stealth script replaces screen and redefines navigator.languages with constants
+    this.windowControl.installAfterStealth();
+  }
+
+  private applyEnvToRealm(): void {
+    this.windowControl.st.tz = this.env.timezoneId;
+    this.windowControl.st.locale = this.env.locale;
+    this.windowControl.touch(this.env.hasTouch);
+  }
+
+  public getEnv(): SandboxEnv {
+    return this.env;
+  }
+
+  // Emulation changed: update the live values and fire what a browser fires (resize, media query
+  // change listeners, online/offline, geolocation watchers)
+  public setEnv(next: SandboxEnv): void {
+    const prev = this.env;
+    this.env = next;
+    if (this.disposed) return;
+    this.applyEnvToRealm();
+    if (prev.viewport.width !== next.viewport.width || prev.viewport.height !== next.viewport.height) this.windowControl.fire('resize');
+    this.windowControl.mediaChanged();
+    if (prev.offline !== next.offline) this.windowControl.fire(next.offline ? 'offline' : 'online');
+    if (JSON.stringify(prev.geolocation) !== JSON.stringify(next.geolocation)) this.windowControl.geoChanged();
+  }
+
+  // Scrolls the window (fires scroll when the position changed)
+  public scrollWindowBy(dx: number, dy: number): void {
+    if (!this.disposed) this.windowControl.scrollBy(dx, dy);
   }
 
   public updateUrl(newUrl: string): void {
@@ -459,6 +526,10 @@ export class V8Sandbox {
     } catch {
       // keep previous
     }
+  }
+
+  public hasPendingNavigation(): boolean {
+    return this.pendingNavigation !== null;
   }
 
   public takePendingNavigation(): string | null {

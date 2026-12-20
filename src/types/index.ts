@@ -19,6 +19,10 @@ export interface BoundingRect {
 
 export interface InteractiveElement {
   actionId: string; // e.g. "@1", "@2"
+  // Frame the element is in ("f1", "f2"...; absent for the top document)
+  frame?: string;
+  // id attribute (element fingerprint for stable ids and action replay)
+  domId?: string;
   tag: string;
   role: string;
   text: string;
@@ -46,6 +50,12 @@ export interface SnapshotOptions {
   filterHidden?: boolean;
   maxActions?: number;
   compactSelectors?: boolean;
+  // Only the action map: no Markdown content
+  interactiveOnly?: boolean;
+  // Elements nested deeper than this below the snapshot root are left out (actions and content)
+  maxDepth?: number;
+  // Shorter action map lines (no placeholders, hrefs or values)
+  compact?: boolean;
 }
 
 export interface SemanticPageSnapshot {
@@ -56,6 +66,20 @@ export interface SemanticPageSnapshot {
   actions: InteractiveElement[];
   actionMapText: string;
   markdown: string;
+  // Changes when the page shows a new document (navigation): action ids restart, deltas compare within one key
+  documentKey?: string;
+  // Iframes of the page (both engines)
+  frames?: FrameInfo[];
+}
+
+export interface FrameInfo {
+  id: string;          // "f1", "f2"...
+  url: string;
+  name: string;
+  parent: string | null; // parent frame id (null: the top document)
+  crossOrigin: boolean;
+  // Why the frame has no content (refused by the firewall, failed to load, ...)
+  error?: string;
 }
 
 export interface PageDiff {
@@ -176,6 +200,16 @@ export interface NetworkOptions {
   blockMedia?: boolean;
   blockImages?: boolean;
   stripMode?: 'none' | 'invisible' | 'all';
+  // Let top-level navigations open local and browser-internal URLs (file:, chrome:, view-source:...).
+  // Off by default: an agent reading local files is a data leak (--allow-file-urls)
+  allowFileUrls?: boolean;
+  // Web Bot Auth (RFC 9421 HTTP message signatures, src/auth/web-bot-auth.ts): returns the
+  // Signature-Agent / Signature-Input / Signature headers for a request whose other headers are final.
+  // Both engines call it for every request that leaves the browser (each redirect hop, subresources,
+  // iframes, page fetch()).
+  requestSigner?: (req: { method: string; url: string; headers: Record<string, string> }) => Record<string, string>;
+  // Called for every HTTP 402 the engines receive (x402 / pay per crawl quotes, src/payments/)
+  onResponse?: (r: { url: string; status: number; headers: Record<string, string>; body?: string }) => void;
 }
 
 export interface BrowserOptions {

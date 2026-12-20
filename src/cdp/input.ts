@@ -21,7 +21,7 @@ function mouseState(page: MemoraPage): MouseState {
   return s;
 }
 
-function pageEvent(page: MemoraPage, ctor: string, type: string, init: Record<string, any>): any {
+export function pageEvent(page: MemoraPage, ctor: string, type: string, init: Record<string, any>): any {
   // Build the event in the page realm so handlers see a regular Event instance
   try {
     const C = page.sandbox.evaluateRaw(`globalThis.${ctor} || globalThis.Event`);
@@ -32,7 +32,7 @@ function pageEvent(page: MemoraPage, ctor: string, type: string, init: Record<st
   return { type, ...init, defaultPrevented: false };
 }
 
-function fire(page: MemoraPage, target: MemoraElement, ctor: string, type: string, init: Record<string, any> = {}): boolean {
+export function fire(page: MemoraPage, target: MemoraElement, ctor: string, type: string, init: Record<string, any> = {}): boolean {
   const event = pageEvent(page, ctor, type, { bubbles: true, cancelable: true, composed: true, ...init });
   try { (event as any).__pwTrustedSynthetic = true; } catch { /* frozen */ }
   return target.dispatchEvent(event);
@@ -110,20 +110,20 @@ export async function dispatchMouseEvent(page: MemoraPage, params: any): Promise
   }
 }
 
-function activeEditable(page: MemoraPage): MemoraElement | null {
+export function activeEditable(page: MemoraPage): MemoraElement | null {
   const el: any = (page.document as any).activeElement;
   if (!el || el.nodeType !== 1) return null;
   if (el.localName === 'input' || el.localName === 'textarea' || el.isContentEditable) return el;
   return null;
 }
 
-function currentText(el: MemoraElement): string {
+export function currentText(el: MemoraElement): string {
   if (el.localName === 'textarea' && !el.hasAttribute('value')) return el.textContent;
   if (el.localName !== 'input' && el.localName !== 'textarea') return el.textContent;
   return el.value;
 }
 
-function editText(page: MemoraPage, el: MemoraElement, replacement: string, mode: 'insert' | 'backspace' | 'delete'): void {
+export function editText(page: MemoraPage, el: MemoraElement, replacement: string, mode: 'insert' | 'backspace' | 'delete'): void {
   const value = currentText(el);
   const anyEl = el as any;
   let start = Math.min(anyEl.__selStart ?? value.length, value.length);
@@ -147,7 +147,7 @@ export function insertText(page: MemoraPage, text: string): void {
 }
 
 // Enter in a single-line input submits its form (implicit submission)
-async function implicitSubmit(page: MemoraPage, input: MemoraElement): Promise<void> {
+export async function implicitSubmit(page: MemoraPage, input: MemoraElement): Promise<void> {
   const form = page.formOwner(input);
   if (!form) return;
   const submitter = form.querySelectorAll('button, input').find(b => {

@@ -4,6 +4,11 @@ import { NetworkOptions } from '../types/index.js';
 import { DispatcherPool } from './proxy.js';
 import { CookieJar } from './cookie-jar.js';
 import type { ChallengeSignal } from '../challenge/detector.js';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { localSchemeOf, assertNavigableUrl } from './local-urls.js';
+import { mimeTypeFor } from '../engine/files.js';
+import { NetworkMonitor } from './network-log.js';
 
 export interface FetchResponse {
   url: string;
@@ -15,6 +20,20 @@ export interface FetchResponse {
   // Exact response bytes for non-HTML responses (PDF, Office files, images, ZIP, CSV...).
   // `body` is a UTF-8 decode, which corrupts binary data; document extraction reads these bytes.
   rawBody?: Uint8Array;
+}
+
+function headersObject(h: { forEach(cb: (v: string, k: string) => void): void }): Record<string, string> {
+  const out: Record<string, string> = {};
+  h.forEach((v, k) => { out[k.toLowerCase()] = v; });
+  return out;
+}
+
+// Web Bot Auth: replaces any signature headers with fresh ones for this exact request (method, URL and
+// final headers), so a redirect hop to another authority is signed for that authority
+export function signRequest(signer: NetworkOptions['requestSigner'], method: string, url: string, headers: Record<string, string>): void {
+  if (!signer || !/^https?:/i.test(url)) return;
+  for (const k of Object.keys(headers)) if (/^signature(-input|-agent)?$/i.test(k)) delete headers[k];
+  Object.assign(headers, signer({ method, url, headers }));
 }
 
 // HTML is the only type that never needs the raw bytes (it is parsed from `body`)
@@ -36,7 +55,22 @@ export interface RequestOptions {
   timeoutMs?: number;
   // Subresource request (script, ...): fetch-style headers instead of navigation headers
   resource?: boolean;
+  // Keep the exact response bytes (rawBody) whatever the Content-Type (downloads)
+  raw?: boolean;
+  // Iframe document: firewall domain rules treat it like a subresource (block list only), as Chrome does
+  subframe?: boolean;
 }
+
+// Network side of device/locale emulation (NativeEngineAdapter.emulate)
+export interface FetcherEmulation {
+  userAgent?: string;
+  acceptLanguage?: string;
+  offline?: boolean;
+  extraHTTPHeaders?: Record<string, string>;
+}
+
+// What Chrome reports when the network is unavailable
+export const OFFLINE_ERROR = 'net::ERR_INTERNET_DISCONNECTED';
 
 const MAX_REDIRECTS = 20;
 
@@ -63,8 +97,11 @@ export interface RequestInterceptor {
 export class NetworkFetcher {
   public readonly cookieJar: CookieJar;
   public interceptor?: RequestInterceptor;
+  // Network log and request mocking for agents (memora_network); shared by a tab's pages and frames
+  public monitor?: NetworkMonitor;
   private inFlightControllers: Set<AbortController> = new Set();
   private extraHeaders: Record<string, string> = {};
+  private emulation: FetcherEmulation = {};
   private readonly options: NetworkOptions;
   private readonly pool: DispatcherPool;
   private readonly ownsPool: boolean;
@@ -79,6 +116,18 @@ export class NetworkFetcher {
   // Pauses further requests to the signal's host when it blocks; returns the pause in seconds
   public recordChallenge(signal: ChallengeSignal | null): number {
     return this.pool.cooldown.record(signal);
+  }
+
+  public setEmulation(emulation: FetcherEmulation): void {
+    this.emulation = { ...emulation };
+  }
+
+  public get offline(): boolean {
+    return !!this.emulation.offline;
+  }
+
+  private assertOnline(url: string): void {
+    if (this.emulation.offline) throw new Error(`${OFFLINE_ERROR} at ${url}`);
   }
 
   public setExtraHeaders(headers: Record<string, string>): void {
@@ -129,15 +178,18 @@ export class NetworkFetcher {
     const headers: Record<string, string> = navigation
       ? { ...getStealthHeaders() }
       : { 'User-Agent': getStealthHeaders()['User-Agent'], 'Accept': '*/*' };
-    if (this.options.userAgent) {
-      headers['User-Agent'] = this.options.userAgent;
+    const userAgent = this.emulation.userAgent || this.options.userAgent;
+    if (userAgent) {
+      headers['User-Agent'] = userAgent;
       // Client Hints describe Chrome 130; with a non-Chrome UA they would contradict it
-      if (!/Chrome\//.test(this.options.userAgent)) {
+      if (!/Chrome\//.test(userAgent)) {
         for (const h of Object.keys(headers)) if (/^sec-ch-ua/i.test(h)) delete headers[h];
       }
+      if (this.emulation.userAgent && /Mobile/.test(userAgent) && headers['Sec-Ch-Ua-Mobile']) headers['Sec-Ch-Ua-Mobile'] = '?1';
     }
-    // CLI headers win over script-set headers
-    Object.assign(headers, this.extraHeaders, this.options.headers || {});
+    if (this.emulation.acceptLanguage) headers['Accept-Language'] = this.emulation.acceptLanguage;
+    // CLI headers win over script-set and emulation headers
+    Object.assign(headers, this.extraHeaders, this.emulation.extraHTTPHeaders || {}, this.options.headers || {});
     const cookieHeader = this.getCookieHeader(url);
     if (cookieHeader) headers['Cookie'] = cookieHeader;
     return headers;
@@ -162,9 +214,11 @@ export class NetworkFetcher {
     // The intercepted request (CDP Fetch); its response is reported after the last redirect hop
     let intercepted: InterceptedRequest | undefined;
     try {
+      if (!opts.resource && localSchemeOf(url)) return await this.localNavigation(url);
+      this.assertOnline(url);
       for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
         // Firewall domain rules: every hop, so an allowed site cannot redirect the agent somewhere blocked
-        this.pool.domains?.assertAllowed(currentUrl, { navigation: !opts.resource });
+        this.pool.domains?.assertAllowed(currentUrl, { navigation: !opts.resource && !opts.subframe });
         // --obey-robots: every hop, redirect targets included, is checked against its origin's robots.txt
         await this.pool.robots?.check(currentUrl);
         this.pool.cooldown.assertClear(currentUrl);
@@ -207,19 +261,50 @@ export class NetworkFetcher {
           if (d.body !== undefined && d.body !== intercepted.body) body = d.body;
         }
 
-        const resp = await undiciFetch(currentUrl, {
-          method,
-          headers,
-          body: method === 'GET' || method === 'HEAD' ? undefined : body,
-          signal: controller.signal,
-          redirect: 'manual',
-          dispatcher: this.pool.forUrl(currentUrl),
+        // Agent network log / mocks (memora_network)
+        const logged = this.monitor?.start({
+          method, url: currentUrl, resourceType: opts.resource ? 'script' : opts.subframe ? 'subdocument' : 'document', headers,
+          ...(body !== undefined && method !== 'GET' && method !== 'HEAD' ? { body: typeof body === 'string' ? body : Buffer.from(body).toString('latin1') } : {}),
         });
+        const mock = this.monitor?.findMock(currentUrl, method);
+        if (mock && logged) {
+          mock.hits++;
+          if (mock.abort) {
+            const reason = `net::ERR_${String(mock.abort === true ? 'failed' : mock.abort).toUpperCase()} (mocked) at ${currentUrl}`;
+            this.monitor!.fail(logged, reason);
+            logged.mocked = true;
+            throw new Error(reason);
+          }
+          const m = NetworkMonitor.responseOf(mock);
+          this.monitor!.finish(logged, { status: m.status, statusText: m.statusText, headers: m.headers, body: m.body, mocked: true });
+          const bytes = new TextEncoder().encode(m.body);
+          return {
+            url: currentUrl, status: m.status, statusText: m.statusText, headers: m.headers, body: m.body, contentType: m.headers['content-type'],
+            ...(opts.raw || (!opts.resource && !isHtmlType(m.headers['content-type'])) ? { rawBody: bytes } : {}),
+          };
+        }
+
+        signRequest(this.options.requestSigner, method, currentUrl, headers);
+        let resp;
+        try {
+          resp = await undiciFetch(currentUrl, {
+            method,
+            headers,
+            body: method === 'GET' || method === 'HEAD' ? undefined : body,
+            signal: controller.signal,
+            redirect: 'manual',
+            dispatcher: this.pool.forUrl(currentUrl),
+          });
+        } catch (err: any) {
+          if (logged) this.monitor!.fail(logged, String(err?.cause?.message || err?.message || err));
+          throw err;
+        }
 
         this.storeSetCookies(resp.headers, currentUrl);
 
         const location = resp.headers.get('location');
         if (resp.status >= 300 && resp.status < 400 && location) {
+          if (logged) this.monitor!.finish(logged, { status: resp.status, statusText: resp.statusText, headers: headersObject(resp.headers), size: 0 });
           await resp.body?.cancel().catch(() => {});
           currentUrl = new URL(location, currentUrl).toString();
           if (resp.status === 303 || ((resp.status === 301 || resp.status === 302) && method === 'POST')) {
@@ -237,9 +322,11 @@ export class NetworkFetcher {
 
         const contentType = respHeaders['content-type'] || 'text/html';
         const bytes = new Uint8Array(await resp.arrayBuffer());
+        if (logged) this.monitor!.finish(logged, { status: resp.status, statusText: resp.statusText, headers: respHeaders, body: bytes });
         // Same decode as resp.text(): UTF-8 with a leading BOM dropped
         const start = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
-        const keepRaw = !opts.resource && (!isHtmlType(contentType) || hasBinaryMagic(bytes));
+        if (resp.status === 402) this.report402(currentUrl, respHeaders, Buffer.from(bytes.buffer, bytes.byteOffset + start, bytes.byteLength - start).toString('utf8'));
+        const keepRaw = opts.raw || (!opts.resource && (!isHtmlType(contentType) || hasBinaryMagic(bytes)));
         return {
           url: currentUrl,
           status: resp.status,
@@ -270,6 +357,24 @@ export class NetworkFetcher {
     }
   }
 
+  private report402(url: string, headers: Record<string, string>, body?: string): void {
+    try { this.options.onResponse?.({ url, status: 402, headers, ...(body !== undefined ? { body } : {}) }); } catch { /* an observer must not break the page load */ }
+  }
+
+  // file: navigation with --allow-file-urls (anything else local is refused, see local-urls.ts)
+  private async localNavigation(url: string): Promise<FetchResponse> {
+    assertNavigableUrl(url, this.options.allowFileUrls);
+    if (localSchemeOf(url) !== 'file') throw new Error(`${localSchemeOf(url)}: URLs are browser-internal pages and cannot be opened by the native engine`);
+    const file = fileURLToPath(url);
+    const bytes = new Uint8Array(await readFile(file));
+    const contentType = mimeTypeFor(file);
+    return {
+      url, status: 200, statusText: 'OK', headers: { 'content-type': contentType }, contentType,
+      body: Buffer.from(bytes).toString('utf8'),
+      ...(isHtmlType(contentType) ? {} : { rawBody: bytes }),
+    };
+  }
+
   // Subresource fetch for page-loaded resources such as <script src>: same proxy, cookies,
   // headers and --obey-robots checks (on every redirect hop) as request()
   public async fetchResource(url: string, opts: { timeoutMs?: number; referer?: string; accept?: string } = {}): Promise<FetchResponse> {
@@ -281,6 +386,8 @@ export class NetworkFetcher {
 
   // Firewall domain rules for a subresource fetched outside this fetcher (screenshot renderer)
   public isAllowedSubresource(url: string): boolean {
+    // offline emulation covers the renderers' requests too
+    if (this.emulation.offline) return false;
     try {
       this.pool.domains?.assertAllowed(url, { navigation: false });
       return true;
@@ -293,6 +400,7 @@ export class NetworkFetcher {
   // headers a browser sends (User-Agent, Origin of the page, cookies for the socket's URL)
   public openWebSocket(url: string, protocols: string[], pageUrl: string): any {
     const httpUrl = url.replace(/^ws/i, 'http');
+    this.assertOnline(url);
     this.pool.domains?.assertAllowed(httpUrl, { navigation: false });
     this.pool.cooldown.assertClear(httpUrl);
     const headers: Record<string, string> = { 'User-Agent': this.baseHeaders(false, httpUrl)['User-Agent'] };
@@ -310,6 +418,8 @@ export class NetworkFetcher {
   public async pageFetch(input: any, init: any = {}, baseUrl?: string): Promise<any> {
     const rawUrl = typeof input === 'string' || input instanceof URL ? String(input) : input?.url;
     const target = baseUrl ? new URL(rawUrl, baseUrl).toString() : rawUrl;
+    // Offline: what a browser's fetch() rejects with
+    if (this.emulation.offline) throw new TypeError('Failed to fetch', { cause: new Error(`${OFFLINE_ERROR} at ${target}`) });
     this.pool.domains?.assertAllowed(target, { navigation: false });
     await this.pool.robots?.check(target);
     this.pool.cooldown.assertClear(target);
@@ -352,6 +462,29 @@ export class NetworkFetcher {
       if (d.url) fetchUrl = d.url;
       fetchInit = { ...fetchInit, method: d.method ?? fetchInit.method, headers: d.headers ?? headers, body: d.body ?? fetchInit.body };
     }
+    const method = String(fetchInit.method || 'GET').toUpperCase();
+    const reqBody = fetchInit.body;
+    const logged = this.monitor?.start({
+      method, url: fetchUrl, resourceType: 'fetch', headers: typeof fetchInit.headers?.forEach === 'function' ? Object.fromEntries(fetchInit.headers.entries()) : fetchInit.headers,
+      ...(typeof reqBody === 'string' ? { body: reqBody } : reqBody instanceof Uint8Array ? { body: Buffer.from(reqBody).toString('latin1') } : {}),
+    });
+    const mock = this.monitor?.findMock(fetchUrl, method);
+    if (mock && logged) {
+      mock.hits++;
+      logged.mocked = true;
+      if (mock.abort) {
+        this.monitor!.fail(logged, 'aborted by mock');
+        throw new TypeError('Failed to fetch');
+      }
+      const m = NetworkMonitor.responseOf(mock);
+      this.monitor!.finish(logged, { status: m.status, statusText: m.statusText, headers: m.headers, body: m.body, mocked: true });
+      return new Response(m.status === 204 || m.status === 304 ? null : m.body, { status: m.status, statusText: m.statusText, headers: m.headers });
+    }
+    if (this.options.requestSigner) {
+      const h: Record<string, string> = typeof fetchInit.headers?.forEach === 'function' ? Object.fromEntries(fetchInit.headers.entries()) : { ...(fetchInit.headers || {}) };
+      signRequest(this.options.requestSigner, method, fetchUrl, h);
+      fetchInit = { ...fetchInit, headers: h };
+    }
     let resp: any;
     try {
       resp = await undiciFetch(fetchUrl, {
@@ -360,9 +493,22 @@ export class NetworkFetcher {
       });
     } catch (e: any) {
       if (intercepted) this.interceptor?.failed?.(intercepted, String(e?.message || e));
+      if (logged) this.monitor!.fail(logged, String(e?.cause?.message || e?.message || e));
       throw e;
     }
+    if (logged) {
+      const headers = headersObject(resp.headers);
+      this.monitor!.finish(logged, { status: resp.status, statusText: resp.statusText, headers, size: Number(headers['content-length'] ?? -1) });
+      // A copy of the body for the log / HAR; the page reads the original
+      try {
+        resp.clone().arrayBuffer().then((b: ArrayBuffer) => { logged.body = new Uint8Array(b); logged.size = b.byteLength; }, () => {});
+      } catch { /* body already used */ }
+    }
     this.storeSetCookies(resp.headers, fetchUrl);
+    if (resp.status === 402 && this.options.onResponse) {
+      const h = headersObject(resp.headers);
+      try { resp.clone().text().then((b: string) => this.report402(fetchUrl, h, b), () => this.report402(fetchUrl, h)); } catch { this.report402(fetchUrl, h); }
+    }
     if (intercepted) {
       const h: Record<string, string> = {};
       resp.headers.forEach((v: string, k: string) => { h[k.toLowerCase()] = v; });

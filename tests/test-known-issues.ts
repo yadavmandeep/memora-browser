@@ -333,11 +333,15 @@ try {
     b.close();
   });
 
-  await issue(23, 'MCP browse output for a link-dense page is smaller than its HTML', async () => {
+  // No artificial caps: the full browse returns every link; an agent that wants less asks for a delta snapshot
+  await issue(23, 'MCP browse returns every link of a link-dense page; a delta snapshot is smaller than its HTML', async () => {
     const mcp = new MCPServer({}, 'native');
     const out: string = await (mcp as any).executeTool('memora_browse', { url: `${base}/many-links` });
+    assert.ok(out.includes('/p599'), 'last link missing');
+    assert.ok(!/omitted for token savings|content truncated/.test(out), 'output was capped');
+    const again: string = await (mcp as any).executeTool('memora_snapshot', { mode: 'delta' });
     const raw = await (await fetch(`${base}/many-links`)).text();
-    assert.ok(out.length < raw.length, `output ${out.length} vs html ${raw.length}`);
+    assert.ok(again.length < raw.length, `delta ${again.length} vs html ${raw.length}`);
     await mcp.close();
   });
 

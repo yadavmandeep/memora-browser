@@ -7,6 +7,8 @@ export class FlightRecorder {
   private currentSession: FlightSession | null = null;
   private traceDir: string;
   private stepStartTime: number = 0;
+  // Applied to everything written to disk (the engine's fillSecret values)
+  public redact: ((text: string) => string) | null = null;
 
   constructor(options: { traceDir?: string } = {}) {
     this.traceDir = options.traceDir || path.join(process.cwd(), '.orbis', 'traces');
@@ -126,8 +128,9 @@ export class FlightRecorder {
     const jsonPath = baseName.endsWith('.json') ? baseName : `${baseName}.json`;
     const htmlPath = baseName.endsWith('.html') ? baseName : `${baseName}.html`;
 
-    fs.writeFileSync(jsonPath, JSON.stringify(this.currentSession, null, 2), 'utf8');
-    fs.writeFileSync(htmlPath, generateReplayHtml(this.currentSession), 'utf8');
+    const clean = this.redact ?? ((t: string) => t);
+    fs.writeFileSync(jsonPath, clean(JSON.stringify(this.currentSession, null, 2)), 'utf8');
+    fs.writeFileSync(htmlPath, clean(generateReplayHtml(this.currentSession)), 'utf8');
 
     return { jsonPath, htmlPath };
   }

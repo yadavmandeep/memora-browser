@@ -21,6 +21,7 @@
    - [Agent Observability & Privacy Flags](#agent-observability--privacy-flags)
    - [Network, Proxy & Stealth Flags](#network-proxy--stealth-flags)
    - [Firewall & Security Flags](#firewall--security-flags)
+   - [Web Bot Auth, Login, Live View & Payment Flags](#web-bot-auth-login-live-view--payment-flags)
 4. [Management & Health HTTP Endpoints](#4-management--health-http-endpoints)
 5. [Model Context Protocol (MCP) Tools Reference](#5-model-context-protocol-mcp-tools-reference)
 6. [Core Engine Features & Deep Dives](#6-core-engine-features--deep-dives)
@@ -216,7 +217,22 @@ orbis webdriver --port 9515 --max-sessions 8 --session-idle-timeout 300
 | :--- | :--- | :--- |
 | `--record [name]` | boolean \| string | MCP mode (`--mcp`): activates the **Agent Flight Recorder**. Saves structured traces and interactive replay HTML files to `.orbis/traces/`. A failed action keeps a script-free HTML+CSS snapshot of the page and is saved right away. |
 | `--chrome-retry` | boolean | MCP mode, native engine: retries a failed action once in headless Chrome/Edge and records whether it worked there. If it did, the error tells the agent it's a Memora engine gap. The native page is not changed. |
-| `--mask-pii` | boolean | Activates the **Two-Way Client-Side PII Masker**. Replaces credit cards, API keys, passwords, emails, and SSNs with tokens before passing to LLM context. Auto-unmasks on submission. |
+| `--mask-pii` | boolean | MCP mode: page-derived tool output (browse, inspect, act, diff, extract, html, console, ...; screenshots exempt) has card numbers, API keys, bearer tokens, private keys, emails, phone numbers and government IDs replaced with `[PII:TYPE:N]` placeholders. Placeholders the agent sends back in `memora_act` (`text`, `value`), `memora_fill_form` fields and `memora_storage` / `memora_cookies` values are restored to the real values before they reach the page. One masker per server, so a placeholder keeps its meaning across calls. |
+
+### Chrome Connection & Emulation Flags (MCP)
+
+| Flag | Type | Description |
+| :--- | :--- | :--- |
+| `--cdp-url <url>` | string | Attach to a running Chrome (`chrome --remote-debugging-port=9222`) instead of launching one. Selects the Chrome engine. |
+| `--chrome-profile <dir>` | string | Use this Chrome user-data directory (persistent logins). Selects the Chrome engine. |
+| `--headed` | boolean | Show the Chrome window. Selects the Chrome engine. |
+| `--device <name>` | string | Emulate a Playwright device, e.g. `"iPhone 15"` (`memora_emulate { listDevices: true }` lists them). |
+| `--viewport <WxH>` | string | Viewport size, e.g. `1440x900`. |
+| `--locale <locale>` / `--timezone <tz>` | string | Emulated locale (BCP 47) and IANA timezone. |
+| `--geolocation <lat,lng[,acc]>` | string | Emulated geolocation. |
+| `--color-scheme <scheme>` | `light` \| `dark` \| `no-preference` | Emulated `prefers-color-scheme`. |
+
+The Chrome flags cannot be combined with `--engine native`.
 
 ---
 
@@ -244,6 +260,22 @@ orbis webdriver --port 9515 --max-sessions 8 --session-idle-timeout 300
 | `--block-domain <glob>`| string | Blacklist domains completely blocked from network requests (repeatable). |
 | `--block-sensitive-domains`| boolean | Blocks navigation to webmail, banking, cloud consoles (AWS/GCP/Azure), and cloud metadata (`169.254.169.254`). |
 | `--audit-log <path>` | string | Path to write hash-chained cryptographic audit log of all agent actions. |
+
+With the firewall on, an `interact` action (select, check, typing, an ordinary click) that makes the page post a form through its own script (for example `onchange="this.form.submit()"`) is held before the request leaves the browser, on both engines, and goes through the `submit` gate: allowed when `submit` is `allow`, asked when it is `confirm` (refused when nobody can be asked), refused when it is `deny`. The agent gets an error naming the form's POST URL. GET form submissions and links are navigations and are not held.
+
+### Web Bot Auth, Login, Live View & Payment Flags
+
+| Flag | Type | Description |
+| :--- | :--- | :--- |
+| `--wba-key <file>` | string | Web Bot Auth (IETF draft-ietf-webbotauth-httpsig-protocol, RFC 9421): sign every request with this Ed25519 key (PEM or JWK). `ORBIS_WBA_KEY` / `ORBIS_WBA_KEY_FILE` work too. Both engines sign each redirect hop, subresources, page `fetch()` and iframes. All server modes. |
+| `--wba-agent <url>` | https URL | Key directory URL sent in `Signature-Agent`; turns signing on (with a fresh key when none is given). |
+| `--wba-serve <port>` | number | Serves the signed key directory (`/.well-known/http-message-signatures-directory`) on `127.0.0.1:<port>`. |
+| `--credentials <file>` | string | MCP: encrypted credentials file (scrypt + AES-256-GCM) for `memora_vault_fill` (default `.orbis/credentials.json`, passphrase from `ORBIS_CREDENTIALS_PASSPHRASE`). Fill it with `orbis credentials set <entry> --field password --origin https://site` (values are typed at a hidden prompt). |
+| `--1password` / `--bitwarden` | boolean | MCP: allow `op://vault/item/field` (1Password CLI) / `bw:item/field` (Bitwarden CLI, `BW_SESSION`) references. `env:NAME` reads `ORBIS_SECRET_NAME`. |
+| `--secret-bindings <json\|file>` | JSON | MCP: reference pattern → origins a secret may be filled on, e.g. `{"env:GITHUB_*":["https://github.com"]}`. Unbound references are refused. |
+| `--otp-url <url>` / `--otp-auth <value>` / `--otp-file <file>` | string | MCP: where `memora_otp` waits for emailed / texted codes (HTTP JSON inbox, or a file another process appends to). |
+| `--live-port <n>` / `--live-takeover` / `--ffmpeg <path>` | | MCP: `memora_live` port (127.0.0.1 only), take-over on by default (Chrome), ffmpeg for `memora_record_video` MP4s. The viewer URL is printed on stderr. |
+| `--payment-policy <file>` | JSON | MCP: enables `memora_pay` with your spending rules (`{"enabled":true,"limits":{"USD":{"perRequest":"0.01","perDay":"1"}}}`). Only a test signer ships (no real funds move); every payment also needs a person's approval through the MCP client. |
 
 ---
 
@@ -286,7 +318,7 @@ Returns the distilled Action Map, interactive element count, and clean Markdown 
 
 ## 5. Model Context Protocol (MCP) Tools Reference
 
-Orbis exposes **23 native MCP tools** over stdio. Configure them in Cursor, Claude Desktop, Windsurf, or Google Antigravity:
+Orbis exposes its MCP tools over stdio (the catalog below; `tools/list` is the authoritative list). Configure them in Cursor, Claude Desktop, Windsurf, or Google Antigravity:
 
 ```json
 {
@@ -303,8 +335,18 @@ Orbis exposes **23 native MCP tools** over stdio. Configure them in Cursor, Clau
 
 | Category | Tool Name | Description | Key Parameters |
 | :--- | :--- | :--- | :--- |
-| **Navigation & DOM** | `memora_browse` | Loads URL and returns Markdown + Action Map (`[@1]`, `[@2]`) | `url`, `timeout`, `focus`, `exclude` |
-| | `memora_act` | Executes click, type, keypress, or hover on element | `target` (`@1`, `@v1`, `#id`), `value`, `action` |
+| **Navigation & DOM** | `memora_browse` | Loads URL and returns the full Markdown and every action (`[@1]`, `[@2]`); no size caps | `url`, `timeout`, `focus`, `exclude`, `mode` (`full`/`delta`), `interactiveOnly`, `maxDepth`, `selector`, `maxActions` |
+| | `memora_snapshot` | Snapshot the current page without navigating (stable `@ids`, iframes included) | `mode`, `interactiveOnly`, `maxDepth`, `selector`, `compact` |
+| | `memora_frames` | Iframes of the page (id, URL, name, parent, cross-origin) | `none` |
+| | `memora_engine` | Current engine and `--engine auto` per-domain choices; switch engines | `action` (`status`, `use`), `engine` |
+| | `memora_act` | click, dblclick, rightclick, type, fill, press, hover, focus, select, check, uncheck, scroll, upload, drag | `actionId`, `type`, `text`, `key`, `value`, `files`, `toActionId`, `modifiers`, `button`, `clickCount`, `direction`, `amount` |
+| | `memora_navigate` | Back, forward or reload | `action` (`back`, `forward`, `reload`) |
+| | `memora_tabs` | List, open, switch or close tabs | `action` (`list`, `new`, `switch`, `close`), `id`, `url` |
+| | `memora_wait` | Wait for a selector, text, URL, load state, JS condition or time | `kind`, `value`, `state`, `timeoutMs` |
+| | `memora_dialog` | Show answered JS dialogs / set accept-or-dismiss policy | `action` (`status`, `policy`), `accept`, `promptText`, `clear` |
+| | `memora_emulate` | Device, viewport, UA, locale, timezone, geolocation, color scheme, offline, headers | `device`, `width`, `height`, `locale`, `timezone`, `latitude`, `longitude`, ..., `listDevices` |
+| | `memora_download` | Download a file by URL or by clicking an element (firewall capability `download`) | `url`, `actionId`, `dir`, `filename` |
+| | `memora_pdf` | Save the page as PDF | `path`, `format`, `landscape`, `printBackground` |
 | | `memora_fill_form` | Fills multiple input fields and optionally submits | `fields` (map of selectors to values), `submit` |
 | | `memora_diff` | Summarizes DOM mutations since last turn | `none` |
 | | `memora_inspect` | Returns current URL, title, and action map | `none` |
@@ -319,7 +361,15 @@ Orbis exposes **23 native MCP tools** over stdio. Configure them in Cursor, Clau
 | | `memora_session` | Saves/restores raw session authentication files | `action` (`save`, `load`), `path` |
 | | `memora_vault` | **AES-256-GCM Encrypted Profile Vault** | `action` (`save`, `load`, `list`, `delete`), `profile` |
 | **Vision & SPAs** | `memora_smart_wait` | **Waits for SPA framework hydration & network quiet** | `networkIdleMs`, `mutationQuietMs`, `checkHydration` |
-| | `memora_screenshot` | **Viewport capture with numbered visual badges (`@v1`, `@v2`)** | `withBoundingBoxes: true`, `format`, `quality` |
+| | `memora_screenshot` | **Viewport, full-page or element capture; numbered visual badges (`@v1`, `@v2`)** | `withBoundingBoxes: true`, `fullPage`, `actionId`, `format`, `quality` |
+| **Network** | `memora_network` | Network log, request mocks, HAR 1.2 export (credential headers and filled secrets redacted) | `action` (`log`, `clear`, `mock`, `unmock`, `har`), `filter`, `urlPattern`, `status`, `body`, `includeBodies` |
+| | `memora_cache` | Record a task and replay it without the model; compile it to a skill script | `action` (`start`, `stop`, `list`, `replay`, `delete`, `compile`), `name`, `params` |
+| **Login & Agents (Phase 3)** | `memora_vault_fill` | Types a stored secret into a field by reference; the value never appears in output, traces, HAR or cache recordings | `actionId`, `ref` (`env:`, `file:`, `op://`, `bw:`), `totp` |
+| | `memora_totp` / `memora_otp` | Fills the current TOTP code / a code from the OTP inbox | `ref`, `actionId`; `from`, `pattern`, `timeoutSec` |
+| | `memora_passkey` | Chrome: virtual CTAP2 passkey authenticator for the tab | `action` (`enable`, `list`, `remove`) |
+| | `memora_webmcp` | Lists / calls the page's WebMCP tools (shim installed before page scripts) | `action` (`list`, `call`), `name`, `args` |
+| | `memora_live` / `memora_record_video` | Token-protected live view on 127.0.0.1 (take-over on Chrome); MP4 or HTML replay recording | `action`, `takeover`, `snapshot`; `name` |
+| | `memora_pay` | HTTP 402 (x402, pay per crawl): quote, then pay after a person approves | `action` (`quote`, `pay`), `url`, `option` |
 | **Memory & Context** | `memora_blackboard` | **Cross-tab shared working memory & fact tracker** | `action` (`summary`, `record_fact`, `set_var`, `get_var`, `clear`) |
 | **Safety & Control** | `memora_fork` | Clones current page into new tab in 5ms | `none` |
 | | `memora_eval` | Executes JavaScript inside page context | `script` |
@@ -367,15 +417,15 @@ When AI agents browse live forms (e.g. personal shopping, account billing, custo
 
 The **Two-Way PII Masker** runs strictly on your local machine:
 1. **Inbound Masking:** Scans page contents, input fields, and summaries. Replaces real values with cryptographic deterministic tokens:
-   - Credit Cards (Luhn algorithm validated) → `{{CARD_1}}`
-   - API Keys (`sk-...`, `ghp_...`, Bearer tokens) → `{{API_KEY_1}}`
-   - Passwords & Secrets → `{{PASSWORD_1}}`
-   - Email Addresses → `{{EMAIL_1}}`
-   - Phone Numbers → `{{PHONE_1}}`
-   - Social Security Numbers → `{{SSN_1}}`
-2. **Outbound Unmasking:** When your LLM agent outputs an action referencing the placeholder:
-   ```typescript
-   await agent.act('@card_number', '{{CARD_1}}');
+   - Credit Cards (Luhn algorithm validated) → `[PII:CREDIT_CARD:1]`
+   - API Keys (`sk-...`, `ghp_...`, `AKIA...`, Stripe keys) → `[PII:API_KEY:1]`
+   - Bearer / JWT tokens → `[PII:BEARER_TOKEN:1]`, private keys → `[PII:PRIVATE_KEY:1]`
+   - Email Addresses → `[PII:EMAIL:1]`
+   - Phone Numbers → `[PII:PHONE:1]`
+   - Government IDs → `[PII:GOV_ID:1]`
+2. **Outbound Unmasking:** When your LLM agent outputs an action referencing the placeholder (MCP with `--mask-pii`):
+   ```json
+   { "name": "memora_act", "arguments": { "actionId": "@4", "type": "fill", "text": "[PII:CREDIT_CARD:1]" } }
    ```
    Orbis intercepts the command locally, retrieves the original secret from secure local memory, and types the real value directly into the DOM input field without ever exposing it over the network to the model.
 

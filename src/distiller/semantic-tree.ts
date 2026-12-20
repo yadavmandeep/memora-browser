@@ -1,6 +1,7 @@
 import { MemoraDocument, MemoraElement, MemoraNode } from '../dom/node.js';
 import { InteractiveElement, SemanticPageSnapshot, SnapshotOptions } from '../types/index.js';
 import { convertToMarkdown } from './markdown.js';
+import type { RefRegistry } from './refs.js';
 
 function isElementHidden(node: MemoraElement): boolean {
   if (node.hasAttribute('hidden')) return true;
@@ -267,11 +268,19 @@ function labelText(el: MemoraElement, doc: MemoraDocument): string {
   return '';
 }
 
-export function extractSemanticSnapshot(
-  doc: MemoraDocument,
-  url: string,
-  options: SnapshotOptions = {}
-): SemanticPageSnapshot {
+export interface SnapshotPart {
+  // Frame id ("f1"...) for iframe documents; undefined for the top document
+  frame?: string;
+  frameUrl?: string;
+  frameName?: string;
+  doc: MemoraDocument;
+  url: string;
+}
+
+interface CollectedAction { item: Omit<InteractiveElement, 'actionId'>; node: MemoraElement }
+
+// Interactive elements of one document, in document order (no ids yet)
+function collectActions(doc: MemoraDocument, options: SnapshotOptions, frame?: string): CollectedAction[] {
   let rootNode: MemoraNode = doc;
 
   if (options.focusSelector) {
@@ -285,12 +294,14 @@ export function extractSemanticSnapshot(
     }
   }
 
-  const actions: InteractiveElement[] = [];
-  let actionCounter = 1;
+  const actions: CollectedAction[] = [];
   let selectorIndex: SelectorIndex | undefined;
+  const effectiveExclude = [...(options.excludeSelectors || []), ...DEFAULT_NOISE_SELECTORS];
+  const maxDepth = options.maxDepth;
 
-  function walk(node: MemoraNode) {
+  function walk(node: MemoraNode, depth: number) {
     if (node instanceof MemoraElement) {
+      if (maxDepth !== undefined && depth > maxDepth) return;
       const tag = node.localName.toLowerCase();
 
       // Skip non-renderable tags
@@ -306,7 +317,6 @@ export function extractSemanticSnapshot(
       }
 
       // Check excluded selectors
-      const effectiveExclude = [...(options.excludeSelectors || []), ...DEFAULT_NOISE_SELECTORS];
       if (isElementExcluded(node, effectiveExclude)) {
         return;
       }
@@ -352,49 +362,48 @@ export function extractSemanticSnapshot(
         // Collision-free unique selector
         const selector = generateUniqueSelector(node, doc, (selectorIndex ??= buildSelectorIndex(doc)));
 
-        const actionId = `@${actionCounter++}`;
-        (node as any).__actionId = actionId;
-
         actions.push({
-          actionId,
-          tag,
-          role: role || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag),
-          text: text || `[Untitled ${tag}]`,
-          name,
-          type,
-          value,
-          placeholder,
-          href,
-          selector,
-          isClickable,
-          isInput,
-          disabled,
-          checked: checked || undefined,
-          expanded: expanded || undefined,
-          selected: selected || undefined,
-          valueHidden: isTextField || undefined,
-          filled: filled || undefined,
+          node,
+          item: {
+            ...(frame ? { frame } : {}),
+            ...(node.getAttribute('id') ? { domId: node.getAttribute('id')! } : {}),
+            tag,
+            role: role || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag),
+            text: text || `[Untitled ${tag}]`,
+            name,
+            type,
+            value,
+            placeholder,
+            href,
+            selector,
+            isClickable,
+            isInput,
+            disabled,
+            checked: checked || undefined,
+            expanded: expanded || undefined,
+            selected: selected || undefined,
+            valueHidden: isTextField || undefined,
+            filled: filled || undefined,
+          },
         });
       }
 
       for (const child of node.childNodes) {
-        walk(child);
+        walk(child, depth + 1);
       }
     }
   }
 
-  walk(rootNode);
+  // Depth counts from <body> (like the Markdown content) when the whole document is walked
+  walk(rootNode, rootNode === doc ? -2 : 0);
+  return actions;
+}
 
-  // Intelligent Capping: If page has hundreds of actions (like massive catalogs),
-  // cap Action Map to maxActions (default: 80) to preserve agent context window
-  const maxActions = options.maxActions ?? 80;
-  const totalFound = actions.length;
-  const visibleActions = actions.slice(0, maxActions);
-
-  // Build clean, token-condensed action map string for LLM
-  const actionLines = visibleActions.map(act => {
-    let details = '';
-    if (act.type) details += ` type="${act.type}"`;
+// One action map line
+export function formatActionLine(act: InteractiveElement, options: SnapshotOptions = {}): string {
+  let details = '';
+  if (act.type) details += ` type="${act.type}"`;
+  if (!options.compact) {
     if (act.placeholder) details += ` placeholder="${act.placeholder}"`;
     if (act.valueHidden) {
       if (act.filled) details += ` [FILLED]`;
@@ -405,17 +414,69 @@ export function extractSemanticSnapshot(
       const cleanHref = cleanUrlForLLM(act.href);
       if (cleanHref) details += ` href="${cleanHref}"`;
     }
-    if (act.disabled) details += ` [DISABLED]`;
-    if (act.checked) details += ` [CHECKED]`;
-    if (act.expanded) details += ` [EXPANDED]`;
-    if (act.selected) details += ` [SELECTED]`;
+  } else if (act.valueHidden && act.filled) {
+    details += ` [FILLED]`;
+  }
+  if (act.disabled) details += ` [DISABLED]`;
+  if (act.checked) details += ` [CHECKED]`;
+  if (act.expanded) details += ` [EXPANDED]`;
+  if (act.selected) details += ` [SELECTED]`;
+  if (act.frame) details += ` (frame ${act.frame})`;
 
-    // Only include selector if compactSelectors is explicitly false (normally agent only needs actionId @1, @2)
-    if (options.compactSelectors === false) {
-      return `[${act.actionId}] [${act.role}] "${act.text}"${details} (selector: ${act.selector})`;
-    }
-    return `[${act.actionId}] [${act.role}] "${act.text}"${details}`;
+  // Only include selector if compactSelectors is explicitly false (normally agent only needs actionId @1, @2)
+  if (options.compactSelectors === false) {
+    return `[${act.actionId}] [${act.role}] "${act.text}"${details} (selector: ${act.selector})`;
+  }
+  return `[${act.actionId}] [${act.role}] "${act.text}"${details}`;
+}
+
+export function extractSemanticSnapshot(
+  doc: MemoraDocument,
+  url: string,
+  options: SnapshotOptions = {},
+  refs?: RefRegistry
+): SemanticPageSnapshot {
+  return extractFramedSnapshot([{ doc, url }], url, doc.title, options, refs);
+}
+
+// Snapshot of a page and its iframes: one action map (ids unique across frames) and the content of each
+// document, the frames' content in their own sections. With a registry, ids are stable (see refs.ts).
+export function extractFramedSnapshot(
+  parts: SnapshotPart[],
+  url: string,
+  title: string,
+  options: SnapshotOptions = {},
+  refs?: RefRegistry
+): SemanticPageSnapshot {
+  const collected: CollectedAction[] = [];
+  for (const part of parts) {
+    // A focus selector applies to the document that has a match (the top document first)
+    if (options.focusSelector && part.frame && safeQuery(parts[0].doc, options.focusSelector)) continue;
+    if (options.focusSelector && part.frame && !safeQuery(part.doc, options.focusSelector)) continue;
+    collected.push(...collectActions(part.doc, options, part.frame));
+  }
+  let ids: string[];
+  if (refs) {
+    ids = refs.assign(collected.map(({ item, node }) => ({
+      node, frame: item.frame, selector: item.selector, tag: item.tag, role: item.role, text: item.text,
+      name: item.name, type: item.type, href: item.href, id: item.domId,
+    })));
+  } else {
+    ids = collected.map((_, i) => `@${i + 1}`);
+  }
+  const actions: InteractiveElement[] = collected.map(({ item, node }, i) => {
+    (node as any).__actionId = ids[i];
+    return { actionId: ids[i], ...item };
   });
+
+  // Intelligent Capping: If page has hundreds of actions (like massive catalogs),
+  // cap Action Map to maxActions (default: 80) to preserve agent context window
+  const maxActions = options.maxActions ?? 80;
+  const totalFound = actions.length;
+  const visibleActions = actions.slice(0, maxActions);
+
+  // Build clean, token-condensed action map string for LLM
+  const actionLines = visibleActions.map(act => formatActionLine(act, options));
 
   if (totalFound > maxActions) {
     actionLines.push(`... [${totalFound - maxActions} lower-priority interactive elements omitted for token savings. Use focus="selector" to zoom in.]`);
@@ -425,22 +486,41 @@ export function extractSemanticSnapshot(
     ? `=== INTERACTIVE ACTION MAP (${actions.length} elements${totalFound > maxActions ? `, showing top ${maxActions}` : ''}) ===\n` + actionLines.join('\n')
     : `=== NO INTERACTIVE ELEMENTS FOUND ===`;
 
-  const markdown = convertToMarkdown(doc, {
-    focusSelector: options.focusSelector,
-    excludeSelectors: options.excludeSelectors,
-    filterHidden: options.filterHidden,
-  });
+  let markdown = '';
+  if (!options.interactiveOnly) {
+    const sections: string[] = [];
+    for (const part of parts) {
+      if (options.focusSelector && part.frame && !safeQuery(part.doc, options.focusSelector)) continue;
+      const md = convertToMarkdown(part.doc, {
+        focusSelector: options.focusSelector,
+        excludeSelectors: options.excludeSelectors,
+        filterHidden: options.filterHidden,
+        maxDepth: options.maxDepth,
+      });
+      if (!part.frame) sections.push(md);
+      else if (md) sections.push(`--- iframe ${part.frame}${part.frameName ? ` "${part.frameName}"` : ''} (${part.frameUrl ?? part.url}) ---\n${md}`);
+    }
+    markdown = sections.filter(Boolean).join('\n\n');
+  }
 
-  const totalChars = (doc.title + actionMapText + markdown).length;
+  const totalChars = (title + actionMapText + markdown).length;
   const tokenEstimate = Math.ceil(totalChars / 4);
 
   return {
     url,
-    title: doc.title || 'Untitled Page',
+    title: title || 'Untitled Page',
     tokenEstimate,
     interactiveCount: actions.length,
     actions,
     actionMapText,
     markdown
   };
+}
+
+function safeQuery(doc: MemoraDocument, selector: string): boolean {
+  try {
+    return !!doc.querySelector(selector);
+  } catch {
+    return false;
+  }
 }

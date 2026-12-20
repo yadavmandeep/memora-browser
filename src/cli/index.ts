@@ -12,6 +12,9 @@ import { PromptFirewall } from '../firewall/firewall.js';
 import { CAPABILITIES, Capability, FirewallPolicyInput, isPreset, loadPolicyFile, resolvePolicy } from '../firewall/policy.js';
 import { verifyAuditLog } from '../firewall/audit.js';
 import { ORBIS_VERSION } from '../version.js';
+import { addAgentBrowserOptions, parseAgentBrowserOptions, type AgentBrowserOptions } from './agent-options.js';
+import { addPhase3Options, addWebBotAuthOptions, applyWebBotAuth, buildPhase3Module, credentialsFile, promptHidden } from './phase3-options.js';
+import type { RequestSigner } from '../auth/web-bot-auth.js';
 
 // Show deprecation warning when legacy binary name is invoked
 if (process.argv[1] && (process.argv[1].endsWith('memora-browser') || process.argv[1].endsWith('memora-browser.js'))) {
@@ -28,7 +31,7 @@ function collect(value: string, previous: string[] = []): string[] {
 
 // Network flags shared by every command
 function addNetworkOptions(cmd: Command): Command {
-  return cmd
+  return addWebBotAuthOptions(cmd)
     .option('--http-proxy <url>', '[Orbis Cloud — Coming Soon] Managed residential proxy network (https://orbis.memora.company/cloud)')
     .option('--proxy-bearer-token <token>', '[Orbis Cloud — Coming Soon] Proxy bearer authentication')
     .option('--proxy-bypass <hosts>', 'Comma-separated hosts that skip the proxy (e.g. localhost,.internal.corp)')
@@ -37,6 +40,7 @@ function addNetworkOptions(cmd: Command): Command {
     .option('--user-agent <ua>', 'Override the User-Agent header')
     .option('--http-timeout <ms>', 'Navigation request timeout in milliseconds')
     .option('--insecure-disable-tls-host-verification', 'Skip TLS certificate verification (self-signed / MITM proxies)')
+    .option('--allow-file-urls', 'Let pages be opened from file: URLs (and Chrome internal pages): off by default because it lets the agent read local files')
     .option('--obey-robots', 'Fetch robots.txt for every origin and block requests it disallows (RFC 9309)')
     .option('--robots-agent <token>', 'Product token matched against robots.txt User-agent lines (default: MemoraBrowser)')
     .option('--on-challenge <mode>', 'On a CAPTCHA/bot challenge or 429: "report" (default, load it and flag it) or "stop" (fail the navigation)')
@@ -120,6 +124,7 @@ function parseNetworkOptions(opts: any): NetworkOptions {
   if (opts.httpTimeout) network.timeoutMs = parseInt(opts.httpTimeout, 10);
   if (opts.insecureDisableTlsHostVerification) network.insecureTls = true;
   if (opts.obeyRobots) network.obeyRobots = true;
+  if (opts.allowFileUrls) network.allowFileUrls = true;
   if (opts.onChallenge !== undefined) {
     if (opts.onChallenge !== 'report' && opts.onChallenge !== 'stop') throw new Error(`Invalid --on-challenge "${opts.onChallenge}": use "report" or "stop"`);
     network.onChallenge = opts.onChallenge;
@@ -168,6 +173,8 @@ function parseNetworkOptions(opts: any): NetworkOptions {
       network.headers[h.slice(0, idx).trim()] = h.slice(idx + 1).trim();
     }
   }
+  // Web Bot Auth: every request of every engine is signed once this is set
+  applyWebBotAuth(opts, network);
   return network;
 }
 
@@ -212,8 +219,10 @@ async function runServer(options: any): Promise<void> {
 
   let network: NetworkOptions;
   let firewall: PromptFirewall | null;
+  let agentBrowser: AgentBrowserOptions;
   try {
     network = parseNetworkOptions(options);
+    agentBrowser = parseAgentBrowserOptions(options);
     firewall = buildFirewall(options, network);
   } catch (e: any) {
     fail(e.message);
@@ -233,10 +242,20 @@ async function runServer(options: any): Promise<void> {
       confirmTimeoutSec = Number(options.confirmTimeout);
       if (!Number.isInteger(confirmTimeoutSec) || confirmTimeoutSec < 5) fail(`Invalid --confirm-timeout "${options.confirmTimeout}": expected whole seconds >= 5`);
     }
-    const mcp = new MCPServer(network, options.engine || 'auto', {
-      handoffTimeoutSec, confirmTimeoutSec, firewall: firewall ?? undefined,
-      record: options.record, chromeRetry: !!options.chromeRetry,
-    });
+    let mcp;
+    try {
+      // WebMCP, login helpers, live view / video and payments (its init script, the WebMCP shim, is
+      // installed in every engine the server runs)
+      const phase3 = buildPhase3Module(options, network, network.requestSigner as RequestSigner | undefined);
+      mcp = new MCPServer(network, agentBrowser.engine, {
+        handoffTimeoutSec, confirmTimeoutSec, firewall: firewall ?? undefined,
+        record: options.record, chromeRetry: !!options.chromeRetry,
+        chrome: agentBrowser.chrome, emulation: agentBrowser.emulation, maskPII: agentBrowser.maskPII,
+        toolModules: [phase3],
+      });
+    } catch (e: any) {
+      fail(e.message);
+    }
     mcp.start();
     return;
   }
@@ -407,11 +426,11 @@ function addServerOptions(cmd: Command): Command {
     .option('--no-stealth', 'Disable anti-bot stealth emulation'));
 }
 
-addFirewallOptions(addServerOptions(program
+addPhase3Options(addAgentBrowserOptions(addFirewallOptions(addServerOptions(program
   .name('orbis')
   .description('Orbis by Memora — The Web, Working for You. Built for Autonomous Intelligence (orbis.memora.company)')
   .version(ORBIS_VERSION))
-  .addHelpText('before', () => renderOrbisBanner('help')))
+  .addHelpText('before', () => renderOrbisBanner('help')))))
   .option('--eval <url>', 'Fetch a URL, distill semantic snapshot, and output to console')
   .option('--mcp', 'Run as Model Context Protocol (MCP) server over stdio for Cursor, Claude, Antigravity')
   .option('--handoff-timeout <sec>', 'MCP: seconds a person gets to complete a CAPTCHA/bot check in the memora_handoff window (default: 300)')
@@ -451,13 +470,41 @@ addFirewallOptions(addServerOptions(webdriverCmd))
 const mcpCmd = program
   .command('mcp')
   .description('Start the Model Context Protocol (MCP) server over stdio for AI assistants')
-  .option('--engine <engine>', 'Engine backend: native (ultra-fast), chrome, or auto', 'auto')
+  .option('--engine <engine>', 'Engine backend: native (ultra-fast), chrome, or auto (native first; Chrome for pages that need it, remembered per domain in .orbis/engine-cache.json)', 'auto')
   .option('--handoff-timeout <sec>', 'Seconds for human handoff challenge resolution', '300');
 
-addFirewallOptions(addNetworkOptions(mcpCmd))
+addPhase3Options(addAgentBrowserOptions(addFirewallOptions(addNetworkOptions(mcpCmd))))
   .action(async (opts) => {
     opts.mcp = true;
     await runServer(opts);
+  });
+
+// Login secrets for memora_vault_fill: `orbis credentials set github --field password --origin https://github.com`
+const credentialsCmd = program
+  .command('credentials')
+  .description('Manage the encrypted credentials file used by memora_vault_fill (passphrase from ORBIS_CREDENTIALS_PASSPHRASE)');
+
+credentialsCmd
+  .command('set <entry>')
+  .description('Store (replace) an entry with its fields; each value is read from a hidden prompt (or stdin), never from the command line')
+  .option('--field <name>', 'Field name (repeatable; default: password)', collect, [])
+  .option('--origin <url>', 'Origin the entry may be filled on (repeatable), e.g. https://github.com', collect, [])
+  .option('--credentials <file>', 'Credentials file (default: .orbis/credentials.json)')
+  .action(async (entry: string, opts: any) => {
+    const { EncryptedFileCredentialProvider } = await import('../auth/credentials.js');
+    const fields: string[] = opts.field.length ? opts.field : ['password'];
+    const origins: string[] = [];
+    for (const o of opts.origin) {
+      try { origins.push(new URL(o).origin); } catch { fail(`Invalid --origin "${o}": expected a URL like https://example.com`); }
+    }
+    const values: Record<string, string> = {};
+    for (const f of fields) values[f] = await promptHidden(`${entry} ${f}: `);
+    try {
+      new EncryptedFileCredentialProvider(credentialsFile(opts)).set(entry, { fields: values, ...(origins.length ? { origins } : {}) });
+    } catch (e: any) {
+      fail(e.message);
+    }
+    process.stderr.write(`Stored ${fields.map((f) => `file:${entry}/${f}`).join(', ')} in ${credentialsFile(opts)}${origins.length ? ` (origins: ${origins.join(', ')})` : ' (no origins: bind them with --secret-bindings, or the vault refuses to fill them)'}\n`);
   });
 
 // Firewall tools: `orbis firewall scan <url>`, `orbis firewall verify <audit.jsonl>`, `orbis firewall policy`

@@ -1,5 +1,7 @@
 import { MemoraNode, MemoraElement, MemoraDocument, MemoraTextNode } from '../dom/node.js';
 import type { MemoraPage } from '../engine/page.js';
+import { documentBox, contentSize, viewportOf } from '../dom/layout.js';
+import { domVersion } from '../dom/node.js';
 
 // Browser surface that CDP automation clients (Playwright's injected script in particular)
 // expect from a page, layered on top of Memora's DOM without touching the engine:
@@ -163,6 +165,30 @@ export function isElementRendered(el: MemoraElement): boolean {
   return el.isConnected && isRendered(el);
 }
 
+// The page a document is loaded in (form submission from script needs the page's navigation)
+const pageOfDocument: WeakMap<MemoraDocument, MemoraPage> = new WeakMap();
+
+// <iframe> element -> the page its document is loaded in (native frames, see MemoraPage.loadFrames)
+const framePages: WeakMap<MemoraElement, MemoraPage> = new WeakMap();
+export function registerFramePage(el: MemoraElement, page: MemoraPage): void {
+  framePages.set(el, page);
+}
+const sameOrigin = (a: string, b: string) => { try { return new URL(a).origin === new URL(b).origin; } catch { return false; } };
+
+// HTMLCollection-like array with named access (collection.name / namedItem / item)
+function namedCollection(items: MemoraElement[]): MemoraElement[] {
+  const out: any = [...items];
+  const byName = (n: string) => items.find((e) => e.getAttribute('id') === n) ?? items.find((e) => e.getAttribute('name') === n) ?? null;
+  Object.defineProperty(out, 'item', { value: (i: number) => items[i] ?? null });
+  Object.defineProperty(out, 'namedItem', { value: (n: string) => byName(String(n)) });
+  for (const e of items) {
+    for (const key of [e.getAttribute('name'), e.getAttribute('id')]) {
+      if (key && !/^\d+$/.test(key) && !(key in out)) Object.defineProperty(out, key, { value: e, enumerable: false });
+    }
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Additive prototype members (only defined when Memora's DOM does not provide them already)
 // ---------------------------------------------------------------------------------------------
@@ -243,9 +269,15 @@ export function installPrototypeCompat(): void {
         if (doc.__memoraActive === this) return;
         const prev: MemoraElement | undefined = doc.__memoraActive;
         doc.__memoraActive = this;
-        if (prev && prev !== this && prev.isConnected) prev.dispatchEvent({ type: 'blur', target: prev, bubbles: false });
+        // Browser order: blur, focusout (old element), focus, focusin (new element)
+        if (prev && prev !== this && prev.isConnected) {
+          prev.dispatchEvent({ type: 'blur', target: prev, bubbles: false, relatedTarget: this });
+          prev.dispatchEvent({ type: 'focusout', target: prev, bubbles: true, relatedTarget: this });
+        }
       }
-      return originalFocus.apply(this, args);
+      const out = originalFocus.apply(this, args);
+      this.dispatchEvent({ type: 'focusin', target: this, bubbles: true });
+      return out;
     };
     const originalDispatch = elProto.dispatchEvent;
     elProto.dispatchEvent = function (this: MemoraElement, event: any) {
@@ -261,6 +293,7 @@ export function installPrototypeCompat(): void {
       if (doc && doc.__memoraActive === this) {
         doc.__memoraActive = undefined;
         this.dispatchEvent({ type: 'blur', target: this, bubbles: false });
+        this.dispatchEvent({ type: 'focusout', target: this, bubbles: true });
       }
     },
   });
@@ -315,6 +348,58 @@ export function installPrototypeCompat(): void {
     get(this: MemoraElement) {
       for (let cur = this.parentNode; cur && cur.nodeType === 1; cur = cur.parentNode) if (cur.localName === 'form') return cur;
       return null;
+    },
+  });
+  // HTMLFormElement.submit() / requestSubmit() and form.elements; the page runs the submission
+  const isSubmitter = (el: MemoraElement) => {
+    const t = (el.getAttribute('type') || '').toLowerCase();
+    return (el.localName === 'button' && (t === '' || t === 'submit')) || (el.localName === 'input' && (t === 'submit' || t === 'image'));
+  };
+  define(elProto, 'submit', {
+    value(this: MemoraElement) {
+      if (this.localName !== 'form') return;
+      pageOfDocument.get(this.ownerDocument as MemoraDocument)?.requestFormSubmit(this, null, false);
+    },
+  });
+  define(elProto, 'requestSubmit', {
+    value(this: MemoraElement, submitter?: MemoraElement | null) {
+      if (this.localName !== 'form') return;
+      if (submitter != null) {
+        const page = pageOfDocument.get(this.ownerDocument as MemoraDocument);
+        if (!isSubmitter(submitter)) throw new TypeError("Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button.");
+        if (page && page.formOwner(submitter) !== this) throw new DOMException("Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element.", 'NotFoundError');
+      }
+      pageOfDocument.get(this.ownerDocument as MemoraDocument)?.requestFormSubmit(this, submitter ?? null, true);
+    },
+  });
+  define(elProto, 'elements', {
+    get(this: MemoraElement) {
+      if (this.localName !== 'form' && this.localName !== 'fieldset') return undefined;
+      const doc = this.ownerDocument;
+      const form = this;
+      const page = doc ? pageOfDocument.get(doc) : undefined;
+      const controls = this.localName === 'fieldset'
+        ? this.querySelectorAll('button, fieldset, input, object, output, select, textarea')
+        : (doc ?? this).querySelectorAll('button, fieldset, input, object, output, select, textarea')
+          .filter((c) => (page ? page.formOwner(c) === form : c.closest('form') === form));
+      return namedCollection(controls);
+    },
+  });
+  // Same-origin frames are scriptable from the parent, as in browsers; cross-origin ones are not
+  define(elProto, 'contentDocument', {
+    get(this: MemoraElement) {
+      const child = framePages.get(this);
+      const parent = this.ownerDocument ? pageOfDocument.get(this.ownerDocument) : undefined;
+      if (!child || !parent || !(sameOrigin(child.url, parent.url) || /^about:/.test(child.url))) return null;
+      return child.document;
+    },
+  });
+  define(elProto, 'contentWindow', {
+    get(this: MemoraElement) {
+      const child = framePages.get(this);
+      const parent = this.ownerDocument ? pageOfDocument.get(this.ownerDocument) : undefined;
+      if (!child || !parent || !(sameOrigin(child.url, parent.url) || /^about:/.test(child.url))) return null;
+      return child.sandbox.evaluateRaw('globalThis');
     },
   });
   define(elProto, 'labels', {
@@ -439,12 +524,74 @@ export function installPrototypeCompat(): void {
   define(elProto, 'getClientRects', {
     value(this: MemoraElement) { return isElementRendered(this) ? [this.getBoundingClientRect()] : []; },
   });
-  for (const m of ['scrollIntoView', 'scrollIntoViewIfNeeded', 'scrollTo', 'scrollBy']) define(elProto, m, { value() {} });
-  for (const p of ['scrollTop', 'scrollLeft']) define(elProto, p, { get() { return 0; }, set() {} });
-  define(elProto, 'clientWidth', { get(this: MemoraElement) { return isElementRendered(this) ? this.getBoundingClientRect().width : 0; } });
-  define(elProto, 'clientHeight', { get(this: MemoraElement) { return isElementRendered(this) ? this.getBoundingClientRect().height : 0; } });
-  define(elProto, 'offsetWidth', { get(this: MemoraElement) { return isElementRendered(this) ? this.getBoundingClientRect().width : 0; } });
-  define(elProto, 'offsetHeight', { get(this: MemoraElement) { return isElementRendered(this) ? this.getBoundingClientRect().height : 0; } });
+  // Scrolls the window so the element is in view (block: start by default, center / end / nearest)
+  const scrollIntoView = function (this: MemoraElement, arg?: any) {
+    const doc: any = this.ownerDocument;
+    const win = doc?.defaultView;
+    if (!win || typeof win.scrollTo !== 'function' || !this.isConnected) return;
+    const box = documentBox(this);
+    const vh = viewportOf(doc).height;
+    const block = arg === false ? 'end' : (arg && typeof arg === 'object' && arg.block) || 'start';
+    const sy = Number(win.scrollY) || 0;
+    let y = box.y;
+    if (block === 'center') y = box.y - (vh - box.height) / 2;
+    else if (block === 'end') y = box.y + box.height - vh;
+    else if (block === 'nearest') y = box.y < sy ? box.y : box.y + box.height > sy + vh ? box.y + box.height - vh : sy;
+    win.scrollTo(Number(win.scrollX) || 0, Math.max(0, y));
+  };
+  define(elProto, 'scrollIntoView', { value: scrollIntoView });
+  define(elProto, 'scrollIntoViewIfNeeded', {
+    value(this: MemoraElement) {
+      const r = this.getBoundingClientRect();
+      const vh = viewportOf(this.ownerDocument).height;
+      if (r.y < 0 || r.y + r.height > vh) scrollIntoView.call(this, { block: 'center' });
+    },
+  });
+  // Element scroll offsets: no layout, so only the lower bound (0) applies; a change fires "scroll"
+  const setScroll = (el: any, left: number, top: number) => {
+    const l = Math.max(0, Number.isFinite(left) ? left : el.__scrollLeft || 0);
+    const t = Math.max(0, Number.isFinite(top) ? top : el.__scrollTop || 0);
+    if (l === (el.__scrollLeft || 0) && t === (el.__scrollTop || 0)) return;
+    el.__scrollLeft = l;
+    el.__scrollTop = t;
+    el.dispatchEvent({ type: 'scroll', target: el, bubbles: false });
+  };
+  define(elProto, 'scrollTop', { get(this: any) { return this.__scrollTop || 0; }, set(this: any, v: any) { setScroll(this, this.__scrollLeft || 0, Number(v)); } });
+  define(elProto, 'scrollLeft', { get(this: any) { return this.__scrollLeft || 0; }, set(this: any, v: any) { setScroll(this, Number(v), this.__scrollTop || 0); } });
+  const scrollArgs = (el: any, a: any, b: any, rel: boolean): [number, number] => {
+    const [x, y] = a !== null && typeof a === 'object'
+      ? [Number(a.left ?? (rel ? 0 : el.__scrollLeft || 0)), Number(a.top ?? (rel ? 0 : el.__scrollTop || 0))]
+      : [Number(a) || 0, Number(b) || 0];
+    return rel ? [(el.__scrollLeft || 0) + x, (el.__scrollTop || 0) + y] : [x, y];
+  };
+  define(elProto, 'scrollTo', { value(this: any, a: any, b: any) { setScroll(this, ...scrollArgs(this, a, b, false)); } });
+  define(elProto, 'scroll', { value(this: any, a: any, b: any) { setScroll(this, ...scrollArgs(this, a, b, false)); } });
+  define(elProto, 'scrollBy', { value(this: any, a: any, b: any) { setScroll(this, ...scrollArgs(this, a, b, true)); } });
+  // Geometry from the estimated layout (dom/layout.ts). The root element's client box is the viewport.
+  const isRoot = (el: MemoraElement) => !!el.ownerDocument && el.ownerDocument.documentElement === el;
+  const sized = (el: MemoraElement, dim: 'width' | 'height') => (isElementRendered(el) ? Math.round(documentBox(el)[dim]) : 0);
+  define(elProto, 'clientWidth', { get(this: MemoraElement) { return isRoot(this) ? viewportOf(this.ownerDocument).width : sized(this, 'width'); } });
+  define(elProto, 'clientHeight', { get(this: MemoraElement) { return isRoot(this) ? viewportOf(this.ownerDocument).height : sized(this, 'height'); } });
+  define(elProto, 'offsetWidth', { get(this: MemoraElement) { return sized(this, 'width'); } });
+  define(elProto, 'offsetHeight', { get(this: MemoraElement) { return sized(this, 'height'); } });
+  define(elProto, 'scrollWidth', {
+    get(this: MemoraElement) { return Math.max((this as any).clientWidth, isElementRendered(this) ? Math.round(contentSize(this).width) : 0); },
+  });
+  define(elProto, 'scrollHeight', {
+    get(this: MemoraElement) { return Math.max((this as any).clientHeight, isElementRendered(this) ? Math.round(contentSize(this).height) : 0); },
+  });
+  // offsetParent is approximated by <body> (no positioned-ancestor tracking): offsets are document coordinates
+  define(elProto, 'offsetTop', { get(this: MemoraElement) { return isElementRendered(this) ? Math.round(documentBox(this).y) : 0; } });
+  define(elProto, 'offsetLeft', { get(this: MemoraElement) { return isElementRendered(this) ? Math.round(documentBox(this).x) : 0; } });
+  define(elProto, 'offsetParent', {
+    get(this: MemoraElement) {
+      const doc = this.ownerDocument;
+      if (!doc || isRoot(this) || this === doc.body || !isElementRendered(this)) return null;
+      return doc.body;
+    },
+  });
+  define(elProto, 'clientTop', { get() { return 0; } });
+  define(elProto, 'clientLeft', { get() { return 0; } });
   define(elProto, 'innerText', {
     get(this: MemoraElement) { return isElementRendered(this) ? this.textContent : ''; },
     set(this: MemoraElement, v: string) { this.textContent = v; },
@@ -480,6 +627,7 @@ export function installPrototypeCompat(): void {
     },
   });
   define(docProto, 'hasFocus', { value() { return true; } });
+  define(docProto, 'forms', { get(this: MemoraDocument) { return namedCollection(this.querySelectorAll('form')); } });
   define(docProto, 'scrollingElement', { get(this: MemoraDocument) { return this.documentElement; } });
   // The parser drops the DOCTYPE token; HTML documents are served in standards mode almost always
   define(docProto, 'doctype', { get(this: MemoraDocument) { return { nodeType: 10, name: 'html', nodeName: 'html', publicId: '', systemId: '', ownerDocument: this }; } });
@@ -518,6 +666,7 @@ export function installSandboxCompat(page: MemoraPage): void {
   installPrototypeCompat();
   const g: any = page.sandbox.evaluateRaw('globalThis');
   const doc: any = page.document;
+  pageOfDocument.set(page.document, page);
   // Document-level properties that point back at this page's realm
   if (doc.defaultView !== g) {
     for (const [k, v] of Object.entries({ defaultView: g, __memoraUrl: page.url, location: g.location })) {
@@ -661,20 +810,73 @@ export function installSandboxCompat(page: MemoraPage): void {
       removeEventListener(t, f) { this.__l.get(t)?.delete(f); }
       dispatchEvent(e) { for (const f of [...(this.__l.get(e.type) || [])]) { typeof f === 'function' ? f.call(this, e) : f.handleEvent(e); } return !e.defaultPrevented; }
     });
+    // IntersectionObserver against the estimated layout: an initial entry per target, then one whenever a
+    // target crosses a threshold. Re-checked on window scroll and whenever the DOM changed (polled).
+    const ioObservers = new Set();
+    let ioTimer = null, ioVersion = -1;
+    const ioCheckAll = () => { for (const o of [...ioObservers]) o.__check(); };
+    const ioWatch = () => {
+      if (ioTimer !== null) return;
+      ioTimer = g.setInterval(() => {
+        if (!ioObservers.size) { g.clearInterval(ioTimer); ioTimer = null; return; }
+        const v = typeof g.__orbisDomVersion === 'function' ? g.__orbisDomVersion() : 0;
+        if (v !== ioVersion) { ioVersion = v; ioCheckAll(); }
+      }, 100);
+    };
+    if (typeof g.addEventListener === 'function') g.addEventListener('scroll', ioCheckAll);
+    const parseMargin = (m) => {
+      const p = String(m || '0px').trim().split(/\\s+/).map((v) => parseFloat(v) || 0);
+      const [t, r = t, b = t, l = r] = p;
+      return { t, r, b, l };
+    };
     def('IntersectionObserver', class IntersectionObserver {
-      constructor(cb) { this.cb = cb; this.targets = new Set(); }
-      observe(el) {
-        this.targets.add(el);
-        setTimeout(() => {
-          if (!this.targets.has(el)) return;
-          const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
-          const visible = typeof el.checkVisibility === 'function' ? el.checkVisibility() : true;
-          this.cb([{ target: el, isIntersecting: visible, intersectionRatio: visible ? 1 : 0, boundingClientRect: r, intersectionRect: r, rootBounds: null, time: Date.now() }], this);
-        }, 0);
+      constructor(cb, opts = {}) {
+        this.cb = cb;
+        this.root = opts.root || null;
+        this.rootMargin = opts.rootMargin || '0px';
+        const t = opts.threshold === undefined ? [0] : [].concat(opts.threshold);
+        this.thresholds = t.map(Number).sort((a, b) => a - b);
+        this.targets = new Map();
       }
-      unobserve(el) { this.targets.delete(el); }
-      disconnect() { this.targets.clear(); }
+      observe(el) {
+        if (!el || this.targets.has(el)) return;
+        this.targets.set(el, null);
+        ioObservers.add(this);
+        ioWatch();
+        setTimeout(() => this.__check(), 0);
+      }
+      unobserve(el) { this.targets.delete(el); if (!this.targets.size) ioObservers.delete(this); }
+      disconnect() { this.targets.clear(); ioObservers.delete(this); }
       takeRecords() { return []; }
+      __entry(el) {
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
+        const rect = { x: r.x, y: r.y, width: r.width, height: r.height, top: r.y, left: r.x, right: r.x + r.width, bottom: r.y + r.height };
+        const m = parseMargin(this.rootMargin);
+        const rr = this.root && this.root.getBoundingClientRect ? this.root.getBoundingClientRect() : { x: 0, y: 0, width: g.innerWidth, height: g.innerHeight };
+        const root = { top: rr.y - m.t, left: rr.x - m.l, bottom: rr.y + rr.height + m.b, right: rr.x + rr.width + m.r };
+        const top = Math.max(rect.top, root.top), bottom = Math.min(rect.bottom, root.bottom);
+        const left = Math.max(rect.left, root.left), right = Math.min(rect.right, root.right);
+        const visible = (typeof el.checkVisibility === 'function' ? el.checkVisibility() : true) && el.isConnected !== false;
+        const touching = visible && bottom >= top && right >= left;
+        const area = rect.width * rect.height;
+        const inter = touching ? Math.max(0, right - left) * Math.max(0, bottom - top) : 0;
+        const ratio = touching ? (area > 0 ? inter / area : 1) : 0;
+        const ir = touching ? { x: left, y: top, width: right - left, height: bottom - top, top, left, right, bottom } : { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
+        const rb = { x: root.left, y: root.top, width: root.right - root.left, height: root.bottom - root.top, top: root.top, left: root.left, right: root.right, bottom: root.bottom };
+        return { target: el, isIntersecting: touching, intersectionRatio: ratio, boundingClientRect: rect, intersectionRect: ir, rootBounds: rb, time: g.performance ? g.performance.now() : Date.now() };
+      }
+      __check() {
+        const entries = [];
+        for (const [el, prev] of [...this.targets]) {
+          const e = this.__entry(el);
+          // which threshold band the ratio is in (-1: not intersecting)
+          const band = e.isIntersecting ? this.thresholds.filter((t) => e.intersectionRatio >= t).length : -1;
+          if (prev === null || band !== prev) { this.targets.set(el, band); entries.push(e); }
+        }
+        if (entries.length) {
+          try { this.cb(entries, this); } catch (err) { console.error(String(err && err.stack || err)); }
+        }
+      }
     });
     def('ResizeObserver', class ResizeObserver { observe() {} unobserve() {} disconnect() {} });
     def('CSS', { escape: (s) => String(s).replace(/([\\0-\\x1f\\x7f]|^-?\\d)|^-$|[^\\x80-\\uFFFF\\w-]/g, (m, c) => c ? '\\\\' + m.charCodeAt(0).toString(16) + ' ' : '\\\\' + m), supports: () => false });
@@ -726,4 +928,6 @@ export function installSandboxCompat(page: MemoraPage): void {
   for (const [k, v] of Object.entries(globals)) {
     if (!(k in g)) g[k] = v;
   }
+  // DOM change counter for the page-realm IntersectionObserver (hidden from enumeration)
+  if (!('__orbisDomVersion' in g)) Object.defineProperty(g, '__orbisDomVersion', { value: () => domVersion(), enumerable: false, configurable: true });
 }

@@ -55,7 +55,14 @@ export function describeAction(req: ActionRequest): string {
   switch (req.tool) {
     case 'memora_browse': return `open ${req.url}`;
     case 'memora_reload': return `reload ${req.url || 'the current page'}`;
-    case 'memora_act': return `${a.type === 'type' ? 'type into' : 'click'} ${req.target} on ${req.url || 'the current page'}`;
+    case 'memora_act': {
+      const verb = a.type === 'type' || a.type === 'fill' ? 'type into'
+        : a.type === 'upload' ? `upload ${Array.isArray(a.files) ? a.files.length : 0} file(s) (${(Array.isArray(a.files) ? a.files : []).join(', ')}) to`
+        : a.type === 'press' ? `press ${a.key} on`
+        : a.type === 'click' || a.type === undefined ? 'click' : String(a.type);
+      return `${verb} ${req.target || 'the page'} on ${req.url || 'the current page'}`;
+    }
+    case 'memora_download': return `download ${a.url || `via ${req.target}`} to disk`;
     case 'memora_fill_form': return `fill ${Object.keys((a.fields as object) || {}).length} field(s)${a.submitActionId ? ` and submit via ${a.submitActionId}` : ''} on ${req.url || 'the current page'}`;
     case 'memora_storage': return `${a.action} ${a.storage || 'local'}Storage${a.key ? ` key "${a.key}"` : ''} on ${req.url || 'the current page'}`;
     case 'memora_cookies': return `${a.action} cookies${a.name ? ` ("${a.name}")` : ''} on ${req.url || 'the current page'}`;

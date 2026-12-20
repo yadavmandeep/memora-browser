@@ -8,6 +8,8 @@ export interface MarkdownOptions {
   readerMode?: boolean;
   includeLinks?: boolean;
   baseUrl?: string;
+  // Content nested deeper than this below the root is left out
+  maxDepth?: number;
 }
 
 const NON_RENDERABLE_TAGS = new Set([
@@ -132,7 +134,8 @@ export function convertToMarkdown(doc: MemoraDocument, options: MarkdownOptions 
 
   const lines: string[] = [];
 
-  function processBlockNode(node: MemoraNode, listLevel = 0) {
+  function processBlockNode(node: MemoraNode, listLevel = 0, depth = 0) {
+    if (options.maxDepth !== undefined && depth > options.maxDepth) return;
     if (node instanceof MemoraTextNode) {
       const text = node.data.replace(/\s+/g, ' ').trim();
       if (text) lines.push(text);
@@ -217,7 +220,7 @@ export function convertToMarkdown(doc: MemoraDocument, options: MarkdownOptions 
 
       // Generic container elements (div, section, article, main, etc.)
       for (const child of node.childNodes) {
-        processBlockNode(child, listLevel);
+        processBlockNode(child, listLevel, depth + 1);
       }
     }
   }
