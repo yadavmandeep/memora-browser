@@ -113,9 +113,13 @@ export async function dispatchMouseEvent(page: MemoraPage, params: any): Promise
 export function activeEditable(page: MemoraPage): MemoraElement | null {
   const el: any = (page.document as any).activeElement;
   if (!el || el.nodeType !== 1) return null;
-  if (el.localName === 'input' || el.localName === 'textarea' || el.isContentEditable) return el;
+  // Buttons, checkboxes, radios, file pickers... are focusable inputs, but nothing is typed into them
+  if (el.localName === 'input') return NON_TEXT_INPUT.test(el.getAttribute('type') || '') ? null : el;
+  if (el.localName === 'textarea' || el.isContentEditable) return el;
   return null;
 }
+
+const NON_TEXT_INPUT = /^(checkbox|radio|button|submit|reset|image|file|hidden|range|color)$/i;
 
 export function currentText(el: MemoraElement): string {
   if (el.localName === 'textarea' && !el.hasAttribute('value')) return el.textContent;

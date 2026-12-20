@@ -249,8 +249,10 @@ async function pressKey(page: MemoraPage, chord: string): Promise<void> {
       a.__selStart = 0;
       a.__selEnd = currentText(editable).length;
     } else if (k === 'Enter') {
-      if (def.text && !shortcut) fire(page, target, 'KeyboardEvent', 'keypress', { ...init, charCode: 13 });
-      if (editable && editable.localName === 'textarea') editText(page, editable, '\n', 'insert');
+      // A page that cancels keypress ("don't submit on Enter") stops the newline / implicit submission
+      const pressed = def.text && !shortcut ? fire(page, target, 'KeyboardEvent', 'keypress', { ...init, charCode: 13 }) : true;
+      if (!pressed) { /* cancelled by the page */ }
+      else if (editable && editable.localName === 'textarea') editText(page, editable, '\n', 'insert');
       else if (editable && (editable as any).isContentEditable) editText(page, editable, '\n', 'insert');
       else if (editable && editable.localName === 'input') await implicitSubmit(page, editable);
       else if (target.localName === 'a' || target.localName === 'button' || (target.localName === 'input' && /^(submit|button|reset|image)$/i.test(target.getAttribute('type') || ''))) await page.activate(target, { detail: 0 });

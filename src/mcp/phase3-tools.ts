@@ -204,11 +204,12 @@ export function createPhase3Tools(config: Phase3Config = {}): ToolModule {
 
   // Types a secret into the page. Prefers the engine's fillSecret hook, which keeps the value out of
   // Flight Recorder traces; act('fill') is the fallback until that hook exists.
-  async function fillSecret(ctx: ToolContext, target: string, value: string): Promise<void> {
+  async function fillSecret(ctx: ToolContext, target: string, value: string, origin?: string): Promise<void> {
     if (typeof target !== 'string' || !target) throw new Error('actionId is required');
     const engine = ctx.engine as any;
     try {
-      if (typeof engine.fillSecret === 'function') await engine.fillSecret(target, value);
+      // The engine re-checks `origin` against the field's own document (iframes, a page that navigated)
+      if (typeof engine.fillSecret === 'function') await engine.fillSecret(target, value, origin);
       else await ctx.engine.act(target, 'fill', value);
     } catch (e) {
       throw redactor.error(e);
@@ -258,18 +259,19 @@ export function createPhase3Tools(config: Phase3Config = {}): ToolModule {
         const origin = await originOf(ctx);
         if (args.totp) {
           const c = await totpCode(String(args.ref), origin);
-          await fillSecret(ctx, String(args.actionId ?? ''), c.code);
+          await fillSecret(ctx, String(args.actionId ?? ''), c.code, origin);
           return `Filled ${MASK} (TOTP from ${args.ref}, valid ${c.remainingSec}s) into ${args.actionId}`;
         }
         const value = await vault.resolve(String(args.ref), origin);
-        await fillSecret(ctx, String(args.actionId ?? ''), value);
+        await fillSecret(ctx, String(args.actionId ?? ''), value, origin);
         return `Filled ${MASK} (${args.ref}) into ${args.actionId}`;
       }
 
       case 'memora_totp': {
-        const c = await totpCode(String(args?.ref ?? ''), await originOf(ctx));
+        const totpOrigin = await originOf(ctx);
+        const c = await totpCode(String(args?.ref ?? ''), totpOrigin);
         if (!args?.actionId) return `TOTP for ${args.ref}: ${c.digits} digits, ${c.period}s period, current code valid ${c.remainingSec}s more. Pass actionId to fill it.`;
-        await fillSecret(ctx, String(args.actionId), c.code);
+        await fillSecret(ctx, String(args.actionId), c.code, totpOrigin);
         return `Filled ${MASK} (TOTP from ${args.ref}, valid ${c.remainingSec}s) into ${args.actionId}`;
       }
 
@@ -281,7 +283,8 @@ export function createPhase3Tools(config: Phase3Config = {}): ToolModule {
           r = await config.otpInbox.waitForCode({ from: args?.from, pattern: args?.pattern, timeoutMs });
         } catch (e) { throw redactor.error(e); }
         redactor.add(r.code);
-        await fillSecret(ctx, String(args?.actionId ?? ''), r.code);
+        // At least the field must be in the page itself, not in an iframe from another site
+        await fillSecret(ctx, String(args?.actionId ?? ''), r.code, await originOf(ctx));
         return `Filled ${MASK} (${r.code.length}-character code${r.from ? ` from ${redactor.redact(r.from)}` : ''}) into ${args.actionId}`;
       }
 

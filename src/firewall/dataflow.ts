@@ -96,11 +96,14 @@ export function urlFlowValues(raw: string): string[] {
   const out: string[] = [];
   for (const [k, v] of u.searchParams) out.push(k, v);
   if (u.hash.length > 1) out.push(dec(u.hash.slice(1)));
-  if (u.pathname.length > 1) out.push(dec(u.pathname).replace(/\//g, ' '));
+  // Each path segment on its own: joining them would make up phrases no page showed
+  for (const seg of u.pathname.split('/')) if (seg) out.push(dec(seg));
   return out;
 }
 
 const LETTER_OR_DIGIT = /[\p{L}\p{M}\p{N}]/gu;
+// Any character that is not a cased letter (a digit, space, punctuation, or a letter of a script without case)
+const NOT_CASED_LETTER = /[^\p{Lu}\p{Ll}\p{Lt}]/u;
 
 // Rolling hashes of every k-character window of a string (two independent 32-bit hashes per window).
 // `fn` returning true stops the walk.
@@ -231,8 +234,11 @@ export class DataFlowGuard {
 
   // A window counts only if at least half of it is letters, combining marks or digits (any script): runs of punctuation,
   // separators or repeated symbols are not evidence of copied content
+  // A window that is nothing but cased letters (part of one word in Latin, Cyrillic, Greek...) is not evidence either:
+  // a long word such as a topic in a URL path shows up on many sites. Copied text, numbers, codes and addresses
+  // carry spaces, digits or punctuation; scripts without case (Devanagari, Han, Arabic...) still count as they are.
   private meaningful(w: string): boolean {
-    return (w.match(LETTER_OR_DIGIT)?.length ?? 0) >= Math.ceil(this.minLength / 2);
+    return NOT_CASED_LETTER.test(w) && (w.match(LETTER_OR_DIGIT)?.length ?? 0) >= Math.ceil(this.minLength / 2);
   }
 
   // First outgoing value that carries text read on another site, or null

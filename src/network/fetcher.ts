@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { localSchemeOf, assertNavigableUrl } from './local-urls.js';
 import { mimeTypeFor } from '../engine/files.js';
 import { NetworkMonitor } from './network-log.js';
+import { stripPriceHeaders } from '../auth/web-bot-auth.js';
 
 export interface FetchResponse {
   url: string;
@@ -31,6 +32,8 @@ function headersObject(h: { forEach(cb: (v: string, k: string) => void): void })
 // Web Bot Auth: replaces any signature headers with fresh ones for this exact request (method, URL and
 // final headers), so a redirect hop to another authority is signed for that authority
 export function signRequest(signer: NetworkOptions['requestSigner'], method: string, url: string, headers: Record<string, string>): void {
+  // Price headers only from the payment service (see stripPriceHeaders), whether or not we sign
+  stripPriceHeaders(headers);
   if (!signer || !/^https?:/i.test(url)) return;
   for (const k of Object.keys(headers)) if (/^signature(-input|-agent)?$/i.test(k)) delete headers[k];
   Object.assign(headers, signer({ method, url, headers }));

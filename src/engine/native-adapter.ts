@@ -195,6 +195,8 @@ export class NativeEngineAdapter implements EngineAgentAPI {
       if (act) {
         const page = act.frame ? this.page.frameById(act.frame) : this.page;
         if (page && page.querySelector(act.selector)) return { page, selector: act.selector };
+        // An id from an iframe must not fall back to the top document, where its selector means something else
+        if (act.frame) throw new Error(`${target} was in a frame that has changed or closed: take a new snapshot`);
       }
       return { page: this.page, selector: target };
     }
@@ -283,7 +285,14 @@ export class NativeEngineAdapter implements EngineAgentAPI {
 
   // A stored secret: masked in the trace, never handed to the failure hook (it would type it into Chrome),
   // and redacted from the network log should the page post it
-  public async fillSecret(target: string, value: string): Promise<ActResult> {
+  // `origin`: where the vault allows this secret, checked against the document that holds the field now
+  public async fillSecret(target: string, value: string, origin?: string): Promise<ActResult> {
+    if (origin) {
+      const doc = target ? this.locate(target).page : this.page;
+      let actual = '';
+      try { actual = new URL(doc.url).origin; } catch { /* about:blank */ }
+      if (actual !== origin) throw new Error(`Refusing to fill a stored secret: the field is in a document from ${actual || 'an unknown origin'}, and the secret is bound to ${origin}`);
+    }
     this.network.secrets.add(value);
     return this.runAct(target, 'fill', value, {}, '••••', true);
   }

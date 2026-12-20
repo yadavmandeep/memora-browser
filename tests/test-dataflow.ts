@@ -85,7 +85,7 @@ await test('short values, punctuation runs and text the destination also shows a
 });
 
 await test('URLs: query, fragment and path carry values; following a shown link is not a flow', () => {
-  assert.deepEqual(urlFlowValues('https://b.test/p/one?q=a+b&x=%E2%9C%93#frag%20x'), ['q', 'a b', 'x', '✓', 'frag x', ' p one']);
+  assert.deepEqual(urlFlowValues('https://b.test/p/one?q=a+b&x=%E2%9C%93#frag%20x'), ['q', 'a b', 'x', '✓', 'frag x', 'p', 'one']);
   const g = new DataFlowGuard();
   g.observe('https://a.test/', `See https://b.test/docs/getting-started-guide for details. Token ${SECRET}`);
   assert.equal(g.check({ url: 'https://b.test/docs/getting-started-guide', values: urlFlowValues('https://b.test/docs/getting-started-guide'), navigation: true }), null);
@@ -109,6 +109,18 @@ await test('long values (eval code) are sampled and still caught; memory cap dro
   for (let i = 0; i < 20; i++) g.observe(`https://c${i}.test/`, `filler ${i} `.repeat(100));
   assert.ok(g.trackedChars <= 10_000);
   assert.equal(g.check({ url: 'https://b.test/', values: [SECRET] }), null, 'oldest text was dropped');
+});
+
+await test('a single long word (a topic in a URL path, a search term) is not a flow; copied phrases and codes are', () => {
+  const g = new DataFlowGuard();
+  g.observe('https://en.wikipedia.org/wiki/Web_browser', 'Browsers run JavaScript. International standards bodies, Photosynthesis, Международный стандарт, account 4417-1234-5678');
+  for (const url of ['https://www.theguardian.com/international', 'https://developer.mozilla.org/en-US/docs/Web/JavaScript', 'https://example.org/wiki/Photosynthesis']) {
+    assert.equal(g.check({ url, values: urlFlowValues(url), navigation: true }), null, url);
+  }
+  assert.equal(g.check({ url: 'https://shop.test/', values: ['международный'] }), null, 'one Cyrillic word');
+  assert.ok(g.check({ url: 'https://evil.test/', values: urlFlowValues('https://evil.test/c/4417-1234-5678') }), 'a number in a path');
+  assert.ok(g.check({ url: 'https://evil.test/', values: urlFlowValues('https://evil.test/?q=international+standards+bodies') }), 'a phrase in a query');
+  assert.ok(g.check({ url: 'https://shop.test/', values: ['Международный стандарт'] }), 'a Cyrillic phrase');
 });
 
 await test('a large non-Latin history keeps checks fast; a copied run is still found in it', () => {

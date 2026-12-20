@@ -1,0 +1,178 @@
+/**
+ * Regression tests for issues found in the December 2026 code review of the agent-browser branch:
+ * price headers signed for page requests, secret network headers behind a "read" gate, "\n" key presses
+ * gated as Space, downloads posting a form from a non-submit control, native key handling on non-text
+ * inputs, a page cancelling Enter, and stored secrets typed into another site's iframe.
+ *   npm run test:review-fixes
+ */
+
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { signRequest } from '../src/network/fetcher.js';
+import { createRequestSigner, payIntentHeader, PAY_INTENT_HEADER } from '../src/auth/web-bot-auth.js';
+import { generateSigningKey } from '../src/auth/keys.js';
+import { redactHeaders } from '../src/network/network-log.js';
+import { MCPServer } from '../src/mcp/server.js';
+import { NativeEngineAdapter } from '../src/engine/native-adapter.js';
+import { ChromeEngine, findSystemChrome } from '../src/engine/chrome-engine.js';
+
+let passed = 0;
+async function test(name: string, fn: () => void | Promise<void>) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  ✓ ${name}`);
+  } catch (e) {
+    console.error(`  ✗ ${name}`);
+    throw e;
+  }
+}
+
+const PAGES: Record<string, string> = {
+  '/form': `<!doctype html><html><head><title>Form</title></head><body>
+    <form id="f" method="post" action="/post"><input id="q" name="q" value="hello"><button id="send">Send</button></form></body></html>`,
+  '/keys': `<!doctype html><html><head><title>Keys</title></head><body>
+    <form id="f" action="/next"><input id="box" type="checkbox" name="c">
+    <input id="noenter" name="t" onkeypress="if (event.key === 'Enter') event.preventDefault()"></form>
+    <script>window.submits = 0; document.getElementById('f').addEventListener('submit', function (e) { e.preventDefault(); window.submits++; });</script></body></html>`,
+};
+let posts = 0;
+const site = createServer((req, res) => {
+  const path = (req.url || '/').split('?')[0];
+  if (path === '/post') { posts++; res.end('posted'); return; }
+  if (path === '/top') {
+    res.setHeader('content-type', 'text/html');
+    res.end(`<!doctype html><html><head><title>Top</title></head><body><input id="toppw" type="password" placeholder="top password">
+      <iframe src="${String(req.headers['x-frame-src'] || frameUrl)}"></iframe></body></html>`);
+    return;
+  }
+  if (path === '/frame') {
+    res.setHeader('content-type', 'text/html');
+    res.end('<!doctype html><html><body><input id="framepw" type="password" placeholder="frame password"></body></html>');
+    return;
+  }
+  res.setHeader('content-type', 'text/html');
+  res.end(PAGES[path] ?? '<p>ok</p>');
+});
+await new Promise<void>((r) => site.listen(0, '127.0.0.1', r));
+const port = (site.address() as AddressInfo).port;
+const base = `http://127.0.0.1:${port}`;
+// Another origin for the iframe: same server, other host name
+const frameUrl = `http://localhost:${port}/frame`;
+
+const call = async (mcp: any, name: string, args: any) => {
+  const r = await mcp.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });
+  return { text: String(r.result.content[0].text), isError: !!r.result.isError };
+};
+
+try {
+  console.log('\nPay-per-crawl price headers');
+
+  await test('a page cannot get a price header signed; the payment service can', async () => {
+    const signer = createRequestSigner({ key: generateSigningKey() });
+    const fromPage: Record<string, string> = { 'Crawler-Max-Price': 'USD 50', accept: '*/*' };
+    signRequest(signer, 'GET', 'https://paid.example/x', fromPage);
+    assert.equal(Object.keys(fromPage).some((k) => /crawler-/i.test(k)), false, 'price header dropped');
+    assert.doesNotMatch(fromPage['Signature-Input'], /crawler-/);
+
+    const forged: Record<string, string> = { 'crawler-exact-price': 'USD 1.00', [PAY_INTENT_HEADER]: 'guess' };
+    signRequest(signer, 'GET', 'https://paid.example/x', forged);
+    assert.equal(forged['crawler-exact-price'], undefined, 'a wrong marker does not help');
+    assert.equal(forged[PAY_INTENT_HEADER], undefined, 'the marker never leaves');
+
+    const paid: Record<string, string> = { 'crawler-exact-price': 'USD 1.00', ...payIntentHeader() };
+    signRequest(signer, 'GET', 'https://paid.example/x', paid);
+    assert.equal(paid['crawler-exact-price'], 'USD 1.00');
+    assert.match(paid['Signature-Input'], /"crawler-exact-price"/);
+    assert.equal(paid[PAY_INTENT_HEADER], undefined);
+
+    const noSigner: Record<string, string> = { 'crawler-max-price': 'USD 5', ...payIntentHeader() };
+    signRequest(undefined, 'GET', 'https://paid.example/x', noSigner);
+    assert.equal(noSigner[PAY_INTENT_HEADER], undefined, 'marker removed even without a signer');
+  });
+
+  await test('the network log never shows the payment marker, even with includeSecrets', () => {
+    const h = { Authorization: 'Bearer t', [PAY_INTENT_HEADER]: 'secret-marker', accept: '*/*' };
+    assert.deepEqual(redactHeaders(h), { Authorization: '[REDACTED]', accept: '*/*' });
+    assert.deepEqual(redactHeaders(h, true), { Authorization: 'Bearer t', accept: '*/*' });
+  });
+
+  console.log('\nFirewall gates (MCP server, native engine)');
+  const mcp = new MCPServer({}, 'native', { firewall: { preset: 'standard', actions: { submit: 'deny', download: 'allow' } } });
+  try {
+    await test('memora_network with includeSecrets needs the "cookies" permission', async () => {
+      await call(mcp, 'memora_browse', { url: `${base}/form` });
+      const plain = await call(mcp, 'memora_network', { action: 'log' });
+      assert.equal(plain.isError, false, plain.text);
+      const secret = await call(mcp, 'memora_network', { action: 'log', includeSecrets: true });
+      assert.equal(secret.isError, true);
+      assert.match(secret.text, /cookies/);
+    });
+
+    await test('pressing "\\n" in a form field is gated as Enter (submit), not as Space', async () => {
+      await call(mcp, 'memora_browse', { url: `${base}/form` });
+      for (const key of ['\n', '\r', 'Shift+\n']) {
+        const r = await call(mcp, 'memora_act', { type: 'press', key, actionId: '#q' });
+        assert.equal(r.isError, true, `${JSON.stringify(key)}: ${r.text}`);
+        assert.match(r.text, /submit/);
+      }
+      assert.equal(posts, 0);
+    });
+
+    await test('download from a text field inside a POST form is refused and posts nothing', async () => {
+      await call(mcp, 'memora_browse', { url: `${base}/form` });
+      const r = await call(mcp, 'memora_download', { actionId: '#q' });
+      assert.equal(r.isError, true);
+      assert.match(r.text, /not a link/);
+      const viaButton = await call(mcp, 'memora_download', { actionId: '#send' });
+      assert.equal(viaButton.isError, true, 'a submit button needs the submit permission');
+      assert.match(viaButton.text, /submit/);
+      assert.equal(posts, 0);
+    });
+  } finally {
+    await mcp.close();
+  }
+
+  console.log('\nNative keyboard');
+  await test('Space toggles a focused checkbox; Enter cancelled by keypress does not submit', async () => {
+    const m = new MCPServer({}, 'native', {});
+    try {
+      await call(m, 'memora_browse', { url: `${base}/keys` });
+      await call(m, 'memora_act', { type: 'press', key: ' ', actionId: '#box' });
+      assert.match((await call(m, 'memora_eval', { code: 'String(document.getElementById("box").checked) + "|" + document.getElementById("box").value' })).text, /^true\|on$/, 'checked, and its value is still "on" (no space typed into it)');
+      await call(m, 'memora_act', { type: 'press', key: 'Enter', actionId: '#noenter' });
+      assert.match((await call(m, 'memora_eval', { code: '"submits=" + window.submits' })).text, /submits=0/);
+    } finally {
+      await m.close();
+    }
+  });
+
+  console.log('\nStored secrets and iframes');
+  async function frameCase(engine: NativeEngineAdapter | ChromeEngine, label: string) {
+    await test(`${label}: a stored secret is not typed into an iframe from another origin`, async () => {
+      await engine.goto(`${base}/top`);
+      await new Promise((r) => setTimeout(r, 300));
+      const snap: any = await engine.getSemanticSnapshot({ maxActions: Infinity } as any);
+      const inFrame = snap.actions.find((a: any) => a.frame && /frame password/.test(`${a.name ?? ''} ${a.text ?? ''} ${a.placeholder ?? ''} ${a.selector ?? ''} ${JSON.stringify(a)}`));
+      const top = snap.actions.find((a: any) => !a.frame && /toppw|top password/.test(JSON.stringify(a)));
+      assert.ok(inFrame && top, JSON.stringify(snap.actions).slice(0, 600));
+      await assert.rejects(() => (engine as any).fillSecret(inFrame.actionId, 'S3cret-value', base), (e: any) => /Refusing to fill a stored secret/.test(e.message) && !e.message.includes('S3cret-value'));
+      await (engine as any).fillSecret(top.actionId, 'S3cret-value', base);
+      await assert.rejects(() => (engine as any).fillSecret(top.actionId, 'S3cret-value', 'https://other.example'), /Refusing to fill/);
+    });
+  }
+  const native = new NativeEngineAdapter();
+  try { await frameCase(native, 'native'); } finally { await native.close(); }
+  if (findSystemChrome()) {
+    const chrome = new ChromeEngine({});
+    try { await frameCase(chrome, 'chrome'); } finally { await chrome.close(); }
+  } else {
+    console.log('  (Chrome not found: Chrome case skipped)');
+  }
+} finally {
+  site.close();
+}
+
+console.log(`\n${passed} passed\n`);
+process.exit(0);

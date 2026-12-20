@@ -468,6 +468,11 @@ export class MemoraElement extends MemoraNode {
       const v = this.getAttribute('value');
       return v !== null ? v : this.textContent.replace(/\s+/g, ' ').trim();
     }
+    // HTML "default/on" value mode: a checkbox or radio without a value attribute has the value "on"
+    if (this.localName === 'input' && /^(checkbox|radio)$/i.test(this.getAttribute('type') || '')) {
+      const v = this.getAttribute('value');
+      return v !== null ? v : 'on';
+    }
     return this.getAttribute('value') || '';
   }
 

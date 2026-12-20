@@ -570,6 +570,8 @@ export class ChromeEngine implements EngineAgentAPI {
       if (this.page === page) {
         const rest = this.openTabs();
         this.page = rest.length ? rest[rest.length - 1] : null;
+        // The closed tab's @ids must not run in the tab that is now active (as switchTab / closeTab do)
+        this.forgetTargets();
       }
     });
 
@@ -590,7 +592,11 @@ export class ChromeEngine implements EngineAgentAPI {
       if (this.mode === 'cdp' && this.usesAgentRoute) await page.route('**/*', (route) => this.routeAgent(route));
       if (this.mode === 'cdp' && this.domains) await page.route('**/*', (route) => this.routeDomains(route));
       if (this.mode === 'cdp') for (const src of this.initScripts) await page.addInitScript({ content: src });
-      if (this.mode === 'cdp' && this.netlog.hasMocks) await this.syncNetworkMocks();
+      // This page only: syncNetworkMocks() waits for every tab to be ready, this one included (it would wait for itself)
+      if (this.mode === 'cdp' && this.netlog.hasMocks && !this.mockRoutePages.has(page)) {
+        await page.route('**/*', this.mockHandler);
+        this.mockRoutePages.add(page);
+      }
       if (this.needsInterception) await this.interceptRequests(page);
       if (this.liveEmulation) {
         // The UA override needs the browser's own UA when only the locale changes
@@ -1171,7 +1177,9 @@ export class ChromeEngine implements EngineAgentAPI {
   private async scopeFor(page: Page, target: string): Promise<Page | Frame> {
     if (target.startsWith('@')) {
       const f = this.actionFrames.get(target);
-      return f && !f.isDetached() ? f : page;
+      // An id from an iframe that is gone must not run its frame-relative selector in the top document
+      if (f && f.isDetached()) throw new Error(`${target} was in a frame that has changed or closed: take a new snapshot`);
+      return f ?? page;
     }
     if (!target) return page;
     const inMain = await page.locator(target).count().catch(() => -1);
@@ -1470,8 +1478,16 @@ export class ChromeEngine implements EngineAgentAPI {
 
   // A stored secret: no PII masking or unmasking (a placeholder must never stand for it), masked in the
   // trace, kept out of failure snapshots, and redacted from the network log should the page post it
-  public async fillSecret(target: string, value: string): Promise<ActResult> {
+  // `origin`: where the vault allows this secret. Checked against the document that holds the field,
+  // read now (an iframe from another site, or a page that navigated since the last snapshot, is refused).
+  public async fillSecret(target: string, value: string, origin?: string): Promise<ActResult> {
     const page = await this.ensurePage();
+    if (origin) {
+      const scope = await this.scopeFor(page, target);
+      let actual = '';
+      try { actual = new URL(scope.url()).origin; } catch { /* about:blank, data: */ }
+      if (actual !== origin) throw new Error(`Refusing to fill a stored secret: the field is in a document from ${actual || 'an unknown origin'}, and the secret is bound to ${origin}`);
+    }
     this.netlog.secrets.add(value);
     const selector = target ? this.resolveSelector(target) : '';
     return this.runAct(page, target, selector, 'fill', value, {}, '••••', true);
@@ -1480,7 +1496,7 @@ export class ChromeEngine implements EngineAgentAPI {
   private async runAct(page: Page, target: string, selector: string, type: ActionType, text: string | undefined, opts: ActOptions, traced: string | undefined, secret: boolean): Promise<ActResult> {
     this.submitBlock = null;
     try {
-      await this.performAct(page, target, selector, type, text, opts);
+      await this.performAct(page, target, selector, type, text, opts, secret);
     } catch (err: any) {
       if (this.recorder && this.recorder.active) {
         this.recorder.recordFailure({
@@ -1547,12 +1563,15 @@ export class ChromeEngine implements EngineAgentAPI {
     return buildDomSnapshot({ html, url: page.url(), stylesheets });
   }
 
-  private async performAct(page: Page, target: string, selector: string, type: ActionType, text: string | undefined, opts: ActOptions): Promise<void> {
+  private async performAct(page: Page, target: string, selector: string, type: ActionType, text: string | undefined, opts: ActOptions, secret = false): Promise<void> {
     if (!selector) return this.pageAction(page, type, text, opts);
     const scope = await this.scopeFor(page, target);
     try {
       await this.runAction(page, scope.locator(selector).first(), type, text, opts, 2500);
     } catch (err: any) {
+      // No guessing for a stored secret (a loose match could be another field), and no healing inside a
+      // frame (the healer reads the top document, so its selector would not belong to the frame)
+      if (secret || scope !== page) throw err;
       const html = await page.content();
       const doc = parseHTML(html);
       const healed = this.healingLocator.heal(target, doc, this.lastSnapshot);

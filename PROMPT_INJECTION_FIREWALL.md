@@ -425,7 +425,7 @@ State these plainly anywhere the firewall is described (website, sales material)
 9. **Audit truncation** (and emptying the file) is only detected against an externally recorded head hash. A SHA-256 chain without `ORBIS_AUDIT_KEY` can be recomputed by anyone who can write the file, so without the key it only detects accidental or careless edits. Both are pinned by tests (`limit:` cases in `tests/test-firewall.ts`).
 10. **CDP / WebDriver clients** get domain rules only. Their own LLM context is theirs to protect (use `PromptFirewall.processContent`).
 11. **Downloads:** `download: confirm` behaves as `deny` (a download cannot be paused for a question).
-12. **Cross-site data flow** catches copied runs of characters only: paraphrased, translated, encoded or chopped-up text passes, and so do values shorter than `minLength`. It covers the MCP server (and the daemon and A2A server built on it), tool modules that declare `flowSink()`, and `OrbisAgent` text read through `observe()`. It does not cover CDP or WebDriver clients (§4).
+12. **Cross-site data flow** catches copied runs of characters only: paraphrased, translated, encoded or chopped-up text passes, and so do values shorter than `minLength`. A run made only of letters of a cased script (one long word in Latin, Cyrillic, Greek...) does not count, so a topic word in a URL path or a search term is not a flow; a secret written as a single word of such letters is not caught. It covers the MCP server (and the daemon and A2A server built on it), tool modules that declare `flowSink()`, and `OrbisAgent` text read through `observe()`. It does not cover CDP or WebDriver clients (§4).
 
 ## 12. Testing
 

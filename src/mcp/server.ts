@@ -96,6 +96,8 @@ function finalKey(key: string): string {
   if (key === ' ' || key === '+') return key;
   const parts = key.split('+');
   const last = parts[parts.length - 1] === '' && parts.length > 1 ? '+' : parts[parts.length - 1];
+  // Playwright types "\n" and "\r" as Enter: they must be gated like Enter, not like Space
+  if (/^[\r\n]+$/.test(last)) return 'enter';
   return last.trim() === '' ? ' ' : last.toLowerCase();
 }
 const ENTER_KEYS = new Set(['enter', 'numpadenter']);
@@ -1367,7 +1369,8 @@ export class MCPServer {
         // Clicking a submit control to start the download also submits its form: both gates must pass
         if (args.actionId) {
           const t = await this.engine.describeTarget?.(String(args.actionId)).catch(() => null);
-          if (isSubmitControl(t)) return { ...r, also: [req('submit', { target: args.actionId })] };
+          // (or the form element itself, which the engine posts)
+          if (isSubmitControl(t) || t?.tag === 'form') return { ...r, also: [req('submit', { target: args.actionId })] };
         }
         return r;
       }
@@ -1402,8 +1405,9 @@ export class MCPServer {
       case 'memora_network':
         // Mocks rewrite what the page's scripts receive; a HAR is a file on disk
         if (args.action === 'mock' || args.action === 'unmock') return req('script');
-        if (args.action === 'har') return req('download');
-        return req('read');
+        // Unredacted Cookie / Set-Cookie / Authorization values are the session itself: the "cookies" gate
+        if (args.action === 'har') return args.includeSecrets ? { ...req('download'), also: [{ ...req('cookies') }] } : req('download');
+        return args.includeSecrets ? req('cookies') : req('read');
       case 'memora_cache':
         // Recordings are the server's own store (.orbis/cache, like saved sessions); a compiled skill is a
         // script file written to disk (.orbis/skills). A replay's steps are each gated like live calls.

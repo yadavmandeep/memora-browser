@@ -212,7 +212,11 @@ function requestForTarget(page: MemoraPage, el: MemoraElement): DownloadRequest 
     const dl = link.getAttribute('download');
     return { url: new URL(href, page.url).toString(), suggested: dl ? dl : null };
   }
-  const form = el.localName === 'form' ? el : page.formOwner(el);
+  // Only what a click would submit: a submit button (or the form itself). A text field, select or plain
+  // button inside a form submits nothing when clicked, so it must not post the form here either.
+  const type = (el.getAttribute('type') || '').toLowerCase();
+  const isSubmitter = (el.localName === 'button' && (!type || type === 'submit')) || (el.localName === 'input' && (type === 'submit' || type === 'image'));
+  const form = el.localName === 'form' ? el : isSubmitter ? page.formOwner(el) : null;
   if (form) {
     const submitter = el.localName === 'form' ? undefined : el;
     const method = (submitter?.getAttribute('formmethod') || form.getAttribute('method') || 'get').toUpperCase();
@@ -220,7 +224,9 @@ function requestForTarget(page: MemoraPage, el: MemoraElement): DownloadRequest 
     const params = new URLSearchParams();
     for (const [name, value] of collectFormData(form, page.document, submitter)) params.append(name, typeof value === 'string' ? value : value.name);
     if (method === 'POST') {
-      return { url: action.toString(), method: 'POST', body: params.toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Origin': action.origin, 'Referer': page.url } };
+      // Origin is the page's own (a cross-site post must look cross-site to the server)
+      const origin = /^https?:/i.test(page.url) ? new URL(page.url).origin : 'null';
+      return { url: action.toString(), method: 'POST', body: params.toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Origin': origin, 'Referer': page.url } };
     }
     action.search = params.toString();
     return { url: action.toString() };

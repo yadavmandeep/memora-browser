@@ -17,6 +17,30 @@ export const DIRECTORY_MEDIA_TYPE = 'application/http-message-signatures-directo
 // Cloudflare pay-per-crawl requires its price headers to be covered by the signature
 export const PRICE_HEADERS = ['crawler-exact-price', 'crawler-max-price'];
 
+// A price header commits the operator to a charge, and the signature makes it binding. Only the payment
+// service (after the payment policy and a person's approval) may send one: it marks that request with this
+// per-process secret, which page scripts and emulation headers cannot know. Every other request loses its
+// price headers before it is signed (stripPriceHeaders), so a page cannot spend the operator's money.
+export const PAY_INTENT_HEADER = 'x-orbis-pay-intent';
+const PAY_INTENT = crypto.randomBytes(16).toString('hex');
+
+export function payIntentHeader(): Record<string, string> {
+  return { [PAY_INTENT_HEADER]: PAY_INTENT };
+}
+
+// Removes the marker, and the price headers unless the marker is the payment service's
+export function stripPriceHeaders(headers: Record<string, string>): void {
+  let intended = false;
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() !== PAY_INTENT_HEADER) continue;
+    const v = Buffer.from(String(headers[k]));
+    const want = Buffer.from(PAY_INTENT);
+    intended = v.length === want.length && crypto.timingSafeEqual(v, want);
+    delete headers[k];
+  }
+  if (!intended) for (const k of Object.keys(headers)) if (PRICE_HEADERS.includes(k.toLowerCase())) delete headers[k];
+}
+
 export type HeaderBag = Record<string, string | string[] | number | undefined> | Headers;
 
 export interface SignableRequest {

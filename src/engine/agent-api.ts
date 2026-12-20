@@ -134,7 +134,8 @@ export interface EngineAgentAPI {
   addInitScript?(source: string): Promise<void>;
   // act(target, 'fill', value) for a secret: the value is never recorded in traces, PII-masked, retried in
   // another engine, or kept in the network log (form posts that carry it are redacted)
-  fillSecret?(target: string, value: string): Promise<ActResult>;
+  // origin: where the secret may be used; the engine checks the document that holds the field
+  fillSecret?(target: string, value: string, origin?: string): Promise<ActResult>;
   // One top-level request with extra headers (not applied to subresources), loaded into the current tab
   requestWithHeaders?(url: string, headers: Record<string, string>): Promise<{ url: string; status: number; headers: Record<string, string>; body: string }>;
   // Firewall: while set, a form post / POST navigation started by the page is held and passed to the

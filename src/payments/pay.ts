@@ -1,6 +1,6 @@
 // Quote and pay a 402. Paying always needs: an enabled policy that allows the option, a person's approval
 // through `approve` (no approver: refused), and a PaymentSigner. Receipts go to the ledger.
-import type { RequestSigner } from '../auth/web-bot-auth.js';
+import { payIntentHeader, type RequestSigner } from '../auth/web-bot-auth.js';
 import { checkOpenPaymentMandate, type OpenPaymentMandate } from './ap2.js';
 import { evaluatePolicy, formatAmount, PaymentLedger, type PaymentPolicy, type PolicyDecision } from './policy.js';
 import type { PaymentSigner } from './signer.js';
@@ -62,7 +62,10 @@ export class PaymentService {
     const headers: Record<string, string> = { ...extra };
     // Sign last so the price headers are covered
     if (this.opts.requestSigner) Object.assign(headers, this.opts.requestSigner({ method: 'GET', url, headers }));
-    return (this.opts.request ?? via ?? defaultRequest)(url, { method: 'GET', headers });
+    // Through the engine the request is signed again on its way out, and every price header without the
+    // payment marker is dropped there; the engine removes the marker before the request leaves
+    const out = this.opts.requestSigner && !this.opts.request && via ? { ...headers, ...payIntentHeader() } : headers;
+    return (this.opts.request ?? via ?? defaultRequest)(url, { method: 'GET', headers: out });
   }
 
   // What is known about url without a request (a 402 an engine already observed)

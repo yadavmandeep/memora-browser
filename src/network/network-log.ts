@@ -55,10 +55,16 @@ export interface MockResponse { status: number; statusText: string; headers: Rec
 // (x402 payment payloads authorize a transfer, so they count as credentials too)
 const SECRET_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'payment-signature', 'x-payment']);
 
+// The payment service's internal marker (see stripPriceHeaders) never leaves the process, even with includeSecrets
+const INTERNAL_HEADERS = new Set(['x-orbis-pay-intent']);
+
 export function redactHeaders(headers: Record<string, string>, includeSecrets = false): Record<string, string> {
-  if (includeSecrets) return { ...headers };
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(headers)) out[k] = SECRET_HEADERS.has(k.toLowerCase()) ? '[REDACTED]' : v;
+  for (const [k, v] of Object.entries(headers)) {
+    const name = k.toLowerCase();
+    if (INTERNAL_HEADERS.has(name)) continue;
+    out[k] = !includeSecrets && SECRET_HEADERS.has(name) ? '[REDACTED]' : v;
+  }
   return out;
 }
 
