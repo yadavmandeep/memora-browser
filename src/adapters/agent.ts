@@ -5,6 +5,7 @@ import { CDPServer } from '../cdp/server.js';
 import { RemoteOrbisAgent, RemoteAgentOptions } from './remote-agent.js';
 import type { ChallengeSignal } from '../challenge/detector.js';
 import { PromptFirewall, ActionRequest, ConfirmHandler, ContentResult } from '../firewall/firewall.js';
+import { urlFlowValues, type FlowSink } from '../firewall/dataflow.js';
 import type { Capability, FirewallPolicyInput, FirewallPreset } from '../firewall/policy.js';
 import {
   BrowserOptions,
@@ -71,9 +72,11 @@ export class OrbisAgent {
     return (tag === 'button' && (!type || type === 'submit')) || (tag === 'input' && (type === 'submit' || type === 'image')) ? 'submit' : 'interact';
   }
 
-  private async guarded<T>(req: ActionRequest, run: () => Promise<T> | T): Promise<T> {
+  private async guarded<T>(req: ActionRequest, run: () => Promise<T> | T, sink?: FlowSink): Promise<T> {
     if (!this.firewall.enabled) return run();
     const decision = await this.firewall.authorize(req, this.onConfirm);
+    // Text read (through observe()) on another site must not leave through this call unapproved
+    if (sink) await this.firewall.authorizeFlow(req, sink, this.onConfirm);
     const t0 = performance.now();
     try {
       const out = await run();
@@ -85,9 +88,10 @@ export class OrbisAgent {
     }
   }
 
-  private guardedSync<T>(req: ActionRequest, run: () => T): T {
+  private guardedSync<T>(req: ActionRequest, run: () => T, sink?: FlowSink): T {
     if (!this.firewall.enabled) return run();
     const decision = this.firewall.authorizeSync(req, this.onConfirm);
+    if (sink) this.firewall.authorizeFlowSync(req, sink, this.onConfirm);
     const t0 = performance.now();
     try {
       const out = run();
@@ -151,7 +155,7 @@ export class OrbisAgent {
    * Navigate to target URL and return distilled semantic snapshot.
    */
   public async goto(url: string, options: SnapshotOptions = {}): Promise<SemanticPageSnapshot> {
-    await this.guarded(this.request('goto', 'navigate', { url }), () => this.page.goto(url));
+    await this.guarded(this.request('goto', 'navigate', { url }), () => this.page.goto(url), { url, values: urlFlowValues(url), navigation: true });
     return this.page.getSemanticSnapshot(options);
   }
 
@@ -211,7 +215,8 @@ export class OrbisAgent {
   public async act(actionId: string, text?: string): Promise<boolean> {
     const capability = text !== undefined ? 'interact' : this.clickCapability(actionId);
     return this.guarded(this.request('act', capability, { target: actionId, args: { actionId, text } }), async () =>
-      text !== undefined ? this.page.type(actionId, text) : this.page.click(actionId));
+      text !== undefined ? this.page.type(actionId, text) : this.page.click(actionId),
+    text !== undefined ? { url: this.page.url, values: [text] } : undefined);
   }
 
   /**
@@ -230,7 +235,7 @@ export class OrbisAgent {
    */
   public selectOption(target: string, valueOrText: string): boolean {
     return this.guardedSync(this.request('selectOption', 'interact', { target, args: { target, value: valueOrText } }), () =>
-      this.page.selectDropdownOption(target, valueOrText));
+      this.page.selectDropdownOption(target, valueOrText), { url: this.page.url, values: [valueOrText] });
   }
 
   /**
@@ -243,7 +248,7 @@ export class OrbisAgent {
     return this.guarded(req, () => this.page.fillForm({
       fields,
       submit
-    }));
+    }), { url: this.page.url, values: Object.values(fields).filter((v): v is string => typeof v === 'string') });
   }
 
   /**
@@ -263,7 +268,7 @@ export class OrbisAgent {
       this.page = page;
     }
     if (url) {
-      await page.goto(url);
+      await this.guarded(this.request('newTab', 'navigate', { url }), () => page.goto(url), { url, values: urlFlowValues(url), navigation: true });
     }
     return page;
   }

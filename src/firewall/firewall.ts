@@ -1,6 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import type { NetworkOptions } from '../types/index.js';
-import { AuditLog, AuditEntry } from './audit.js';
+import { AuditLog, AuditEntry, AuditEvent } from './audit.js';
+
+type AuditEventBase = Omit<AuditEvent, 'decision' | 'rule' | 'reason'>;
 import { DomainGuard, DomainDecision } from './domains.js';
 import { DataFlowGuard, FlowMatch, FlowSink, MULTI_SITE } from './dataflow.js';
 import { FirewallBlockedError } from './errors.js';
@@ -70,6 +72,11 @@ export function describeAction(req: ActionRequest): string {
     case 'memora_cookies': return `${a.action} cookies${a.name ? ` ("${a.name}")` : ''} on ${req.url || 'the current page'}`;
     case 'memora_eval': return `run JavaScript in ${req.url || 'the current page'} (${String(a.code ?? '').length} chars)`;
     case 'memora_session': return `${a.action} session file "${a.path}"`;
+    case 'memora_webmcp': return `call the page's WebMCP tool "${a.name}" on ${req.url || 'the current page'}`;
+    case 'act': return a.text !== undefined ? `type into ${req.target} on ${req.url || 'the current page'}` : `click ${req.target} on ${req.url || 'the current page'}`;
+    case 'fillForm': return `fill ${Object.keys((a.fields as object) || {}).length} field(s)${a.submit ? ' and submit' : ''} on ${req.url || 'the current page'}`;
+    case 'selectOption': return `select "${a.value}" in ${req.target} on ${req.url || 'the current page'}`;
+    case 'goto': case 'newTab': return `open ${req.url}`;
     default: return `${req.tool}${req.target ? ` ${req.target}` : ''} (${req.capability})${req.url ? ` on ${req.url}` : ''}`;
   }
 }
@@ -228,9 +235,54 @@ export class PromptFirewall {
   // policy's dataFlow.crossSite verdict; an approval covers that value between those two sites for the
   // session. Returns the match that was let through (approved or monitor mode), or null.
   public async authorizeFlow(req: ActionRequest, sink: FlowSink, confirm?: ConfirmHandler): Promise<FlowMatch | null> {
-    if (!this.flows) return null;
+    const g = this.flowGate(req, sink);
+    if (!g.ask) return g.result;
+    let approved = false;
+    let error: string | undefined;
+    if (confirm) {
+      try {
+        approved = (await confirm(g.ask)) === true;
+      } catch (e: any) {
+        error = e?.message || String(e);
+      }
+    } else {
+      error = 'no confirmation channel';
+    }
+    return this.flowFinish(req, g, approved, error);
+  }
+
+  // Synchronous variant for synchronous SDK methods: a handler returning a Promise counts as "not confirmed"
+  public authorizeFlowSync(req: ActionRequest, sink: FlowSink, confirm?: ConfirmHandler): FlowMatch | null {
+    const g = this.flowGate(req, sink);
+    if (!g.ask) return g.result;
+    let approved = false;
+    let error: string | undefined;
+    if (confirm) {
+      try {
+        const r = confirm(g.ask);
+        if (r instanceof Promise) {
+          r.catch(() => {});
+          error = 'asynchronous confirmation is not possible in a synchronous call (use the async variant)';
+        } else {
+          approved = r === true;
+        }
+      } catch (e: any) {
+        error = e?.message || String(e);
+      }
+    } else {
+      error = 'no confirmation channel';
+    }
+    return this.flowFinish(req, g, approved, error);
+  }
+
+  private flowGate(req: ActionRequest, sink: FlowSink): {
+    result: FlowMatch | null;
+    ask?: ActionRequest & { reason: string; summary: string };
+    m?: FlowMatch; reason?: string; base?: AuditEventBase;
+  } {
+    if (!this.flows) return { result: null };
     const m = this.flows.check(sink);
-    if (!m || this.flows.isApproved(m)) return null;
+    if (!m || this.flows.isApproved(m)) return { result: null };
     const verdict = this.policy.dataFlow.crossSite;
     const from = m.sourceSite === MULTI_SITE ? m.sourceUrl : m.sourceSite;
     const reason = `it carries text the agent read on ${from}, and it would go to ${m.sinkSite} (cross-site data flow)`;
@@ -239,38 +291,28 @@ export class PromptFirewall {
       sourceSite: from, sinkSite: m.sinkSite, matchedChars: m.matched.length, valueHash: m.valueHash.slice(0, 16),
       ...(this.policy.audit.includeArgs === 'full' ? { excerpt } : {}),
     };
-    const base = { type: 'dataflow' as const, tool: req.tool, capability: req.capability, url: req.url, args: this.redactArgs(req.args), detail };
+    const base: AuditEventBase = { type: 'dataflow', tool: req.tool, capability: req.capability, url: req.url, args: this.redactArgs(req.args), detail };
     if (this.monitor) {
       this.audit.record({ ...base, decision: 'monitor', rule: `dataflow:cross-site:${verdict}`, reason });
-      return m;
+      return { result: m };
     }
     if (verdict === 'deny') {
       this.audit.record({ ...base, decision: 'deny', rule: 'dataflow:cross-site', reason });
       throw new FirewallBlockedError(`Blocked by Orbis firewall: ${describeAction(req)} — ${reason}`, 'dataflow:cross-site', { url: req.url, capability: req.capability, tool: req.tool });
     }
-    let approved = false;
-    let error: string | undefined;
-    if (confirm) {
-      try {
-        approved = (await confirm({
-          ...req, reason,
-          summary: `${describeAction(req)}, using text it read on ${from} ("${excerpt}")`,
-        })) === true;
-      } catch (e: any) {
-        error = e?.message || String(e);
-      }
-    } else {
-      error = 'no confirmation channel';
-    }
-    this.audit.record({ ...base, decision: approved ? 'confirm-approved' : 'confirm-declined', rule: 'dataflow:cross-site', reason: error || reason });
+    return { result: null, m, reason, base, ask: { ...req, reason, summary: `${describeAction(req)}, using text it read on ${from} ("${excerpt}")` } };
+  }
+
+  private flowFinish(req: ActionRequest, g: ReturnType<PromptFirewall['flowGate']>, approved: boolean, error?: string): FlowMatch {
+    this.audit.record({ ...g.base!, decision: approved ? 'confirm-approved' : 'confirm-declined', rule: 'dataflow:cross-site', reason: error || g.reason });
     if (!approved) {
       const why = error === 'no confirmation channel'
         ? 'a person has to approve that and no confirmation channel is available'
         : error ? `confirmation failed: ${error}` : 'the user declined it';
-      throw new FirewallBlockedError(`Blocked by Orbis firewall: ${describeAction(req)} — ${reason}; ${why}`, 'dataflow:cross-site-declined', { url: req.url, capability: req.capability, tool: req.tool });
+      throw new FirewallBlockedError(`Blocked by Orbis firewall: ${describeAction(req)} — ${g.reason}; ${why}`, 'dataflow:cross-site-declined', { url: req.url, capability: req.capability, tool: req.tool });
     }
-    this.flows.approve(m);
-    return m;
+    this.flows!.approve(g.m!);
+    return g.m!;
   }
 
   // One entry per completed tool call, after authorize() let it through

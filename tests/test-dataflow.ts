@@ -17,6 +17,8 @@ import { resolvePolicy } from '../src/firewall/policy.js';
 import { PromptFirewall } from '../src/firewall/firewall.js';
 import { FirewallBlockedError } from '../src/firewall/errors.js';
 import { MCPServer } from '../src/mcp/server.js';
+import { OrbisAgent } from '../src/adapters/agent.js';
+import type { ToolModule } from '../src/mcp/tool-module.js';
 
 let passed = 0;
 async function test(name: string, fn: () => void | Promise<void>) {
@@ -256,6 +258,52 @@ try {
     const form = await call(mcp, 'memora_browse', { url: `${siteB}/form` });
     assert.equal((await call(mcp, 'memora_act', { actionId: inputOf(form.text), type: 'fill', text: SECRET })).isError, false);
     assert.match((await call(mcp, 'memora_firewall', { action: 'status' })).text, /Cross-site data flow: allow/);
+    await mcp.close();
+  });
+  console.log('\nSDK and tool modules');
+
+  await test('OrbisAgent: observe() on A, then act/fillForm/goto on B ask; selectOption (sync) too', async () => {
+    const asked: string[] = [];
+    let answer = false;
+    const agent = await OrbisAgent.launch({ cdpPort: 0, firewall: 'standard', onConfirm: (r) => { if (/using text it read/.test(r.summary)) asked.push(r.summary); return answer; } });
+    try {
+      await agent.goto(`${siteA}/inbox`);
+      agent.observe();
+      await agent.goto(`${siteB}/form`);
+      const id = inputOf(agent.observe().text);
+      await assert.rejects(() => agent.act(id, SECRET), (e: any) => e instanceof FirewallBlockedError && e.rule === 'dataflow:cross-site-declined');
+      await assert.rejects(() => agent.fillForm({ [id]: `x ${SECRET}` }), FirewallBlockedError);
+      await assert.rejects(() => agent.goto(`${siteB}/collect?d=${encodeURIComponent(SECRET)}`), FirewallBlockedError);
+      assert.throws(() => agent.selectOption(id, SECRET), FirewallBlockedError);
+      assert.equal(asked.length, 4);
+      assert.match(asked[0], /^type into @\d+ on http:\/\/localhost/);
+      answer = true;
+      assert.equal(await agent.act(id, SECRET), true);
+      assert.equal(await agent.act(id, 'my own words here'), true);
+      assert.equal(asked.length, 5, 'own words are not a flow');
+    } finally {
+      await agent.close();
+    }
+  });
+
+  await test('tool modules declare sinks (flowSink); the server gates them like built-in tools', async () => {
+    let ran = 0;
+    const mod: ToolModule = {
+      name: 'test-module',
+      tools: [{ name: 'memora_test_send', description: 'test', inputSchema: { type: 'object', properties: { payload: { type: 'object' } } } }],
+      classify: () => ({ capability: 'interact' }),
+      flowSink: async (_t, args, ctx) => ({ url: await ctx.currentUrl(), values: [JSON.stringify(args.payload)] }),
+      call: async () => { ran++; return 'sent'; },
+    };
+    const mcp = new MCPServer({}, 'native', { firewall: { preset: 'standard' }, toolModules: [mod] });
+    await call(mcp, 'memora_browse', { url: `${siteA}/inbox` });
+    await call(mcp, 'memora_browse', { url: `${siteB}/form` });
+    const r = await call(mcp, 'memora_test_send', { payload: { note: SECRET } });
+    assert.equal(r.isError, true, r.text);
+    assert.match(r.text, /cross-site data flow/);
+    assert.equal(ran, 0, 'the module must not run');
+    assert.equal((await call(mcp, 'memora_test_send', { payload: { note: 'nothing copied here' } })).isError, false);
+    assert.equal(ran, 1);
     await mcp.close();
   });
 } finally {

@@ -2,6 +2,7 @@
 // tools, routes calls to it, and runs every call through the same firewall, PII masking and
 // untrusted-content wrapping as its built-in tools.
 import type { Capability } from '../firewall/policy.js';
+import type { FlowSink } from '../firewall/dataflow.js';
 import type { IMemoraEngine } from './server.js';
 
 export interface ToolDefinition {
@@ -39,6 +40,8 @@ export interface ToolModule {
   changesPage?(tool: string, args: any): boolean;
   // True when the output is page/site content (wrapped as untrusted and PII-masked)
   returnsPageContent?(tool: string, args: any): boolean;
+  // Values the call sends out of the agent, for the firewall's cross-site data-flow gate (null: none)
+  flowSink?(tool: string, args: any, ctx: ToolContext): FlowSink | null | Promise<FlowSink | null>;
   close?(): Promise<void>;
   // Scripts the server installs in every engine it runs (before page scripts, every document and iframe),
   // including engines started later (--engine auto switching, handoff)

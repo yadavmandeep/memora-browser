@@ -407,6 +407,20 @@ export function createPhase3Tools(config: Phase3Config = {}): ToolModule {
     // The WebMCP shim before page scripts, so sites that feature-detect at load register their tools
     initScripts: disabled.has('memora_webmcp') ? [] : [WEBMCP_SHIM_SOURCE],
 
+    // A WebMCP call hands its arguments to the page's own code: they go to the page's site
+    async flowSink(tool: string, args: any, ctx: ToolContext) {
+      if (tool !== 'memora_webmcp' || args?.action !== 'call' || !args?.args || typeof args.args !== 'object') return null;
+      const values: string[] = [];
+      const walk = (v: unknown, depth: number) => {
+        if (depth > 6) return;
+        if (typeof v === 'string') values.push(v);
+        else if (Array.isArray(v)) v.forEach((x) => walk(x, depth + 1));
+        else if (v && typeof v === 'object') Object.values(v).forEach((x) => walk(x, depth + 1));
+      };
+      walk(args.args, 0);
+      return values.length ? { url: await ctx.currentUrl().catch(() => undefined), values } : null;
+    },
+
     async classify(tool: string, args: any, ctx: ToolContext): Promise<ToolClassification> {
       const url = await ctx.currentUrl().catch(() => undefined);
       switch (tool) {

@@ -1436,7 +1436,7 @@ export class MCPServer {
     // An action with a second effect (e.g. a download started by a submit button) needs every gate
     for (const extra of also || []) await this.firewall.authorize(extra, this.confirmHandler());
     // Values this call sends out must not carry text read on another site without the person's approval
-    const sink = mod ? null : this.flowSink(tool, args);
+    const sink = mod ? ((await mod.flowSink?.(tool, args, this.toolContext)) ?? null) : this.flowSink(tool, args);
     if (sink) await this.firewall.authorizeFlow(request, sink, this.confirmHandler());
     const t0 = performance.now();
     let text: string;
