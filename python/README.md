@@ -1,93 +1,238 @@
-# <img src="https://orbis.memora.company/orbis-logo.svg" alt="Orbis Logo" width="34" height="34" align="center" /> Orbis by Memora — Python SDK
-> **The Agentic Browser. Built for Autonomous Intelligence.**  
-> **Website:** [orbis.memora.company](https://orbis.memora.company) • **Company:** [memora.company](https://memora.company)  
-> **Core Engine:** Memora Browser Engine (MBE)
+# memora-orbis: the Python client for Orbis
 
-Official Python SDK for **Orbis by Memora**, the agent-native, ultra-lightweight headless browser engine.
+[Orbis by Memora](https://memora.company/orbis) is a headless browser for AI agents. You give it a URL. It gives back the page as Markdown plus a numbered list of everything you can click or type into. Your agent says "click @3", and Orbis does it.
 
-## Installation
+This package lets you drive Orbis from Python. It is small, it has no dependencies outside the standard library, and it talks to an Orbis server over HTTP.
+
+[![PyPI](https://img.shields.io/pypi/v/memora-orbis.svg?color=brightgreen)](https://pypi.org/project/memora-orbis/)
+[![npm version](https://img.shields.io/npm/v/@memoracompany/memora-orbis.svg?color=blue)](https://www.npmjs.com/package/@memoracompany/memora-orbis)
+[![Changelog](https://img.shields.io/badge/changelog-v0.5.0-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
+
+- Website: [memora.company/orbis](https://memora.company/orbis)
+- Documentation: [memora.company/orbis/docs](https://memora.company/orbis/docs)
+- Python SDK guide: [docs/python-sdk.md](https://github.com/memora-company/memora-orbis/blob/main/docs/python-sdk.md)
+- Guides and examples on GitHub: [github.com/memora-company/memora-orbis](https://github.com/memora-company/memora-orbis)
+- Changelog: [CHANGELOG.md](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
+- Upgrading: [docs/upgrading.md](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md)
+- The server on npm: [@memoracompany/memora-orbis](https://www.npmjs.com/package/@memoracompany/memora-orbis)
+
+## Contents
+
+- [What you need](#what-you-need)
+- [Install and start the server](#install-and-start-the-server)
+- [Your first script](#your-first-script)
+- [What a snapshot looks like](#what-a-snapshot-looks-like)
+- [Methods](#methods)
+- [Errors](#errors)
+- [Browser-Use and LangChain](#browser-use-and-langchain)
+- [The other 47 tools](#the-other-47-tools)
+- [What's new in 0.5.0](#whats-new-in-050)
+- [Running it in production](#running-it-in-production)
+- [More documentation](#more-documentation)
+- [License](#license)
+
+## What you need
+
+- Python 3.9 or newer
+- Node.js 20 or newer on the machine that runs the Orbis server
+
+## Install and start the server
 
 ```bash
 pip install memora-orbis
 ```
 
-## Quick Start
-
-```python
-from orbis import OrbisAgent  # or: from memora import MemoraAgent
-
-# Connect to running Orbis daemon (started via `npx memora-orbis --port 9222`)
-agent = OrbisAgent.connect("http://localhost:9222")
-
-# Navigate and get compact LLM action map (<1000 tokens)
-snap = agent.goto("https://example.com")
-print(f"Title: {snap.title} | Tokens: ~{snap.token_estimate}")
-print(snap.action_map_text)
-
-# Direct interaction via @actionId, Playwright label, or CSS
-agent.act("@1")
-agent.act("label:Email Address", "agent@memora.company")
-agent.act("text=Sign In")
-
-# Check state changes between turns
-diff = agent.diff()
-print(diff["diff"]["summary"])
-
-# Autonomous self-healing form fill (supports labels, placeholders, @ids, #ids)
-agent.fill_form({"label:Username": "agent_007", "placeholder:Password": "secret"}, submit="text=Sign In")
-```
-
-## Integration with Browser-Use
-
-```python
-from orbis import OrbisAgent
-from browser_use import Agent
-from langchain_openai import ChatOpenAI
-
-agent = OrbisAgent.connect("http://localhost:9222")
-
-# Browser-Use automatically connects over Orbis's ultra-lightweight CDP
-browser_agent = Agent(
-    task="Search news for AI agent announcements",
-    llm=ChatOpenAI(model="gpt-4o"),
-    browser_context_kwargs=agent.to_browser_use()
-)
-```
-
-## Integration with LangChain
-
-```python
-from orbis import OrbisAgent
-
-agent = OrbisAgent.connect("http://localhost:9222")
-tools = agent.to_langchain_tools()
-# Exported LangChain tools: memora_navigate, memora_act, memora_diff
-```
-
-## Prompt Injection Firewall (domain rules)
-
-Start the daemon with firewall domain rules; refused navigations raise `FirewallBlockedError`:
+Then start the server in a second terminal:
 
 ```bash
-npx memora-orbis --port 9222 --block-sensitive-domains --allow-domain docs.example.com
+npx -y @memoracompany/memora-orbis@0.5.0 --port 9222
 ```
+
+Keep the two versions the same, for example `memora-orbis==0.5.0` with `@memoracompany/memora-orbis@0.5.0`.
+
+The server only listens on `127.0.0.1`. If you set `ORBIS_API_KEY` for the server, every request has to send that key. The Python client picks up `ORBIS_API_KEY` from its own environment, or you can pass `api_key=`.
+
+## Your first script
+
+```python
+from orbis import OrbisAgent   # "from memora import OrbisAgent" also works
+
+agent = OrbisAgent.connect("http://localhost:9222")
+
+snap = agent.goto("https://news.ycombinator.com")
+print(snap.title, snap.interactive_count, snap.token_estimate)
+print(snap.action_map_text[:1000])   # one line per element: "[@1] [link] ..."
+print(snap.markdown[:1000])          # the page text
+
+agent.act("@1")                              # click by action ID
+agent.act("label:Email", "dev@example.com")  # type into a field
+agent.act("text=Sign in")                    # click by visible text
+
+print(agent.diff()["diff"]["summary"])       # what changed since the last snapshot
+
+result = agent.fill_form(
+    {"label:Email": "dev@example.com", "label:Password": "..."},
+    submit="text=Sign in",                   # True, or a locator for the submit button
+)
+print(result["success"], result.get("skipped"))
+```
+
+`fill_form()` only fills the fields unless you pass `submit`. It returns `success: False` when a field was not found or a submit you asked for did not happen.
+
+You can point at an element in many ways: `@1`, `@email`, `text=`, `label:`, `placeholder:`, `testid:`, `role:`, XPath and CSS. See [Locators](https://github.com/memora-company/memora-orbis/blob/main/docs/locators.md).
+
+## What a snapshot looks like
+
+On a login page, `snap.action_map_text` reads like this:
+
+```text
+=== INTERACTIVE ACTION MAP (4 elements) ===
+[@1] [input] "Work email" type="email" placeholder="Work email" (selector: input[name="email"])
+[@2] [input] "Password" type="password" placeholder="Password" (selector: input[name="password"])
+[@3] [button] "Sign in" type="submit" (selector: html:nth-of-type(1) > body:nth-of-type(1) > form:nth-of-type(1) > button:nth-of-type(1))
+[@4] [link] "Forgot password?" href="/forgot" (selector: html:nth-of-type(1) > body:nth-of-type(1) > a:nth-of-type(1))
+```
+
+Hand that to your model, let it pick `@3`, and call `agent.act("@3")`.
+
+Action IDs follow the order of the page, so take a fresh snapshot before you use one. On pages with many links the full map can get long; [Best practices](https://github.com/memora-company/memora-orbis/blob/main/docs/best-practices.md) shows how to keep it short.
+
+## Methods
+
+| Method | What it does | Returns |
+| :--- | :--- | :--- |
+| `OrbisAgent.connect(base_url="http://localhost:9222", api_key=None, timeout=60)` | Connects to a running server | `OrbisAgent` |
+| `goto(url)` | Opens a page | `OrbisSnapshot` |
+| `snapshot(focus_selector=None, exclude_selectors=None)` | Reads the current page again, optionally just one part | `OrbisSnapshot` |
+| `markdown()` | Gets the page text only | `str` |
+| `act(target, text=None)` | Clicks, or types when you pass `text` | `dict` with `success`, `url`, `snapshot` |
+| `select_option(target, value_or_text)` | Picks an option in a `<select>` | `dict` with `success`, `url`, `snapshot` |
+| `fill_form(fields, submit=False)` | Fills several fields, and submits if asked | `dict` |
+| `diff()` | Lists what changed since the last snapshot | `dict` with `diff` and `currentSnapshot` |
+| `save_session(path)` / `load_session(path)` | Saves or restores cookies and storage | `dict` |
+| `to_browser_use()` | Settings for Browser-Use | `dict` (`cdp_url`, `disable_security`) |
+| `to_langchain_tools()` | LangChain tools (needs `pip install langchain`) | list of tools |
+
+An `OrbisSnapshot` has `url`, `title`, `markdown`, `action_map_text`, `actions`, `token_estimate`, `interactive_count`, `challenge`, `challenge_cooldown_sec`, `blocked` and `raw`.
+
+A click from `act()` behaves like a real click: it follows links and submits forms.
+
+Session files live on the server's machine. They must be `.json` files inside the folder where the server was started, or inside `ORBIS_SESSION_DIR`.
+
+`MemoraAgent` and `MemoraSnapshot` are older names for the same classes and still work.
+
+Every option in detail: [Python SDK guide](https://github.com/memora-company/memora-orbis/blob/main/docs/python-sdk.md).
+
+## Errors
+
+Every error is a subclass of `urllib.error.HTTPError`, so code that already catches `HTTPError` keeps working.
+
+| Exception | When you get it |
+| :--- | :--- |
+| `ChallengeDetectedError` | The page is a CAPTCHA, bot check, block page or 429, and the server runs with `--on-challenge stop`. Has `challenge` and `cooldown_sec`. |
+| `ChallengeCooldownError` | Requests to this site are paused after a challenge (HTTP 429). Has `host` and `remaining_sec`. |
+| `FirewallBlockedError` | The server's firewall refused the URL (HTTP 403). Has `rule` and `blocked_url`. |
+
+Without `--on-challenge stop`, a challenge page loads like any other page and `snap.blocked` is `True`. Orbis tells you about challenges. It does not solve them.
 
 ```python
 from orbis import OrbisAgent, FirewallBlockedError
 
-agent = OrbisAgent("http://localhost:9222")
+# Server started with: npx -y @memoracompany/memora-orbis --port 9222 --block-sensitive-domains
+agent = OrbisAgent.connect("http://localhost:9222")
 try:
     agent.goto("https://mail.google.com/")
 except FirewallBlockedError as e:
-    print(e.rule, e.blocked_url)   # domain:sensitive:email https://mail.google.com/
+    print(e.rule, e.blocked_url)
 ```
 
-Action gates and content isolation run in the MCP server and the TypeScript SDK; see PROMPT_INJECTION_FIREWALL.md in the main package.
+More about challenge pages: [CAPTCHAs, bot checks and rate limits](https://github.com/memora-company/memora-orbis/blob/main/docs/challenges.md).
 
-## About Memora
+## Browser-Use and LangChain
 
-**[Memora](https://memora.company/)** is an AI organizational memory and knowledge management platform. It connects conversations, code, tickets, documents, and meetings into a shared, verifiable intelligence layer.
+```python
+agent = OrbisAgent.connect("http://localhost:9222")
 
-Orbis is Memora's official agentic browser engine, giving AI workflows and multi-agent fleets reliable, token-condensed, and stealth-native web execution.
+config = agent.to_browser_use()     # {"cdp_url": "http://localhost:9222", "disable_security": True}
+tools = agent.to_langchain_tools()  # orbis_navigate, orbis_act, orbis_diff
+```
 
-Visit **[memora.company](https://memora.company/)** to learn more.
+Browser-Use connects to Orbis over CDP. Where you pass `cdp_url` depends on your Browser-Use version. CrewAI, AutoGen and others are covered in [Framework integrations](https://github.com/memora-company/memora-orbis/blob/main/docs/integrations.md).
+
+## The other 47 tools
+
+Orbis 0.5.0 has 47 MCP tools: tabs, waits, downloads, PDF, the network log, accessibility checks and more. They are not Python methods, but you can still call them from Python. Start the A2A server:
+
+```bash
+ORBIS_A2A_TOKEN=change-me npx -y @memoracompany/memora-orbis@0.5.0 a2a --port 8787
+```
+
+Then send it requests:
+
+```python
+import json, urllib.request
+
+def a2a(tool, args, context_id=None, url="http://127.0.0.1:8787/a2a", token="change-me"):
+    message = {"messageId": "m1", "role": "ROLE_USER", "parts": [{"data": {"tool": tool, "args": args}}]}
+    if context_id:
+        message["contextId"] = context_id
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {"message": message}}).encode()
+    req = urllib.request.Request(url, body, {"content-type": "application/json", "authorization": f"Bearer {token}"})
+    reply = json.load(urllib.request.urlopen(req))["result"]["message"]
+    return reply["parts"][0]["text"], reply["contextId"]
+
+text, ctx = a2a("browse", {"url": "https://example.com"})
+text, ctx = a2a("tabs", {"action": "list"}, ctx)   # same browser session
+```
+
+Each `contextId` is its own browser session. The full tool list is in the [MCP server guide](https://github.com/memora-company/memora-orbis/blob/main/docs/mcp.md#tool-reference).
+
+## What's new in 0.5.0
+
+The Python API did not change, so upgrading is one line:
+
+```bash
+pip install --upgrade memora-orbis==0.5.0
+```
+
+Upgrade the server to 0.5.0 at the same time. Most of the news is on the server side:
+
+- 47 MCP tools, up from 23. You can reach all of them from Python through A2A, as shown above.
+- A session daemon (`orbis open`, `snap`, `click`, `type`, `press`, `do`) that keeps one browser open between shell commands.
+- PDF, DOCX, PPTX, XLSX, CSV/TSV, JSON, XML/RSS and ZIP URLs come back as Markdown.
+- With the firewall on, Orbis asks before text read on one site is typed or sent to another.
+
+Server changes that may affect you are listed in the [upgrade guide](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md#upgrading-from-040-to-050). Everything else is in the [changelog](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md).
+
+## Running it in production
+
+- All Python clients of one server share one page. Run one server per agent or worker that works in parallel.
+- The client waits up to 60 seconds per call (`timeout=`). The server gives each page load up to 20 seconds by default.
+- Read [Security](https://github.com/memora-company/memora-orbis/blob/main/docs/security.md) and [Production deployment](https://github.com/memora-company/memora-orbis/blob/main/docs/production-deployment.md) before you let anything outside your machine reach the server.
+
+## More documentation
+
+Read the guides on [memora.company/orbis/docs](https://memora.company/orbis/docs) or in the [memora-orbis repository](https://github.com/memora-company/memora-orbis). The server has its own [README on npm](https://www.npmjs.com/package/@memoracompany/memora-orbis).
+
+| Guide | Read it when you want to |
+| :--- | :--- |
+| [Python SDK guide](https://github.com/memora-company/memora-orbis/blob/main/docs/python-sdk.md) | see every method, option and error in this package |
+| [Getting started](https://github.com/memora-company/memora-orbis/blob/main/docs/getting-started.md) | install Orbis and write your first agent in Python |
+| [Concepts](https://github.com/memora-company/memora-orbis/blob/main/docs/concepts.md) | understand snapshots, action IDs, diffs and the two engines |
+| [Locators](https://github.com/memora-company/memora-orbis/blob/main/docs/locators.md) | pick elements reliably |
+| [HTTP API](https://github.com/memora-company/memora-orbis/blob/main/docs/http-api.md) | call the server without this package |
+| [Framework integrations](https://github.com/memora-company/memora-orbis/blob/main/docs/integrations.md) | plug Orbis into LangChain, CrewAI, AutoGen or Browser-Use |
+| [Sessions and authentication](https://github.com/memora-company/memora-orbis/blob/main/docs/sessions-and-auth.md) | log in once and reuse the session |
+| [CAPTCHAs, bot checks and rate limits](https://github.com/memora-company/memora-orbis/blob/main/docs/challenges.md) | handle challenge pages and cooldowns |
+| [Prompt injection firewall](https://github.com/memora-company/memora-orbis/blob/main/docs/prompt-injection-firewall.md) | limit what an agent may do and where it may go |
+| [MCP server guide](https://github.com/memora-company/memora-orbis/blob/main/docs/mcp.md) | see the inputs of all 47 tools |
+| [CLI reference](https://github.com/memora-company/memora-orbis/blob/main/docs/cli-reference.md) | look up a server flag, `daemon` or `a2a` |
+| [Use-case cookbook](https://github.com/memora-company/memora-orbis/blob/main/docs/use-cases.md) | copy a full recipe |
+| [Troubleshooting and FAQ](https://github.com/memora-company/memora-orbis/blob/main/docs/troubleshooting.md) | fix a common error |
+| [Upgrading](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md) | move between versions |
+
+Found a bug? See [CONTRIBUTING.md](https://github.com/memora-company/memora-orbis/blob/main/CONTRIBUTING.md). Please report security problems privately, as described in [SECURITY.md](https://github.com/memora-company/memora-orbis/blob/main/SECURITY.md).
+
+## License
+
+Orbis Commercial & Community Evaluation License. See [LICENSE.md](https://github.com/memora-company/memora-orbis/blob/main/LICENSE.md). Personal development, learning, testing and evaluation are free. Production use needs a commercial license: [enterprise@memora.company](mailto:enterprise@memora.company).

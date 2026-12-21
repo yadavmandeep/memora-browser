@@ -1,117 +1,116 @@
 # <img src="https://orbis.memora.company/orbis-logo.svg" alt="Orbis Logo" width="36" height="36" align="center" /> Orbis by Memora
 
-A fast, lightweight headless browser for AI agents and web automation (`@memoracompany/memora-orbis`). It executes page JavaScript and builds the DOM without rendering pixels, outputting clean Markdown and numbered action maps (`@1`, `@2`, `@3`) over CDP, W3C WebDriver, HTTP, or MCP.
+Orbis is a headless browser for AI agents. You give it a URL. It gives back the page as Markdown plus a numbered list of everything you can click or type into. Your agent says "click @3", and Orbis does it.
 
-**Docs:** [orbis.memora.company/docs](https://orbis.memora.company/docs) | **Benchmarks:** [memora.company/browser/benchmarks](https://memora.company/browser/benchmarks) | **Blog:** [memora.company/blog/category/orbis](https://memora.company/blog/category/orbis)
+It does not draw pixels, so it starts fast and uses little memory. Playwright, Puppeteer, Selenium, MCP clients and plain HTTP can all drive it.
 
-[![Version](https://img.shields.io/badge/version-0.5.0-green.svg)](https://www.npmjs.com/package/@memoracompany/memora-orbis)
+[![npm version](https://img.shields.io/npm/v/@memoracompany/memora-orbis.svg?color=blue)](https://www.npmjs.com/package/@memoracompany/memora-orbis)
+[![PyPI](https://img.shields.io/pypi/v/memora-orbis.svg?color=brightgreen)](https://pypi.org/project/memora-orbis/)
+[![Changelog](https://img.shields.io/badge/changelog-v0.5.0-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
+[![MCP](https://img.shields.io/badge/MCP-47%20tools-teal.svg)](#use-it-from-an-mcp-client)
 [![License](https://img.shields.io/badge/license-Commercial%20%26%20Community%20Evaluation-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/LICENSE.md)
-[![CDP](https://img.shields.io/badge/CDP-Playwright%20%26%20Puppeteer-blue.svg)](#playwright-and-puppeteer-integration)
-[![WebDriver](https://img.shields.io/badge/W3C%20WebDriver-Selenium%20Ready-orange.svg)](#selenium-and-w3c-webdriver)
+
+- Website: [memora.company/orbis](https://memora.company/orbis)
+- Documentation: [memora.company/orbis/docs](https://memora.company/orbis/docs)
+- Guides and examples on GitHub: [github.com/memora-company/memora-orbis](https://github.com/memora-company/memora-orbis)
+- Changelog: [CHANGELOG.md](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
+- Upgrading: [docs/upgrading.md](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md)
+- Python client: [memora-orbis on PyPI](https://pypi.org/project/memora-orbis/)
+- Blog: [memora.company/blog/category/orbis](https://memora.company/blog/category/orbis)
 
 <p align="center">
-  <img src="https://orbis.memora.company/orbis-hero.png" alt="Orbis by Memora architecture: URL and JS to V8 sandbox to Markdown and numbered action maps" width="100%" />
+  <img src="https://orbis.memora.company/orbis-hero.png" alt="Orbis by Memora: a URL goes in, Markdown and a numbered action map come out" width="100%" />
 </p>
+
+## See it first
+
+```bash
+npx -y @memoracompany/memora-orbis --eval https://example.com
+```
+
+That prints the page title, the action map and the Markdown. On a login page the action map looks like this:
+
+```text
+=== INTERACTIVE ACTION MAP (4 elements) ===
+[@1] [input] "Work email" type="email" placeholder="Work email" (selector: input[name="email"])
+[@2] [input] "Password" type="password" placeholder="Password" (selector: input[name="password"])
+[@3] [button] "Sign in" type="submit" (selector: html:nth-of-type(1) > body:nth-of-type(1) > form:nth-of-type(1) > button:nth-of-type(1))
+[@4] [link] "Forgot password?" href="/forgot" (selector: html:nth-of-type(1) > body:nth-of-type(1) > a:nth-of-type(1))
+```
+
+A model can read that in a few hundred tokens. It does not need to guess selectors or look at a screenshot. After an action, Orbis tells it what changed.
 
 ## Contents
 
-- [Why Orbis?](#why-orbis)
-- [Benchmarks vs. Headless Chrome](#benchmarks-vs-headless-chrome)
-- [Quick Start](#quick-start)
-- [What's New in 0.5.0](#whats-new-in-050)
-- [Presets & Chrome Retry](#presets-and-chrome-retry)
-- [MCP Server (Claude Code, Cursor, Windsurf)](#mcp-server-claude-code-cursor-windsurf)
-- [Autonomous Agent Loop (`OrbisAgent`)](#autonomous-agent-loop-orbisagent)
-- [Universal Locators](#universal-locators)
-- [Local Agent Features](#local-agent-features)
-- [Session Daemon & A2A](#session-daemon-and-a2a)
-- [Playwright and Puppeteer Integration](#playwright-and-puppeteer-integration)
-- [Selenium and W3C WebDriver](#selenium-and-w3c-webdriver)
-- [Python SDK](#python-sdk)
-- [Orbis CDP Domain & REST API](#orbis-cdp-domain-and-rest-api)
-- [Proxy & Stealth Options](#proxy-and-stealth-options)
-- [robots.txt Compliance (`--obey-robots`)](#robotstxt-compliance---obey-robots)
-- [Prompt Injection Firewall](#prompt-injection-firewall)
-- [FAQ & Limitations](#faq-and-limitations)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [What's new in 0.5.0](#whats-new-in-050)
+- [Speed and memory](#speed-and-memory)
+- [Use it from an MCP client](#use-it-from-an-mcp-client)
+- [Use it from TypeScript](#use-it-from-typescript)
+- [Locators](#locators)
+- [Use it from Playwright or Puppeteer](#use-it-from-playwright-or-puppeteer)
+- [Use it from Selenium](#use-it-from-selenium)
+- [Use it from Python](#use-it-from-python)
+- [REST and CDP helpers](#rest-and-cdp-helpers)
+- [Use it from the shell or another agent](#use-it-from-the-shell-or-another-agent)
+- [More things it can do](#more-things-it-can-do)
+- [Proxies, headers and robots.txt](#proxies-headers-and-robotstxt)
+- [Prompt injection firewall](#prompt-injection-firewall)
+- [CLI at a glance](#cli-at-a-glance)
+- [Before you deploy](#before-you-deploy)
+- [What Orbis does not do](#what-orbis-does-not-do)
+- [Documentation](#documentation)
+- [Examples](#examples)
+- [Contributing](#contributing)
+- [About Memora](#about-memora)
 - [License](#license)
 
----
+## Install
 
-## Why Orbis?
+You need Node.js 20 or newer. It is tested on Node 20 and 22. Chrome or Edge is optional; see [What Orbis does not do](#what-orbis-does-not-do) for when Orbis uses it.
 
-Standard headless browsers (Chromium, Firefox, WebKit) were built to paint pixels for human screens. When AI agents or scrapers drive them, most of that work goes unused:
-
-- Layout, font rasterization, and GPU compositing burn RAM and CPU on pixels an LLM never reads.
-- Raw HTML fills prompt windows with `<svg>` paths, wrapper `<div>` trees, and inline scripts.
-- Screenshot-based clicking forces vision models to guess coordinates on dynamic pages.
-
-Orbis skips graphical rendering by default and runs pages in a Node + V8 sandbox (`undici` + `parse5`):
-
-1. **No-render native engine:** Loaded 200 local test pages 11x faster than headless Chrome (0.31 s vs 3.4 s) and used 11x less memory with 10 tabs open (107 MB vs 1,154 MB).
-2. **Action maps & Markdown (~4 ms per page):** Converts pages into clean Markdown and numbered interactive elements (`[@1]`, `[@2]`, `[@3]`). Across four test fixtures, this used 33–40% fewer tokens than raw HTML (link-heavy pages can still produce larger outputs).
-3. **In-memory page forking (`page.fork()`):** Clones a page along with cookies and storage in ~4.9 ms median so an agent can test a branch without mutating the original tab.
-4. **Protocol compatibility:** Exposes Chrome DevTools Protocol (`ws://localhost:9222`), W3C WebDriver, REST HTTP, and MCP so Playwright, Puppeteer, Selenium, Browser-Use, and Stagehand work over standard interfaces.
-5. **Hybrid Chrome retry:** When a native `click` or `type` fails on a complex HTTP/HTTPS page, `createChromeRetryHook` can spin up a one-shot headless Chrome retry with the same cookies and close Chrome right after.
-
----
-
-## Benchmarks vs. Headless Chrome
-
-Measured on a Windows 11 laptop (Node 22), October 2026, median of three runs against Playwright's headless Chrome shell. Run `npm run benchmark` in the repo to test on your own machine.
-
-| Measurement | Headless Chrome | Orbis |
-| :--- | :--- | :--- |
-| Load 200 local test pages sequentially | 3.4 s | **0.31 s** (11x faster) |
-| Memory with 10 tabs open | 1,154 MB | **107 MB** (11x less) |
-| Tokens vs. raw HTML (4 fixture pages) | Baseline | **33–40% fewer** (37% avg) |
-| Parse + build action map & Markdown | — | **~4 ms** per fixture page |
-| `page.fork()` (400 interactive elements) | — | **4.9 ms** median |
-
-| Capability | Headless Chrome | Orbis |
-| :--- | :--- | :--- |
-| Target elements | CSS / XPath | **Numbered IDs (`@1`, `@2`)** + CSS / XPath / Playwright locators |
-| Playwright / Puppeteer | Native | **CDP server** (common commands; see limitations) |
-| Selenium | Needs chromedriver | **Built-in W3C WebDriver server** |
-| Multi-step form filling | Manual code | **Built-in (`fillForm`)** |
-| DOM state diffing | Manual code | **Built-in (`diff()`)** |
-| Proxies | Yes | **HTTP(S) and SOCKS5 with bypass list** |
-| Visual regression / PDFs | **Yes** | Through an installed Chrome/Edge (`memora_visual`, `memora_pdf`, JavaScript off) |
-
----
-
-## Quick Start
-
-Run directly with `npx` (no global install needed):
-
-### 1. Start the standalone CDP server
 ```bash
-npx @memoracompany/memora-orbis --port 9222
-# Stealth is on by default; pass --no-stealth to disable
+npm install @memoracompany/memora-orbis      # in a project
+npm install -g @memoracompany/memora-orbis   # global `orbis` command
 ```
 
-### 2. Inspect a page from the terminal
+Or skip the install and use `npx -y @memoracompany/memora-orbis`. Note that `npx memora-orbis` (without the scope) is not on npm.
+
+The commands `orbis` and `memora-orbis` are the same thing. The old `memora-browser` command still works but will be removed in 2.0.
+
+Step by step, with checks: [Getting started](https://github.com/memora-company/memora-orbis/blob/main/docs/getting-started.md).
+
+## Quick start
+
+Read a page from the terminal:
+
 ```bash
-npx @memoracompany/memora-orbis --eval https://example.com
-npx @memoracompany/memora-orbis fetch https://example.com --dump action_map
-npx @memoracompany/memora-orbis fetch https://example.com --dump markdown
+orbis fetch https://example.com                        # Markdown
+orbis fetch https://example.com --dump action_map      # numbered actions
+orbis fetch https://example.com --dump structured_data # metadata and JSON-LD
 ```
 
-> Note: The older `memora-browser` CLI alias is deprecated and will be removed in v2.0. Use `orbis` or `memora-orbis`.
+Start a server that Playwright, Puppeteer, the Python client and REST calls can connect to:
 
----
+```bash
+orbis --port 9222
+```
 
-## What's New in 0.5.0
+Stealth is on by default. Pass `--no-stealth` to turn it off.
 
-Orbis 0.5.0 turns the MCP server into a full agent browser. Full notes: [CHANGELOG.md](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md).
+## What's new in 0.5.0
 
-- **47 MCP tools (24 new):** every common action (`press`, `hover`, `select`, `check`, `scroll`, `upload`, `drag`), tabs, back/forward, waits, dialogs, iframes, device emulation, downloads, PDF, network log and HAR, an action cache that replays tasks without the model, accessibility audits, Web Vitals, visual regression, and consent-banner cleanup.
-- **Delta snapshots and stable `@ids`:** `memora_browse { "mode": "delta" }`, `memora_snapshot` and `orbis snap --delta` return only what changed. An element keeps its `@id` while it stays on the page.
-- **Session daemon:** `orbis open`, `snap`, `click`, `type`, `press` and `do` share one background browser from the shell.
-- **A2A 1.0 server:** `orbis a2a` publishes an Agent Card and serves the browser tools to other agents.
-- **Cross-site data-flow guard:** with the firewall on, Orbis asks before text read on one site is typed, filled or sent to another site.
-- **Documents:** PDF, DOCX, PPTX, XLSX, CSV/TSV, JSON, XML/RSS and ZIP URLs come back as Markdown on both engines, with no new dependencies.
-- **Your own Chrome:** `--cdp-url`, `--chrome-profile`, `--headed`. With `--engine auto` (the default), pages load natively first and move to Chrome per domain only when needed.
-- **Login helpers:** `memora_vault_fill` (encrypted file, `env:`, 1Password, Bitwarden), TOTP, OTP inbox and passkeys (Chrome). Also Web Bot Auth request signing and WebMCP.
+The short version: the MCP server grew from 23 tools to 47, and Orbis can now be used from the shell and by other agents. The full list is in the [changelog](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md).
+
+- 24 new MCP tools. You get `press`, `hover`, `select`, `check`, `scroll`, `upload` and `drag`, plus tabs, back and forward, waits, dialogs, iframes, device emulation, downloads, PDF, the network log and HAR export. There is also an action cache that replays a task without the model, accessibility checks, Web Vitals, visual comparison and cookie-banner cleanup.
+- Smaller replies. `memora_browse { "mode": "delta" }`, `memora_snapshot` and `orbis snap --delta` return only what changed. An element keeps its `@id` while it stays on the page.
+- A session daemon. `orbis open`, `snap`, `click`, `type`, `press` and `do` share one browser that stays open between commands.
+- An A2A 1.0 server. `orbis a2a` publishes an Agent Card and lets other agents call the browser tools.
+- A check on data moving between sites. With the firewall on, Orbis asks before text read on one site is typed, filled or sent to another.
+- Documents. PDF, DOCX, PPTX, XLSX, CSV/TSV, JSON, XML/RSS and ZIP URLs come back as Markdown, on both engines, with no new dependencies.
+- Your own Chrome. Use `--cdp-url`, `--chrome-profile` or `--headed`. With `--engine auto` (the default) pages load in the built-in engine first and move to Chrome per domain only when they need it.
+- Login help. `memora_vault_fill` reads from an encrypted file, `env:`, 1Password or Bitwarden. There is also TOTP, an OTP inbox, passkeys (Chrome), Web Bot Auth request signing and WebMCP.
 
 ### Upgrading from 0.4.0
 
@@ -122,45 +121,49 @@ Pin the new version and restart your MCP client:
 ```
 
 ```bash
-npm install @memoracompany/memora-orbis@0.5.0     # Node.js
-pip install --upgrade memora-orbis==0.5.0         # Python (no API changes)
+npm install @memoracompany/memora-orbis@0.5.0
+pip install --upgrade memora-orbis==0.5.0   # the Python API did not change
 ```
 
-Check these seven changes ([upgrade guide](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md#upgrading-from-040-to-050)):
+Seven things behave differently. The [upgrade guide](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md#upgrading-from-040-to-050) explains each one.
 
-1. `--engine auto` starts with the native engine. 0.4.0 used Chrome whenever it was installed. Pass `--engine chrome` to keep that behaviour.
+1. `--engine auto` starts with the built-in engine. 0.4.0 used Chrome whenever it was installed. Pass `--engine chrome` to keep the old behaviour.
 2. `memora_browse` returns the whole page. 0.4.0 stopped at 4,000 characters and 80 actions. Use `maxActions`, `interactiveOnly`, `selector` or `mode: "delta"` to keep replies small.
 3. `memora_act` and `memora_fill_form` reply with only what changed. Pass `"snapshot": "full"` for the whole page.
 4. `file:` and browser-internal URLs are refused. Start Orbis with `--allow-file-urls` if you need them.
-5. With `--firewall standard` or `strict`, cross-site data flows ask for approval (`"dataFlow": { "crossSite": "allow" }` turns that off).
-6. `OrbisAgent.newTab(url)` goes through the firewall's `navigate` gate.
-7. `--mask-pii` now works and uses `[PII:TYPE:N]` placeholders.
+5. With `--firewall standard` or `strict`, moving data between sites asks for approval. `"dataFlow": { "crossSite": "allow" }` turns that off.
+6. `OrbisAgent.newTab(url)` goes through the firewall's `navigate` check.
+7. `--mask-pii` now works, and uses `[PII:TYPE:N]` placeholders.
 
----
+## Speed and memory
 
-## Presets and Chrome Retry
+We measured this on one Windows 11 laptop with Node 22 in October 2026, median of three runs, against Playwright's headless Chrome shell. Your pages will give different numbers, so measure before you size anything.
 
+| Measurement | Headless Chrome | Orbis |
+| :--- | :--- | :--- |
+| Load 200 local test pages one after another | 3.4 s | 0.31 s |
+| Memory with 10 tabs open | 1,154 MB | 107 MB |
+| Tokens compared with raw HTML (4 test pages) | baseline | 33 to 40% fewer, 37% on average |
+| Parse a page and build the action map and Markdown | n/a | about 4 ms per test page |
+| `page.fork()` on a page with 400 interactive elements | n/a | 4.9 ms median |
 
-Common flag combinations are available as single CLI presets:
+The token saving is not automatic on real sites. Every action line carries a CSS selector, so on pages full of links the snapshot can be bigger than the HTML. The Hacker News front page is about 35 KB of HTML and gives about 17,800 estimated tokens. Use `focusSelector`, `excludeSelectors` or a compact list built from `snapshot.actions`. [Best practices](https://github.com/memora-company/memora-orbis/blob/main/docs/best-practices.md) shows how.
 
-```bash
-# Ultra-low RAM mode: blocks media/images and strips CSS/SVGs
-npx @memoracompany/memora-orbis fetch https://example.com --eco
+How Orbis compares on features:
 
-# Smart agent mode: low memory with adaptive native/Chrome handling
-npx @memoracompany/memora-orbis serve --agent --port 9222
+| | Headless Chrome | Orbis |
+| :--- | :--- | :--- |
+| Pick an element | CSS or XPath | Numbered IDs (`@1`), plus CSS, XPath and Playwright-style locators |
+| Playwright and Puppeteer | built in | through the CDP server (common commands) |
+| Selenium | needs chromedriver | built-in W3C WebDriver server |
+| Fill a whole form | write it yourself | `fillForm` |
+| See what changed | write it yourself | `diff()` |
+| Proxies | yes | HTTP, HTTPS and SOCKS5 with a bypass list |
+| Pixel screenshots, PDFs, visual tests | yes | through an installed Chrome or Edge, with JavaScript off |
 
-# Locked-down security: strict firewall, private IP & sensitive domain blocking
-npx @memoracompany/memora-orbis --mcp --secure
-```
+## Use it from an MCP client
 
-When a native action fails on a live `http:` or `https:` page, Orbis's `createChromeRetryHook` can start a temporary headless Chrome instance, copy your session cookies, retry that single selector, and close Chrome immediately in a `finally` block so idle agents don't hold Chromium processes in RAM.
-
----
-
-## MCP Server (Claude Code, Cursor, Windsurf)
-
-Orbis runs as a local stdio MCP server for coding and desktop agents. Add this to `mcp.json` or `claude_desktop_config.json`:
+Add this to `mcp.json` or `claude_desktop_config.json`. It works in Claude Desktop, Claude Code, Cursor, Windsurf and other MCP clients.
 
 ```json
 {
@@ -173,9 +176,9 @@ Orbis runs as a local stdio MCP server for coding and desktop agents. Add this t
 }
 ```
 
-### Exposed MCP Tools (47)
+In Claude Code you can run `claude mcp add orbis -- npx -y @memoracompany/memora-orbis --mcp` instead.
 
-`tools/list` is the authoritative list. Calls to `orbis_*` names are accepted as aliases of `memora_*`.
+There are 47 tools. `tools/list` is the source of truth. Names starting with `orbis_` work as aliases for `memora_`.
 
 | Group | Tools |
 | :--- | :--- |
@@ -185,122 +188,160 @@ Orbis runs as a local stdio MCP server for coding and desktop agents. Add this t
 | State | `memora_cookies`, `memora_storage`, `memora_session`, `memora_vault`, `memora_blackboard` |
 | Browser and network | `memora_engine`, `memora_emulate`, `memora_network`, `memora_download`, `memora_pdf`, `memora_screenshot`, `memora_cache` |
 | Login | `memora_vault_fill`, `memora_totp`, `memora_otp`, `memora_passkey` (Chrome), `memora_handoff` |
-| Agents and web standards | `memora_webmcp`, `memora_pay` (off without `--payment-policy`; test signer only), `memora_live`, `memora_record_video` |
+| Agents and web standards | `memora_webmcp`, `memora_pay` (off unless `--payment-policy` is set; test signer only), `memora_live`, `memora_record_video` |
 | QA and cleanup | `memora_a11y`, `memora_vitals` (Chrome), `memora_visual`, `memora_declutter` |
 | Safety and scripting | `memora_firewall`, `memora_eval` |
 
-Every tool's inputs are listed in [docs/COMMANDS_AND_FEATURES.md](docs/COMMANDS_AND_FEATURES.md#5-model-context-protocol-mcp-tools-reference).
+Every tool's inputs, engine choice and client setup: [MCP server guide](https://github.com/memora-company/memora-orbis/blob/main/docs/mcp.md#tool-reference).
 
----
-
-## Autonomous Agent Loop (`OrbisAgent`)
+## Use it from TypeScript
 
 ```typescript
 import { OrbisAgent } from '@memoracompany/memora-orbis';
 
-const agent = await OrbisAgent.launch({ stealth: true, cdpPort: 9222 });
+const agent = await OrbisAgent.launch({ cdpPort: 9222 });
+try {
+  const snapshot = await agent.goto('https://news.ycombinator.com');
+  console.log(`${snapshot.title}: ${snapshot.interactiveCount} actions, ~${snapshot.tokenEstimate} tokens`);
+  console.log(snapshot.actionMapText);
 
-const snapshot = await agent.goto('https://app.example.com/checkout');
-console.log(snapshot.actionMapText);
-/*
-=== INTERACTIVE ACTION MAP ===
-[@1] [input:text] "First Name" (selector: #fname)
-[@2] [input:email] "Email Address" (selector: #email)
-[@3] [select] "Country" (selector: #country)
-[@4] [input:checkbox] "Subscribe to updates" (selector: #newsletter)
-[@5] [button] "Proceed to Payment" (selector: #btn-next)
-*/
+  // act() fires a click event. activate() also follows links and submits forms.
+  await agent.page.activate('text=new');
 
-await agent.fillForm({
-  'label:First Name': 'Alex Rivera',
+  console.log(agent.diff().summary);   // what changed since the last snapshot
+} finally {
+  await agent.close();
+}
+```
+
+Fill and submit a form in one call. `fillForm` submits by default; pass `false` as the second argument to only fill. Fields it could not find come back in `skipped`.
+
+```typescript
+const result = await agent.fillForm({
   'label:Email Address': 'alex@example.com',
-  '#country': 'United States',
-  'input[name="newsletter"]': 'true'
-}, 'text=Proceed to Payment');
-
-const diff = agent.diff();
-console.log(diff.summary);
-
-agent.saveSession('./sessions/auth.json');
-
-const speculativeBranch = agent.fork();
-await speculativeBranch.act('@5');
-
-await agent.close();
+  'placeholder:Password': process.env.APP_PASSWORD ?? '',
+}, 'text=Sign In');
+console.log(result.filled, result.skipped, result.submitted, result.url);
 ```
 
----
+Save a login, and try a risky step on a copy of the page:
 
-## Universal Locators
-
-| Strategy | Pattern | Example | Best For |
-| :--- | :--- | :--- | :--- |
-| Action ID | `@<number>` | `await agent.act('@4', 'alex@example.com')` | LLM agents (short tokens, no selector guessing) |
-| Semantic Alias | `@<name>` | `await agent.act('@email', 'alex@example.com')` | Workflows that need stable aliases |
-| Playwright Label | `label:<text>` | `await agent.act('label:Email Address', '...')` | Deterministic form tests |
-| Playwright Text | `text=<text>` | `await agent.act('text=Create Account')` | Buttons and links |
-| Placeholder | `placeholder:<text>` | `await agent.act('placeholder:Password', '...')` | Inputs without visible `<label>` tags |
-| ARIA Role | `role:<role>[name="..."]` | `await agent.act('role:button[name="Submit"]')` | Accessible UI controls |
-| Test ID | `testid:<id>` | `await agent.act('testid:submit-btn')` | `data-testid` test suites |
-| XPath | `//...` or `xpath:...` | `await agent.act('//button[@type="submit"]')` | Existing Selenium migrations |
-| CSS | `#id`, `.class`, `[attr]` | `await agent.act('#country-select')` | Standard DOM scripts |
-
----
-
-## Local Agent Features
-
-### 1. Flight Recorder & Offline Replay
-Record multi-turn sessions and scrub through snapshots offline:
-```bash
-orbis --mcp --record
-orbis replay
-```
-
-### 2. Encrypted Cookie Importer
-Import cookies (`cookies.txt` or JSON) into an encrypted vault profile:
-```bash
-orbis import-cookies ~/Downloads/cookies.txt --url https://github.com --profile work-github
-```
-
-### 3. 4-Tier Self-Healing Locators
-If a selector breaks after a UI update, Orbis checks text content, ARIA labels, placeholders/names, and semantic role hierarchy before failing.
-
-### 4. Client-Side Two-Way PII Masking (MCP)
-Start the MCP server (or daemon / A2A) with `--mask-pii`. Card numbers, API keys, bearer tokens, private keys, emails, phone numbers and government IDs in tool output become placeholders such as `[PII:CREDIT_CARD:1]`. When the agent sends a placeholder back in `memora_act`, `memora_fill_form`, `memora_storage` or `memora_cookies`, Orbis types the real value locally:
-```bash
-npx @memoracompany/memora-orbis --mcp --mask-pii
-```
-```json
-{ "name": "memora_act", "arguments": { "actionId": "@4", "type": "fill", "text": "[PII:CREDIT_CARD:1]" } }
-```
-
-### 5. Multi-Tab Shared Blackboard
-Share structured facts and variables across tabs in a compact Markdown summary:
 ```typescript
-agent.blackboard.recordFact('User selected enterprise plan ($99/mo)', 'checkout');
-agent.blackboard.setVar('plan_id', 'tier_3');
-console.log(agent.blackboard.generateSummary());
+agent.saveSession('./sessions/auth.json');   // cookies, localStorage, sessionStorage
+
+const branch = agent.fork();   // independent copy: DOM, cookies, storage
+await branch.act('@5');        // the original page is untouched
 ```
 
-### 6. Smart-Wait SPA Hydration (`smartWaitForPage`)
-Wait for `fetch`/`XHR` quiescence, DOM mutation silence, and Next.js, Nuxt, Vue, Angular, or React hydration instead of hardcoding `sleep()`:
+Open more tabs, or a separate cookie jar for a second account:
+
 ```typescript
-await agent.goto('https://app.example.com');
-await agent.smartWait({ checkHydration: true, networkIdleMs: 300 });
+const searchTab = await agent.newTab('https://news.ycombinator.com/newest', { switch: false });
+console.log(agent.tabs.length); // 2
+
+const isolated = agent.newContext();
+const workerPage = isolated.newPage();
+await workerPage.goto('https://example.com/dashboard');
+
+agent.closeTab(searchTab.id);
 ```
 
-### 7. Visual Badge Overlays (`@v1`, `@v2`)
-For multimodal models that do inspect screenshots, render bounding-box badges over interactive elements:
+All classes, options and types: [TypeScript SDK](https://github.com/memora-company/memora-orbis/blob/main/docs/typescript-sdk.md). How snapshots, diffs and forks behave: [Concepts](https://github.com/memora-company/memora-orbis/blob/main/docs/concepts.md).
+
+## Locators
+
+Anywhere Orbis takes a target, you can use any of these:
+
+| Strategy | Example | Good for |
+| :--- | :--- | :--- |
+| Action ID | `@4` | Agent loops. IDs are positional, so take a fresh snapshot first |
+| Alias | `@email`, `@submit` | Short names matched against name, placeholder, text or selector |
+| Text | `text=Create Account` | Buttons and links (case-insensitive) |
+| Label | `label:Email Address` | Fields with a `<label>` or `aria-label` |
+| Placeholder | `placeholder:Search` | Inputs without a label |
+| Test ID | `testid:submit-btn` | `data-testid`, `data-test-id`, `data-qa`, `data-cy` |
+| Role | `role:button[name="Submit"]` | ARIA roles and accessible names |
+| XPath | `//button[@type="submit"]` or `xpath=...` | Moving over from Selenium |
+| CSS | `#country-select`, `.card > input` | Normal selectors |
+| Bare name | `username` | Tries `#username`, then `[name="username"]`, then `[data-testid="username"]` |
+
+Order of matching and common mistakes: [Locators](https://github.com/memora-company/memora-orbis/blob/main/docs/locators.md).
+
+## Use it from Playwright or Puppeteer
+
+Start `orbis --port 9222`, then connect over CDP:
+
 ```typescript
-const { imageBase64, actionMap } = await agent.screenshot({ withBoundingBoxes: true });
-await agent.act('@v1');
+import { chromium } from 'playwright';
+
+const browser = await chromium.connectOverCDP('http://localhost:9222');
+const context = browser.contexts()[0] ?? (await browser.newContext());
+const page = await context.newPage();
+await page.goto('https://example.com');
+console.log(await page.title());
+await browser.close();
 ```
 
----
+Which commands work and which do not: [Playwright and Puppeteer](https://github.com/memora-company/memora-orbis/blob/main/docs/playwright-puppeteer.md).
 
-## Session Daemon and A2A
+## Use it from Selenium
 
-**Session daemon (0.5.0).** Short shell commands share one background browser, so agents that work through a shell keep the page, cookies and `@refs` between commands:
+Orbis speaks W3C WebDriver itself, so you do not need chromedriver:
+
+```bash
+orbis serve --protocol webdriver --port 9515
+```
+
+```python
+from selenium import webdriver
+
+driver = webdriver.Remote(command_executor="http://localhost:9515", options=webdriver.ChromeOptions())
+driver.get("https://example.com")
+print(driver.title)
+driver.quit()
+```
+
+More: [Selenium and WebDriver](https://github.com/memora-company/memora-orbis/blob/main/docs/selenium-webdriver.md).
+
+## Use it from Python
+
+The Python client is its own package. It only uses the standard library and talks to an Orbis server over HTTP. Use the same version on both sides, for example `memora-orbis==0.5.0` with `@memoracompany/memora-orbis@0.5.0`.
+
+```bash
+pip install memora-orbis
+npx -y @memoracompany/memora-orbis --port 9222   # in another terminal
+```
+
+```python
+from orbis import OrbisAgent   # "from memora import OrbisAgent" also works
+
+agent = OrbisAgent.connect("http://localhost:9222")
+snap = agent.goto("https://news.ycombinator.com")
+print(snap.title, snap.interactive_count)
+print(snap.action_map_text)
+
+agent.act("@1")
+print(agent.diff()["diff"]["summary"])
+```
+
+It also has `fill_form`, `select_option`, sessions, typed errors, and helpers for Browser-Use and LangChain. See the [Python README on PyPI](https://pypi.org/project/memora-orbis/) and the [Python SDK guide](https://github.com/memora-company/memora-orbis/blob/main/docs/python-sdk.md).
+
+## REST and CDP helpers
+
+The server answers the normal CDP domains (`Page`, `Runtime`, `DOM`, `Network`, `Target`, `Input`) and adds a few of its own:
+
+- CDP: `Orbis.getSemanticSnapshot`, `Orbis.diff`, `Orbis.fillForm`, `Orbis.act`, `Orbis.getMarkdown`, `Orbis.saveSession`, `Orbis.loadSession`. The `Memora.*` names work too.
+- REST: `GET /orbis/goto?url=...`, `GET /orbis/snapshot`, `GET|POST /orbis/diff`, `POST /orbis/act`, `POST /orbis/fill-form`, `GET|POST /orbis/session`.
+
+```bash
+curl "http://localhost:9222/orbis/goto?url=https://example.com"
+```
+
+Every endpoint with request and response bodies: [HTTP API](https://github.com/memora-company/memora-orbis/blob/main/docs/http-api.md).
+
+## Use it from the shell or another agent
+
+The session daemon keeps one browser open in the background. Short commands share it, so the page, cookies and `@refs` survive between them:
 
 ```bash
 orbis open https://example.com     # starts the "default" session on first use
@@ -309,169 +350,223 @@ orbis snap --delta
 orbis daemon stop
 ```
 
-Firewall confirmations are asked in the calling terminal. A non-interactive caller declines them. See [COMMANDS_AND_FEATURES.md](docs/COMMANDS_AND_FEATURES.md#orbis-daemon--open--snap--click--type--press--do-session-daemon).
+If the firewall wants a confirmation, it asks in your terminal. A script with no terminal gets a "no".
 
-**A2A (0.5.0).** `orbis a2a` publishes an A2A 1.0 Agent Card (`/.well-known/agent-card.json`) and answers `SendMessage`. Other agents call browser tools with a data part `{"tool": "browse", "args": {...}}`, and each `contextId` is its own browser session. Bearer token required; firewall `confirm` actions are refused over A2A.
+`orbis a2a` serves the same tools over A2A 1.0. It publishes an Agent Card at `/.well-known/agent-card.json` and answers `SendMessage`. Other agents send a data part like `{"tool": "browse", "args": {...}}`. Each `contextId` gets its own browser session. A bearer token (`ORBIS_A2A_TOKEN`) is required, and actions that need a firewall confirmation are refused.
 
----
+```bash
+ORBIS_A2A_TOKEN=change-me orbis a2a --port 8787
+```
 
-## Playwright and Puppeteer Integration
+Details: [Session daemon](https://github.com/memora-company/memora-orbis/blob/main/docs/cli-reference.md#session-daemon-050) and [`orbis a2a`](https://github.com/memora-company/memora-orbis/blob/main/docs/cli-reference.md#orbis-a2a-050).
 
-Point Playwright or Puppeteer at Orbis's CDP endpoint:
+## More things it can do
+
+Presets. One flag sets several options at once:
+
+```bash
+orbis fetch https://example.com --eco    # blocks images and media, strips hidden content
+orbis serve --agent --port 9222          # low memory, built-in engine first, Chrome when needed
+orbis --mcp --secure                     # strict firewall
+```
+
+Chrome retry. When a click or type fails on a live `http:` or `https:` page, `createChromeRetryHook` (or `--chrome-retry` for MCP) tries that one action again in a headless Chrome with your cookies, then closes Chrome. Idle agents do not keep Chrome in memory.
+
+Recording and replay. Record an MCP session and step through it offline:
+
+```bash
+orbis --mcp --record
+orbis replay
+```
+
+Cookie import. Load a `cookies.txt` or JSON export into an encrypted profile:
+
+```bash
+orbis import-cookies ~/Downloads/cookies.txt --url https://github.com --profile work-github
+```
+
+Locators that recover. If a selector stops matching after a UI change, Orbis tries to find the same element again before it reports a failure.
+
+PII masking for MCP. Start with `--mask-pii` (it also works for the daemon and A2A). Card numbers, API keys, bearer tokens, private keys, emails, phone numbers and government IDs in tool output become placeholders like `[PII:CREDIT_CARD:1]`. When the model sends a placeholder back in `memora_act`, `memora_fill_form`, `memora_storage` or `memora_cookies`, Orbis types the real value locally. The model never sees it.
+
+```json
+{ "name": "memora_act", "arguments": { "actionId": "@4", "type": "fill", "text": "[PII:CREDIT_CARD:1]" } }
+```
+
+Shared notes across tabs. The `memora_blackboard` MCP tool keeps facts and variables (`record_fact`, `set_var`, `get_var`, `list_facts`, `summary`) that every tab can read.
+
+Waiting for single-page apps. Instead of `sleep()`, wait until network requests stop, the page stops changing and the framework has finished loading:
 
 ```typescript
-import { chromium } from 'playwright';
-
-const browser = await chromium.connectOverCDP('http://localhost:9222');
-const context = browser.contexts()[0];
-const page = context.pages()[0] || await context.newPage();
-
-await page.goto('https://example.com');
-console.log('Title:', await page.title());
-
-await browser.close();
+await agent.goto('https://app.example.com');
+const ready = await agent.page.smartWait({ checkHydration: true, networkIdleMs: 300 });
+console.log(ready.settled);
 ```
 
----
+Badges for vision models. On the Chrome engine, `memora_screenshot` with `withBoundingBoxes: true` draws `@v1`, `@v2` badges on the screenshot, and `memora_act` accepts those IDs.
 
-## Selenium and W3C WebDriver
+Screenshots and failure snapshots. With Chrome or Edge installed, `page.screenshot()`, Playwright `screenshot: 'only-on-failure'`, Selenium `takeScreenshot()` and `memora_screenshot` render a copy of the page on demand.
 
-Orbis implements W3C WebDriver Classic directly, so no separate `chromedriver` binary is required:
+Uploads, cookies and sockets. File uploads work through `page.setInputFiles`, Playwright `locator.setInputFiles`, CDP `DOM.setFileInputFiles` and Selenium `send_keys`. Page scripts get a `document.cookie` that respects `HttpOnly`, `Secure` and `Path`, and `WebSocket` connections that go through your proxy, cookies and firewall.
+
+Bot checks. Cloudflare Turnstile, reCAPTCHA v2/v3, AWS WAF and HTTP 429 are detected and reported, with stop and cooldown policies. Orbis does not solve them. See [CAPTCHAs, bot checks and rate limits](https://github.com/memora-company/memora-orbis/blob/main/docs/challenges.md).
+
+More local features: [Local agent capabilities](https://github.com/memora-company/memora-orbis/blob/main/docs/local-agent-capabilities.md).
+
+## Proxies, headers and robots.txt
 
 ```bash
-npx @memoracompany/memora-orbis serve --protocol webdriver --port 9222
+orbis serve --http-proxy 'http://user:pass@proxy.example.com:3128'
+orbis fetch https://example.com --http-proxy socks5://localhost:1080 --proxy-bypass localhost,.internal.corp
+orbis serve --use-env-proxy
 ```
 
-```python
-from selenium import webdriver
-
-options = webdriver.ChromeOptions()
-driver = webdriver.Remote(
-    command_executor="http://localhost:9222",
-    options=options
-)
-
-driver.get("https://example.com")
-print(driver.title)
-driver.quit()
-```
-
----
-
-## Python SDK
-
-Install the Python client for Browser-Use, LangChain, and CrewAI integrations:
-
-```bash
-pip install memora-orbis
-```
-
-```python
-from memora import OrbisAgent
-
-agent = OrbisAgent.connect("http://localhost:9222")
-snap = agent.goto("https://news.ycombinator.com")
-print(f"Title: {snap.title} | Tokens: ~{snap.token_estimate}")
-print(snap.action_map_text)
-
-agent.act("@1")
-diff = agent.diff()
-print(diff["diff"]["summary"])
-```
-
----
-
-## Orbis CDP Domain & REST API
-
-Alongside standard CDP domains (`Page`, `Runtime`, `DOM`, `Network`, `Target`, `Input`), Orbis exposes native agent helpers:
-
-- **CDP (`Orbis.*` / `Memora.*`):** `Orbis.getSemanticSnapshot`, `Orbis.diff`, `Orbis.fillForm`, `Orbis.saveSession`, `Orbis.loadSession`, `Orbis.act`, `Orbis.getMarkdown`.
-- **REST HTTP:** `GET /orbis/snapshot`, `GET|POST /orbis/diff`, `POST /orbis/fill-form`, `POST /orbis/act`, `GET|POST /orbis/session`, `GET /orbis/goto?url={url}`.
-
----
-
-## Proxy & Stealth Options
-
-```bash
-npx @memoracompany/memora-orbis serve --http-proxy 'http://user:pass@proxy.example.com:3128'
-npx @memoracompany/memora-orbis fetch https://example.com --http-proxy socks5://localhost:1080 --proxy-bypass localhost,.internal.corp
-npx @memoracompany/memora-orbis serve --use-env-proxy
-```
-
-| Flag | Purpose |
+| Flag | What it does |
 | :--- | :--- |
-| `--http-proxy <url>` | `http://`, `https://`, or `socks5://` proxy with optional `user:pass@` |
+| `--http-proxy <url>` | `http://`, `https://` or `socks5://` proxy, with optional `user:pass@` |
 | `--proxy-bearer-token <token>` | Sends `Proxy-Authorization: Bearer <token>` |
-| `--proxy-bypass <hosts>` | Comma-separated hosts that bypass the proxy |
+| `--proxy-bypass <hosts>` | Comma-separated hosts that skip the proxy |
 | `--use-env-proxy` | Reads `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` |
-| `--http-header "Name: Value"` | Adds a custom header to outgoing requests |
-| `--user-agent <ua>` | Overrides the `User-Agent` header |
-| `--http-timeout <ms>` | Request timeout in milliseconds |
-| `--insecure-disable-tls-host-verification` | Skips TLS verification for self-signed/MITM proxies |
+| `--http-header "Name: Value"` | Adds a header to every request |
+| `--user-agent <ua>` | Replaces the `User-Agent` header |
+| `--http-timeout <ms>` | Request timeout |
+| `--insecure-disable-tls-host-verification` | Skips TLS checks, for self-signed or intercepting proxies |
 
----
-
-## robots.txt Compliance (`--obey-robots`)
-
-Opt in to RFC 9309 `robots.txt` enforcement across navigations, redirects, and page `fetch()`/`XHR` calls:
+To follow robots.txt (RFC 9309), add `--obey-robots`. It applies to navigations, redirects and the page's own `fetch()` and XHR calls.
 
 ```bash
-npx @memoracompany/memora-orbis serve --obey-robots
-npx @memoracompany/memora-orbis fetch https://example.com --obey-robots --robots-agent MyCustomBot
+orbis fetch https://example.com --obey-robots --robots-agent MyCustomBot
 ```
 
-- Singleflight fetch per origin, cached up to 24 hours.
-- `4xx` responses allow crawling; `5xx` and network errors fail closed (`disallowAll`).
-- Disallowed CDP navigations fail with `net::ERR_BLOCKED_BY_CLIENT`.
+Each site's robots.txt is fetched once and kept for up to 24 hours. A `4xx` answer allows crawling. A `5xx` or network error blocks the whole site. Blocked CDP navigations fail with `net::ERR_BLOCKED_BY_CLIENT`.
 
----
+Stealth is on by default. It sends a consistent Chrome-on-Windows set of headers and hides common automation signals such as `navigator.webdriver`. It does not change Node's TLS fingerprint. See [Stealth](https://github.com/memora-company/memora-orbis/blob/main/docs/stealth.md) and [Network and proxies](https://github.com/memora-company/memora-orbis/blob/main/docs/network-and-proxies.md).
 
-## Prompt Injection Firewall
+## Prompt injection firewall
 
-Orbis includes an opt-in firewall layer between web pages and your agent ([full design doc](https://github.com/memora-company/memora-orbis/blob/main/PROMPT_INJECTION_FIREWALL.md)):
-
-| Control | Behavior |
-| :--- | :--- |
-| Content isolation | Wraps page output in `<untrusted_content_NONCE>` tags with a per-session nonce |
-| Action gates | Maps 9 capabilities (`read`, `navigate`, `interact`, `submit`, `storage`, `cookies`, `script`, `session`, `download`) to `allow`, `confirm`, or `deny` |
-| Domain rules | Enforces `--allow-domain`, `--block-domain`, and `--block-sensitive-domains` at the network layer on every request and redirect |
-| Text sanitization | Strips zero-width/bidi/Unicode-tag characters and scans CSS-hidden HTML, `aria-hidden`, and comments |
-| Cross-site data flow | Asks the user before text the agent read on one site is typed, filled, put in a URL or search query, or run as code on another site (MCP tools; copied runs of 10+ characters) |
-| Audit log | Appends hash-chained JSONL entries (HMAC-signed with `ORBIS_AUDIT_KEY`); verify with `orbis firewall verify` |
+Web pages can contain text written to trick your agent. The firewall is off by default. Turn it on like this:
 
 ```bash
-npx @memoracompany/memora-orbis --mcp --firewall strict \
+orbis --mcp --firewall strict \
   --allow-domain docs.example.com \
   --block-domain pastebin.com \
   --audit-log ./orbis-audit.jsonl
 ```
 
-Heuristic phrase filters flag 54.5% of Lakera "ignore instructions" payloads and 7.6% of deepset's prompt-injection set in our measurements (0% false positives on tested benign pages), which is why network-layer domain rules and capability `confirm`/`deny` gates do the real enforcement.
+| Part | What it does |
+| :--- | :--- |
+| Content isolation | Wraps page output in `<untrusted_content_NONCE>` tags, with a new nonce per session |
+| Action gates | Sets each of 9 capabilities (`read`, `navigate`, `interact`, `submit`, `storage`, `cookies`, `script`, `session`, `download`) to `allow`, `confirm` or `deny` |
+| Domain rules | Applies `--allow-domain`, `--block-domain` and `--block-sensitive-domains` to every request and redirect |
+| Text cleanup | Removes zero-width, bidi and Unicode-tag characters, and checks CSS-hidden HTML, `aria-hidden` and comments |
+| Cross-site data flow | Asks before text read on one site is typed, filled, put in a URL or search, or run as code on another site (MCP tools; copied runs of 10 or more characters) |
+| Audit log | Writes hash-chained JSONL, signed with `ORBIS_AUDIT_KEY`. Check it with `orbis firewall verify` |
 
----
+Phrase filters alone are weak. In our tests they caught 54.5% of Lakera "ignore instructions" payloads and 7.6% of deepset's prompt-injection set, with no false alarms on the normal pages we tried. That is why the domain rules and the `confirm`/`deny` gates do the real work.
 
-## FAQ and Limitations
+Full guide: [Prompt injection firewall](https://github.com/memora-company/memora-orbis/blob/main/docs/prompt-injection-firewall.md).
 
-**Does Orbis require Chrome or Chromium to run?**
-No. Orbis runs on Node.js (`undici`, `parse5`, and V8). An installed Chrome or Edge is used only when you pass `--engine chrome` (or `--cdp-url`, `--chrome-profile`, `--headed`), when `--engine auto` finds that a page needs a real browser (an empty app shell or a JavaScript challenge), for screenshots and PDFs, and for `createChromeRetryHook` / `--chrome-retry`.
+## CLI at a glance
 
-**What doesn't Orbis handle natively?**
-Because Orbis doesn't paint pixels, it isn't meant for pixel-accurate visual regression testing or bypassing strict anti-bot challenges (like Cloudflare Turnstile) without a real browser. Stealth hides `navigator.webdriver` and normalizes headers/Client Hints, but doesn't alter Node's TLS fingerprint.
-
-**How do I verify my local setup?**
 ```bash
-npx @memoracompany/memora-orbis --eval https://example.com
+orbis                                          # CDP + REST server on localhost:9222 (same as `orbis serve`)
+orbis --port 9333                              # another port
+orbis serve --protocol webdriver --port 9515   # W3C WebDriver server for Selenium
+orbis --mcp                                    # MCP server over stdio
+orbis --mcp --engine native                    # built-in engine only (default auto: built-in first, Chrome when needed)
+orbis open https://example.com && orbis snap   # session daemon
+ORBIS_A2A_TOKEN=secret orbis a2a --port 8787   # tools for other agents over A2A 1.0
+orbis --eval https://example.com               # one shot: action map and Markdown
+orbis fetch <url> --dump markdown|html|structured_data|action_map
+orbis --no-stealth                             # stealth off
+orbis --obey-robots --robots-agent MyCrawler   # respect robots.txt
 ```
-If it prints the page title, action map, and Markdown, your installation is working.
 
----
+There are no `--cdp`, `--webdriver`, `--stealth` or `--headless` flags. Every flag: [CLI reference](https://github.com/memora-company/memora-orbis/blob/main/docs/cli-reference.md).
+
+## Before you deploy
+
+Orbis servers are meant for trusted networks. Read [Security](https://github.com/memora-company/memora-orbis/blob/main/docs/security.md) and [Production deployment](https://github.com/memora-company/memora-orbis/blob/main/docs/production-deployment.md) first. The short list:
+
+- Page JavaScript is sandboxed, but the sandbox is not a security boundary. Run Orbis in an isolated container with no secrets when it visits sites you do not control.
+- By default the server listens on `127.0.0.1` only. In a container use `--host 0.0.0.0`, set `ORBIS_API_KEY` and keep the port on a private network.
+- With `ORBIS_API_KEY` set, the CDP, REST and WebDriver servers refuse requests that do not send it.
+- Give each agent its own cookies with `agent.newContext()` or `agent.newTab(url, { isolated: true })`.
+- Action maps show `[FILLED]` instead of what was typed. Passwords never appear.
+- MCP agents can upload local files and write to `.orbis/`. Turn on the firewall (`--firewall standard`) when untrusted pages are involved.
+- Production use needs a commercial license. See [License](#license).
+
+## What Orbis does not do
+
+Orbis does not lay out or paint the page, and it has no shadow DOM. Page scripts do not get `Worker`, `crypto`, `indexedDB`, `customElements` or `EventSource`. It works well on server-rendered pages and pages with a moderate amount of JavaScript. Heavy client-side apps may not work; use `--engine chrome` for those.
+
+Chrome or Edge is not needed to run Orbis. It is only used when:
+
+- you pass `--engine chrome`, `--cdp-url`, `--chrome-profile` or `--headed`
+- `--engine auto` sees that a page needs a real browser (an empty app shell or a JavaScript challenge)
+- you take a screenshot or a PDF (rendered with JavaScript off; over CDP or WebDriver without Chrome you get a 1x1 placeholder)
+- you use `createChromeRetryHook` or `--chrome-retry`
+
+Orbis is not for pixel-exact visual tests, and it cannot get past strict bot checks such as Cloudflare Turnstile without a real browser.
+
+The full list, with workarounds: [Limitations and known issues](https://github.com/memora-company/memora-orbis/blob/main/docs/limitations.md). Something broken? [Troubleshooting](https://github.com/memora-company/memora-orbis/blob/main/docs/troubleshooting.md).
+
+## Documentation
+
+Everything here is covered in more depth in the guides. Read them on [memora.company/orbis/docs](https://memora.company/orbis/docs) or in the [memora-orbis repository](https://github.com/memora-company/memora-orbis).
+
+| Guide | Read it when you want to |
+| :--- | :--- |
+| [Getting started](https://github.com/memora-company/memora-orbis/blob/main/docs/getting-started.md) | install Orbis and run your first page and first agent |
+| [Concepts](https://github.com/memora-company/memora-orbis/blob/main/docs/concepts.md) | understand snapshots, action IDs, diffs, forks and the two engines |
+| [CLI reference](https://github.com/memora-company/memora-orbis/blob/main/docs/cli-reference.md) | look up a command or flag, including `daemon`, `a2a` and `credentials` |
+| [MCP server guide](https://github.com/memora-company/memora-orbis/blob/main/docs/mcp.md) | set up an MCP client and see the inputs of all 47 tools |
+| [TypeScript SDK](https://github.com/memora-company/memora-orbis/blob/main/docs/typescript-sdk.md) | use `OrbisAgent`, `OrbisBrowser` and `OrbisPage` from Node.js |
+| [Python SDK](https://github.com/memora-company/memora-orbis/blob/main/docs/python-sdk.md) | use the `memora-orbis` Python client |
+| [HTTP API](https://github.com/memora-company/memora-orbis/blob/main/docs/http-api.md) | call the `/orbis/*` REST endpoints |
+| [Locators](https://github.com/memora-company/memora-orbis/blob/main/docs/locators.md) | pick elements reliably |
+| [Playwright and Puppeteer](https://github.com/memora-company/memora-orbis/blob/main/docs/playwright-puppeteer.md) | point existing scripts at Orbis over CDP |
+| [Selenium and WebDriver](https://github.com/memora-company/memora-orbis/blob/main/docs/selenium-webdriver.md) | run Selenium without chromedriver |
+| [Framework integrations](https://github.com/memora-company/memora-orbis/blob/main/docs/integrations.md) | plug Orbis into LangChain, CrewAI, AutoGen, Browser-Use or Stagehand |
+| [Sessions and authentication](https://github.com/memora-company/memora-orbis/blob/main/docs/sessions-and-auth.md) | log in once and reuse it, inject tokens, use the encrypted vault or import cookies |
+| [Network, proxies and robots.txt](https://github.com/memora-company/memora-orbis/blob/main/docs/network-and-proxies.md) | send traffic through a proxy or respect robots.txt |
+| [Stealth mode](https://github.com/memora-company/memora-orbis/blob/main/docs/stealth.md) | know what stealth changes and what it does not |
+| [CAPTCHAs, bot checks and rate limits](https://github.com/memora-company/memora-orbis/blob/main/docs/challenges.md) | handle challenge pages and cooldowns |
+| [Prompt injection firewall](https://github.com/memora-company/memora-orbis/blob/main/docs/prompt-injection-firewall.md) | write a policy, set domain rules, check the audit log |
+| [Security](https://github.com/memora-company/memora-orbis/blob/main/docs/security.md) | read the threat model and the hardening checklist |
+| [Production deployment](https://github.com/memora-company/memora-orbis/blob/main/docs/production-deployment.md) | run Orbis as a service |
+| [Best practices](https://github.com/memora-company/memora-orbis/blob/main/docs/best-practices.md) | keep agent loops reliable and token costs low |
+| [Use-case cookbook](https://github.com/memora-company/memora-orbis/blob/main/docs/use-cases.md) | copy a full recipe: research agent, RAG ingestion, price monitoring and more |
+| [Limitations and known issues](https://github.com/memora-company/memora-orbis/blob/main/docs/limitations.md) | check whether your site will work |
+| [Troubleshooting and FAQ](https://github.com/memora-company/memora-orbis/blob/main/docs/troubleshooting.md) | fix a common error |
+| [Upgrading](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md) | move between versions, including 0.4.0 to 0.5.0 |
+
+## Examples
+
+Projects you can run, in [`examples/`](https://github.com/memora-company/memora-orbis/tree/main/examples):
+
+- [`01-autonomous-agent`](https://github.com/memora-company/memora-orbis/tree/main/examples/01-autonomous-agent): snapshot, act, diff, fork and sessions with the TypeScript SDK
+- [`02-playwright-cdp`](https://github.com/memora-company/memora-orbis/tree/main/examples/02-playwright-cdp): an existing Playwright script connected over CDP
+- [`03-selenium-webdriver`](https://github.com/memora-company/memora-orbis/tree/main/examples/03-selenium-webdriver): Selenium in Python and TypeScript with no chromedriver
+- [`04-dynamic-dropdown-wizard`](https://github.com/memora-company/memora-orbis/tree/main/examples/04-dynamic-dropdown-wizard): dependent dropdowns (country, then state) with stable locators and diffs
+- [`05-browser-use-ai`](https://github.com/memora-company/memora-orbis/tree/main/examples/05-browser-use-ai): Browser-Use over CDP (experimental)
+- [`06-mcp-server`](https://github.com/memora-company/memora-orbis/tree/main/examples/06-mcp-server): MCP configs and a raw JSON-RPC client
+
+## Contributing
+
+Bug reports, doc fixes and examples are welcome. Start with the [contributing guide](https://github.com/memora-company/memora-orbis/blob/main/CONTRIBUTING.md) and the [code of conduct](https://github.com/memora-company/memora-orbis/blob/main/CODE_OF_CONDUCT.md). Use the [bug template](https://github.com/memora-company/memora-orbis/blob/main/.github/ISSUE_TEMPLATE/bug_report.md) or the [feature template](https://github.com/memora-company/memora-orbis/blob/main/.github/ISSUE_TEMPLATE/feature_request.md). Please report security problems privately, as described in [SECURITY.md](https://github.com/memora-company/memora-orbis/blob/main/SECURITY.md).
 
 ## About Memora
 
-**[Memora](https://memora.company/)** builds organizational memory and enterprise search across Slack, GitHub, Jira, Confluence, Linear, Notion, and Google Drive, answering engineering and product questions with links to the underlying sources. Learn more at [memora.company](https://memora.company/) or [orbis.memora.company](https://orbis.memora.company).
+[Memora](https://memora.company/) connects Slack, GitHub, Jira, Confluence, Linear, Notion, Google Drive and meeting transcripts into one memory your team can search, with citations.
+
+- [Organizational Memory](https://memora.company/solutions/organizational-memory) keeps the reasoning behind decisions as they are made.
+- [Enterprise Knowledge Search](https://memora.company/solutions/enterprise-knowledge-search) lets you ask one question across all your tools.
+- [AI Meeting Notes](https://memora.company/solutions/ai-meeting-notes) links meeting decisions and action items to the code and tickets they touch.
+- [Orbis](https://memora.company/orbis) is the browser in this package.
 
 ## License
 
-Orbis Commercial & Community Evaluation License v1.0 (see [LICENSE.md](https://github.com/memora-company/memora-orbis/blob/main/LICENSE.md)). Free for personal development, learning, testing, and evaluation; commercial production deployments require a license (`enterprise@memora.company`).
+Orbis Commercial & Community Evaluation License v1.0. See [LICENSE.md](https://github.com/memora-company/memora-orbis/blob/main/LICENSE.md). Personal development, learning, testing and evaluation are free. Commercial production use needs a license: `enterprise@memora.company`.
 
 © 2026 Memora ([memora.company](https://memora.company)). All rights reserved.

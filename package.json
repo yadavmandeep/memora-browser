@@ -2,7 +2,7 @@
   "name": "@memoracompany/memora-orbis",
   "version": "0.5.0",
   "description": "Orbis by Memora — The Web, Working for You. Agent-native, ultra-lightweight headless browser engine with CDP, W3C WebDriver, semantic AXTree distillation, and built-in stealth",
-  "homepage": "https://orbis.memora.company",
+  "homepage": "https://memora.company/orbis",
   "icon": "orbis-logo.svg",
   "type": "module",
   "main": "dist/index.js",
@@ -102,5 +102,8 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/memora-company/memora-orbis.git"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
