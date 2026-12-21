@@ -1,6 +1,6 @@
 # Orbis by Memora — Complete CLI Commands & Features Reference
 
-> **Applies to:** Orbis Engine v0.3.0 (`@memoracompany/memora-orbis` on npm, `memora-orbis` on PyPI)  
+> **Applies to:** Orbis Engine v0.5.0 (`@memoracompany/memora-orbis` on npm, `memora-orbis` on PyPI)  
 > **Target Audience:** AI Agent Developers, LLM Engineers, QA Automation Teams, and Scraping Architects.  
 > **Architecture Focus:** 100% Local-First Developer Experience (Zero cloud BaaS dependency required).
 
@@ -43,7 +43,7 @@
 Orbis by Memora is an **agentic browser engine** built from the ground up for autonomous AI workflows. Unlike traditional consumer browsers that prioritize rendering pixels for human vision, Orbis prioritizes **semantic token distillation**, **ultra-low memory footprint**, **deterministic locator execution**, and **local data privacy**.
 
 ### Core Performance Characteristics:
-- **11x Less RAM:** Operates comfortably in 20MB–80MB RAM per tab compared to Chromium's 350MB–1.2GB.
+- **11x Less RAM:** 107 MB with 10 tabs open vs 1,154 MB for headless Chrome (Windows 11 laptop, Node 22, October 2026).
 - **33–40% Fewer LLM Tokens:** Distills complex HTML DOM trees into clean Markdown + an interactive numbered Action Map (`[@1]`, `[@2]`, `[@3]`).
 - **Zero-Login Friction:** Directly imports cookies from local desktop browsers into AES-256-GCM encrypted vaults.
 - **Resilient Automation:** Recovers automatically from broken selectors using 4-tier DOM fallback algorithms.
@@ -62,7 +62,7 @@ The `@memoracompany/memora-orbis` package exposes three executable aliases:
 ```bash
 # Verify installation
 npx orbis --version
-# Output: 0.3.0
+# Output: 0.5.0
 ```
 
 ---
@@ -78,7 +78,7 @@ orbis
 # 2. Start CDP server on a custom port
 orbis --port 9333
 
-# 3. Start in ultra-low RAM Eco Mode (~20MB RAM, strips CSS, blocks media)
+# 3. Start in Eco Mode (low-memory flags, strips CSS, blocks media and images)
 orbis --eco --port 9222
 
 # 4. Bind to local Unix Domain Socket or Windows Named Pipe (Zero TCP port allocation)
@@ -258,7 +258,7 @@ orbis webdriver --port 9515 --max-sessions 8 --session-idle-timeout 300
 
 | Flag | Type | Description |
 | :--- | :--- | :--- |
-| `--eco` | boolean | **Ultra-Low RAM Preset (~20MB):** Enables `--low-memory`, `--block-media`, `--block-images`, and sets `--strip-mode invisible`. Recycles automatically after 30 actions. |
+| `--eco` | boolean | **Low-RAM Preset:** Enables `--low-memory`, `--block-media`, `--block-images`, and sets `--strip-mode invisible`. Recycles automatically after 30 actions. |
 | `--agent` | boolean | **Smart Agent Preset:** Enables low-memory V8 optimizations with adaptive native/Chrome engine selection. |
 | `--low-memory` | boolean | Caps V8 heap size to 256MB (`--js-flags="--max-old-space-size=256"`), disables background audio/video codecs, throttles timers, and drops unused GPU surfaces. |
 | `--block-media` | boolean | Intercepts and aborts video streams, audio elements, web font downloads (`.woff2`, `.ttf`), reducing memory consumption by up to 60%. |
@@ -400,7 +400,7 @@ Orbis exposes its MCP tools over stdio (the catalog below; `tools/list` is the a
 | | `memora_snapshot` | Snapshot the current page without navigating (stable `@ids`, iframes included) | `mode`, `interactiveOnly`, `maxDepth`, `selector`, `compact` |
 | | `memora_frames` | Iframes of the page (id, URL, name, parent, cross-origin) | `none` |
 | | `memora_engine` | Current engine and `--engine auto` per-domain choices; switch engines | `action` (`status`, `use`), `engine` |
-| | `memora_act` | click, dblclick, rightclick, type, fill, press, hover, focus, select, check, uncheck, scroll, upload, drag | `actionId`, `type`, `text`, `key`, `value`, `files`, `toActionId`, `modifiers`, `button`, `clickCount`, `direction`, `amount` |
+| | `memora_act` | click, dblclick, rightclick, type, fill, press, hover, focus, select, check, uncheck, scroll, upload, drag; replies with only what changed unless `snapshot: "full"` | `actionId`, `type`, `text`, `key`, `value`, `files`, `toActionId`, `modifiers`, `button`, `clickCount`, `direction`, `amount`, `snapshot` |
 | | `memora_navigate` | Back, forward or reload | `action` (`back`, `forward`, `reload`) |
 | | `memora_tabs` | List, open, switch or close tabs | `action` (`list`, `new`, `switch`, `close`), `id`, `url` |
 | | `memora_wait` | Wait for a selector, text, URL, load state, JS condition or time | `kind`, `value`, `state`, `timeoutMs` |
@@ -548,7 +548,7 @@ Modern web apps built with Next.js, React, Vue, or Nuxt often load HTML immediat
 
 ### Vision Annotator with Numbered Badges (`@v1`, `@v2`)
 
-For multimodal vision models (GPT-4o, Claude 3.5 Sonnet, Gemini 1.5 Pro):
+For multimodal (vision) models:
 - `screenshot({ withBoundingBoxes: true })` injects high-contrast neon badge overlays directly over every clickable and interactive element on the viewport.
 - Badges are numbered `@v1`, `@v2`, `@v3`...
 - Returns an exact visual bounding box map.
