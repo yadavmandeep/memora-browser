@@ -32,6 +32,7 @@ async function test(name: string, fn: () => void | Promise<void>) {
 }
 
 const PAGES: Record<string, string> = {
+  '/autosubmit': '<!doctype html><html><body><form action="/done"><label><input id="c" name="c" type="checkbox" onchange="this.form.requestSubmit()">Agree</label><input id="r" type="checkbox" onclick="return false"></form></body></html>',
   '/ids': `<!doctype html><html><body><main>${['Alpha', 'Bravo', 'Charlie'].map((n) => `<button onclick="hits.push('${n}')">${n}</button>`).join('')}</main><script>window.hits = [];</script></body></html>`,
   '/form': `<!doctype html><html><head><title>Form</title></head><body>
     <form id="f" method="post" action="/post"><input id="q" name="q" value="hello"><button id="send">Send</button></form></body></html>`,
@@ -196,7 +197,17 @@ try {
   try { await goneCase(goneNative, 'native'); } finally { await goneNative.close(); }
   if (findSystemChrome()) {
     const goneChrome = new ChromeEngine({});
-    try { await goneCase(goneChrome, 'chrome'); } finally { await goneChrome.close(); }
+    try {
+      await goneCase(goneChrome, 'chrome');
+      await test('chrome: checking a box that submits its form is not reported as a failure', async () => {
+        for (let i = 0; i < 5; i++) {
+          await goneChrome.goto(`${base}/autosubmit`);
+          await goneChrome.act('#c', 'check');
+        }
+        await goneChrome.goto(`${base}/autosubmit`);
+        await assert.rejects(() => goneChrome.act('#r', 'check'), /did not check it/);
+      });
+    } finally { await goneChrome.close(); }
   }
 
   console.log('\nUpdate notice');

@@ -1270,7 +1270,7 @@ export class ChromeEngine implements EngineAgentAPI {
 
       if (tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) {
         const shouldCheck = val === 'true' || val === '1' || val === 'yes' || val === 'checked';
-        await scope.setChecked(selector, shouldCheck);
+        await this.setChecked(scope.locator(selector).first(), shouldCheck);
       } else if (tag === 'select') {
         await scope.selectOption(selector, val);
       } else {
@@ -1593,6 +1593,20 @@ export class ChromeEngine implements EngineAgentAPI {
     }
   }
 
+  // Playwright's check() reads the box again after the click. When the click submits the form or opens another
+  // page, the box is gone by then and check() times out although the action worked.
+  private async setChecked(el: Locator, want: boolean, t: { timeout?: number } = {}): Promise<void> {
+    if (await el.isChecked(t) === want) return;
+    await el.click(t);
+    let now: boolean;
+    try {
+      now = await el.isChecked({ timeout: 500 });
+    } catch {
+      return; // the page or the element was replaced
+    }
+    if (now !== want) throw new Error(`Clicking the element did not ${want ? 'check' : 'uncheck'} it`);
+  }
+
   // One action on one element. Vision targets pass an ElementHandle, which has the same methods (except dragTo).
   private async runAction(page: Page, el: Locator, type: ActionType, text: string | undefined, opts: ActOptions, timeout?: number): Promise<void> {
     const t = timeout === undefined ? {} : { timeout };
@@ -1631,10 +1645,10 @@ export class ChromeEngine implements EngineAgentAPI {
         return;
       }
       case 'check':
-        await el.check(t);
+        await this.setChecked(el, true, t);
         return;
       case 'uncheck':
-        await el.uncheck(t);
+        await this.setChecked(el, false, t);
         return;
       case 'scroll':
         if (!opts.direction) {

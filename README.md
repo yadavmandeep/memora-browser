@@ -32,14 +32,15 @@ It does not draw pixels, so it starts fast and uses little memory. Playwright, P
 | Load: GitHub repository | 831 ms | **640 ms** | 718 ms |
 | Load: memora.company/orbis | **307 ms** | 412 ms | 404 ms |
 | Load: example.com | **80 ms** | 97 ms | 89 ms |
+| Cold start to first local page | **48 ms** | 529 ms | 752 ms |
 | 100 local pages, one tab | **353 ms** | 2,472 ms | 3,051 ms |
 | Memory, 10 tabs open | **144 MB** | 1,069 MB | 1,030 MB |
 
 Orbis 0.5.2 was faster on 5 of the 6 live sites. JavaScript was on and every page finished with 0 script errors. Orbis does not load images or draw the page, which Chrome and Edge do, so part of the difference is work it skips. "Load" is the page's load event. By default `goto()` also waits for requests the page starts afterwards, which takes 1.5 to 2 more seconds on MDN, GitHub and memora.company.
 
-One Windows 11 laptop, December 2026, median of 3 runs. Network times change from day to day.
+One Windows 11 laptop, December 2026, median of 3 runs. Network times change from day to day. Cold start is a single run: for Chrome and Edge it includes launching the browser, for Orbis it does not include starting Node.js or importing the package.
 
-**Full reports:** [live websites](https://github.com/memora-company/memora-orbis/blob/main/reports/real-world-benchmark.md) · [speed and memory](https://github.com/memora-company/memora-orbis/blob/main/reports/benchmark-comparison.md) · [743 test cases in 44 suites](https://github.com/memora-company/memora-orbis/blob/main/reports/latest-report.md) · [how to run them yourself](https://github.com/memora-company/memora-orbis/blob/main/docs/testing-and-benchmarks.md)
+**Full reports:** [live websites](https://github.com/memora-company/memora-orbis/blob/main/reports/real-world-benchmark.md) · [speed and memory](https://github.com/memora-company/memora-orbis/blob/main/reports/benchmark-comparison.md) · [747 test cases in 44 suites](https://github.com/memora-company/memora-orbis/blob/main/reports/latest-report.md) · [how to run them yourself](https://github.com/memora-company/memora-orbis/blob/main/docs/testing-and-benchmarks.md)
 
 ## See it first
 
