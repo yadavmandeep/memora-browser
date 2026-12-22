@@ -1030,6 +1030,15 @@ export class ChromeEngine implements EngineAgentAPI {
       this.actionInfo.clear();
     }
     this.actionsKey = refs.documentKey;
+    // An earlier id whose selector now leads to another element belongs to an element that is gone
+    const owners = new Map(snapshot.actions.map((a) => [`${a.frame ?? ''}\u0000${a.selector}`, a.actionId]));
+    for (const [id, info] of this.actionInfo) {
+      const owner = owners.get(`${info.frame ?? ''}\u0000${info.selector}`);
+      if (!owner || owner === id) continue;
+      this.actionSelectorMap.delete(id);
+      this.actionFrames.delete(id);
+      this.actionInfo.delete(id);
+    }
     for (const act of snapshot.actions) {
       this.actionSelectorMap.set(act.actionId, act.selector);
       this.actionInfo.set(act.actionId, act);

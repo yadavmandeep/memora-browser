@@ -200,7 +200,9 @@ await test('intent mandate shape, checks and JWS signing', async () => {
   const k = generateSigningKey();
   const jws = await new TestMandateSigner(k.privateKey, k.keyid).sign(m, 'ap2.mandates.IntentMandate');
   assert.deepEqual(verifyMandateJws(jws, k.publicKey)!.claims, m);
-  assert.equal(verifyMandateJws(jws.slice(0, -2) + 'AA', k.publicKey), null);
+  // Changes the first signature character for sure (about 1 in 16 Ed25519 signatures already end in "AA")
+  const sigAt = jws.lastIndexOf('.') + 1;
+  assert.equal(verifyMandateJws(jws.slice(0, sigAt) + (jws[sigAt] === 'A' ? 'B' : 'A') + jws.slice(sigAt + 1), k.publicKey), null);
 });
 
 await test('open payment mandate constraints gate the pay flow', async () => {

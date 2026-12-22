@@ -2,7 +2,7 @@
 ### *The Web, Working for You. Built for Autonomous Intelligence.*
 > **Product Portal:** [orbis.memora.company](https://orbis.memora.company) • **Company:** [memora.company](https://memora.company)  
 > **Core Engine:** Memora Browser Engine (MBE) (`memora-orbis`)  
-> *In our tests: 11x faster and 11x less memory than headless Chrome, 33–40% fewer tokens than raw HTML*
+> *In our tests: 7x faster and 7x less memory than headless Chrome, 46–52% fewer tokens than raw HTML*
 
 ---
 

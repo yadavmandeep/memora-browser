@@ -64,10 +64,10 @@ pip install memora-orbis
 Then start the server in a second terminal:
 
 ```bash
-npx -y @memoracompany/memora-orbis@0.5.2 --port 9222
+npx -y @memoracompany/memora-orbis@latest --port 9222
 ```
 
-Keep the two versions the same, for example `memora-orbis==0.5.2` with `@memoracompany/memora-orbis@0.5.2`.
+Keep the two on the same version. If you pin one, pin the other: `memora-orbis==<version>` with `@memoracompany/memora-orbis@<version>`.
 
 The server only listens on `127.0.0.1`. If you set `ORBIS_API_KEY` for the server, every request has to send that key. The Python client picks up `ORBIS_API_KEY` from its own environment, or you can pass `api_key=`.
 
@@ -106,10 +106,10 @@ On a login page, `snap.action_map_text` reads like this:
 
 ```text
 === INTERACTIVE ACTION MAP (4 elements) ===
-[@1] [input] "Work email" type="email" placeholder="Work email" (selector: input[name="email"])
-[@2] [input] "Password" type="password" placeholder="Password" (selector: input[name="password"])
-[@3] [button] "Sign in" type="submit" (selector: html:nth-of-type(1) > body:nth-of-type(1) > form:nth-of-type(1) > button:nth-of-type(1))
-[@4] [link] "Forgot password?" href="/forgot" (selector: html:nth-of-type(1) > body:nth-of-type(1) > a:nth-of-type(1))
+[@1] [input] "Work email" type="email" placeholder="Work email"
+[@2] [input] "Password" type="password" placeholder="Password"
+[@3] [button] "Sign in" type="submit"
+[@4] [link] "Forgot password?" href="/forgot"
 ```
 
 Hand that to your model, let it pick `@3`, and call `agent.act("@3")`.
@@ -183,7 +183,7 @@ Browser-Use connects to Orbis over CDP. Where you pass `cdp_url` depends on your
 Orbis 0.5 has 47 MCP tools: tabs, waits, downloads, PDF, the network log, accessibility checks and more. They are not Python methods, but you can still call them from Python. Start the A2A server:
 
 ```bash
-ORBIS_A2A_TOKEN=change-me npx -y @memoracompany/memora-orbis@0.5.2 a2a --port 8787
+ORBIS_A2A_TOKEN=change-me npx -y @memoracompany/memora-orbis@latest a2a --port 8787
 ```
 
 Then send it requests:
@@ -211,7 +211,7 @@ Each `contextId` is its own browser session. The full tool list is in the [MCP s
 The Python API did not change, so upgrading is one line:
 
 ```bash
-pip install --upgrade memora-orbis==0.5.2
+pip install --upgrade memora-orbis
 ```
 
 Upgrade the server to 0.5.2 at the same time. The news is on the server side.

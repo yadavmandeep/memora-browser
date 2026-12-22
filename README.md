@@ -51,10 +51,10 @@ That prints the page title, the action map and the Markdown. On a login page the
 
 ```text
 === INTERACTIVE ACTION MAP (4 elements) ===
-[@1] [input] "Work email" type="email" placeholder="Work email" (selector: input[name="email"])
-[@2] [input] "Password" type="password" placeholder="Password" (selector: input[name="password"])
-[@3] [button] "Sign in" type="submit" (selector: html:nth-of-type(1) > body:nth-of-type(1) > form:nth-of-type(1) > button:nth-of-type(1))
-[@4] [link] "Forgot password?" href="/forgot" (selector: html:nth-of-type(1) > body:nth-of-type(1) > a:nth-of-type(1))
+[@1] [input] "Work email" type="email" placeholder="Work email"
+[@2] [input] "Password" type="password" placeholder="Password"
+[@3] [button] "Sign in" type="submit"
+[@4] [link] "Forgot password?" href="/forgot"
 ```
 
 A model can read that in a few hundred tokens. It does not need to guess selectors or look at a screenshot. After an action, Orbis tells it what changed.
@@ -141,15 +141,15 @@ Stealth is on by default. Pass `--no-stealth` to turn it off.
 
 ### Upgrading
 
-Pin the new version and restart your MCP client:
+Use `@latest` and restart your MCP client:
 
 ```json
-"args": ["-y", "@memoracompany/memora-orbis@0.5.2", "--mcp"]
+"args": ["-y", "@memoracompany/memora-orbis@latest", "--mcp"]
 ```
 
 ```bash
-npm install @memoracompany/memora-orbis@0.5.2
-pip install --upgrade memora-orbis==0.5.2   # the Python API did not change
+npm install @memoracompany/memora-orbis@latest
+pip install --upgrade memora-orbis   # the Python API did not change
 ```
 
 From 0.5.0 or 0.5.1, changing the version is enough for most setups; [these are the engine changes](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md#upgrading-from-050-or-051-to-052).
@@ -166,9 +166,9 @@ From 0.4.0, seven things behave differently. The [upgrade guide](https://github.
 
 ## Tokens and features
 
-On four local test pages, the snapshot used 33 to 40% fewer tokens than the raw HTML (37% on average).
+On four local test pages, the snapshot used 46 to 52% fewer tokens than the raw HTML (50% on average).
 
-The token saving is not automatic on real sites. Every action line carries a CSS selector, so on pages full of links the snapshot can be bigger than the HTML. The Hacker News front page is about 35 KB of HTML and gives about 17,800 estimated tokens. Use `focusSelector`, `excludeSelectors` or a compact list built from `snapshot.actions`. [Best practices](https://github.com/memora-company/memora-orbis/blob/main/docs/best-practices.md) shows how.
+The saving depends on the page. The Hacker News front page gives about 5,700 estimated tokens against 8,000 for its HTML, and a long Wikipedia article 39,100 against 104,600. The action map prints the first 80 actions (`snapshot.actions` has all of them). To send less, use `focusSelector`, `excludeSelectors` or `maxActions`. [Best practices](https://github.com/memora-company/memora-orbis/blob/main/docs/best-practices.md) shows how.
 
 How Orbis compares on features:
 
@@ -275,7 +275,7 @@ Anywhere Orbis takes a target, you can use any of these:
 
 | Strategy | Example | Good for |
 | :--- | :--- | :--- |
-| Action ID | `@4` | Agent loops. IDs are positional, so take a fresh snapshot first |
+| Action ID | `@4` | Agent loops. An element keeps its ID until the page navigates |
 | Alias | `@email`, `@submit` | Short names matched against name, placeholder, text or selector |
 | Text | `text=Create Account` | Buttons and links (case-insensitive) |
 | Label | `label:Email Address` | Fields with a `<label>` or `aria-label` |
@@ -326,7 +326,7 @@ More: [Selenium and WebDriver](https://github.com/memora-company/memora-orbis/bl
 
 ## Use it from Python
 
-The Python client is its own package. It only uses the standard library and talks to an Orbis server over HTTP. Use the same version on both sides, for example `memora-orbis==0.5.2` with `@memoracompany/memora-orbis@0.5.2`.
+The Python client is its own package. It only uses the standard library and talks to an Orbis server over HTTP. Use the same version on both sides. If you pin one, pin the other: `memora-orbis==<version>` with `@memoracompany/memora-orbis@<version>`.
 
 ```bash
 pip install memora-orbis

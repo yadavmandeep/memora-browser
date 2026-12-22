@@ -10,6 +10,9 @@ export interface LocatorContext {
   getSemanticSnapshot?: () => SemanticPageSnapshot;
   // The snapshot the caller last saw (its action IDs are the ones an agent refers to)
   lastSnapshot?: () => SemanticPageSnapshot | null;
+  // The live element behind an action ID of this document: null when it is gone, undefined when no
+  // snapshot of this document has been taken yet
+  actionElement?: (actionId: string) => MemoraElement | null | undefined;
 }
 
 // Implicit ARIA roles of native elements (the subset agents ask for)
@@ -82,7 +85,12 @@ export class ActionIdStrategy implements LocatorStrategy {
   public resolve(selector: string, ctx: LocatorContext): MemoraElement | null {
     const trimmed = selector.trim();
 
-    // IDs refer to the snapshot the caller saw (focused / filtered snapshots number differently)
+    // An ID belongs to one element. When that element has left the page the action fails: looking the number
+    // or its old selector up again could act on a different element.
+    const live = ctx.actionElement?.(trimmed);
+    if (live !== undefined) return live;
+
+    // No snapshot of this document yet (a fork, or right after a navigation)
     const seen = ctx.lastSnapshot?.()?.actions.find(a => a.actionId === trimmed);
     if (seen) {
       try {

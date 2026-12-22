@@ -32,6 +32,8 @@ export class RefRegistry {
   private byNode = new WeakMap<object, string>();
   // Latest fingerprint of every id handed out in this scope
   private known = new Map<string, RefCandidate>();
+  // The live element behind every id (native engine; parsed copies have none worth keeping)
+  private nodes = new Map<string, WeakRef<object>>();
 
   public get currentScope(): unknown {
     return this.scope;
@@ -45,7 +47,18 @@ export class RefRegistry {
     this.next = 1;
     this.byNode = new WeakMap();
     this.known.clear();
+    this.nodes.clear();
     return true;
+  }
+
+  // The id was handed out for the current document
+  public has(id: string): boolean {
+    return this.known.has(id);
+  }
+
+  // The element an id was last given to; it may have left the page since
+  public nodeOf(id: string): object | undefined {
+    return this.nodes.get(id)?.deref();
   }
 
   public assign(candidates: RefCandidate[]): string[] {
@@ -77,7 +90,10 @@ export class RefRegistry {
     candidates.forEach((c, i) => { if (!ids[i]) take(i, `@${this.next++}`); });
     candidates.forEach((c, i) => {
       const id = ids[i]!;
-      if (c.node) this.byNode.set(c.node, id);
+      if (c.node) {
+        this.byNode.set(c.node, id);
+        this.nodes.set(id, new WeakRef(c.node));
+      }
       const { node: _n, ...fp } = c;
       this.known.set(id, fp);
     });

@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Fixed
 - Module scripts follow browser semantics: shared module state, import cycles, top-level `await`, `export *`, `import()` with computed paths (network only), `import.meta.resolve` and import map prefixes.
+- An action ID never acts on another element. When the element behind `@3` had left the page, `act('@3')` could click a different one and report success. It now returns `false` (an error in MCP). An element that moved, or that a framework re-rendered, keeps its ID.
 - The update notice appears only when a newer version exists. 0.5.1 could suggest "updating" to 0.5.0.
 - Page errors in `fetch().then(...)` chains, `requestAnimationFrame` and `requestIdleCallback` callbacks no longer end the host Node process; they go to the page console.
 - Microtasks run between classic scripts with `document.currentScript` still set.

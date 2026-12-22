@@ -1013,6 +1013,7 @@ export class MemoraPage {
       // Resolving must not move the diff() baseline
       getSemanticSnapshot: () => this.peekSemanticSnapshot(),
       lastSnapshot: () => (this.lastSnapshot && this.lastSnapshot.url === this.url ? this.lastSnapshot : null),
+      actionElement: (id) => this.actionElement(id),
     });
   }
 
@@ -1208,6 +1209,21 @@ export class MemoraPage {
     snap.frames = this.listFrames();
     this.lastSnapshot = snap;
     return snap;
+  }
+
+  // See LocatorContext.actionElement
+  private actionElement(id: string): MemoraElement | null | undefined {
+    if (this.refs.currentScope !== this.document) return undefined;
+    if (!this.refs.has(id)) return null;
+    const attached = (): MemoraElement | null => {
+      const el = this.refs.nodeOf(id) as MemoraElement | undefined;
+      return el && el.isConnected && el.ownerDocument === this.document ? el : null;
+    };
+    const el = attached();
+    if (el) return el;
+    // Re-rendered (a framework replaced the node): the registry hands the ID to the matching new element
+    extractFramedSnapshot(this.snapshotParts(), this.url, this.document.title, { filterHidden: false }, this.refs);
+    return attached();
   }
 
   // The documents a snapshot covers: this one, then its loaded iframes (depth first)

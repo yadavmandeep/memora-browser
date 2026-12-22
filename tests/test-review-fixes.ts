@@ -14,6 +14,7 @@ import { createRequestSigner, payIntentHeader, PAY_INTENT_HEADER } from '../src/
 import { generateSigningKey } from '../src/auth/keys.js';
 import { redactHeaders } from '../src/network/network-log.js';
 import { MCPServer } from '../src/mcp/server.js';
+import { MemoraPage } from '../src/engine/page.js';
 import { NativeEngineAdapter } from '../src/engine/native-adapter.js';
 import { ChromeEngine, findSystemChrome } from '../src/engine/chrome-engine.js';
 import { isNewerVersion } from '../src/cli/version-check.js';
@@ -31,6 +32,7 @@ async function test(name: string, fn: () => void | Promise<void>) {
 }
 
 const PAGES: Record<string, string> = {
+  '/ids': `<!doctype html><html><body><main>${['Alpha', 'Bravo', 'Charlie'].map((n) => `<button onclick="hits.push('${n}')">${n}</button>`).join('')}</main><script>window.hits = [];</script></body></html>`,
   '/form': `<!doctype html><html><head><title>Form</title></head><body>
     <form id="f" method="post" action="/post"><input id="q" name="q" value="hello"><button id="send">Send</button></form></body></html>`,
   '/keys': `<!doctype html><html><head><title>Keys</title></head><body>
@@ -148,6 +150,54 @@ try {
       await m.close();
     }
   });
+
+  console.log('\nAction IDs of elements that are gone');
+  await test('an @id never acts on another element', async () => {
+    const page = new MemoraPage();
+    const html = (attr: (n: string) => string) => `<main>${['A', 'B', 'C'].map((n) => `<button ${attr(n)} onclick="hits.push('${n}')">${n} button</button>`).join('')}</main><script>window.hits=[]</script>`;
+    for (const attr of [(n: string) => `id="${n}"`, () => '']) {
+      const load = () => { page.setContent(html(attr), 'https://ids.test/'); page.evaluate('hits.length = 0'); page.getSemanticSnapshot(); };
+      const hits = () => page.evaluate('hits.join()').result.value;
+      load();
+      page.evaluate('document.querySelector("button").remove()');
+      assert.equal(await page.click('@1'), false, 'removed, no new snapshot');
+      page.getSemanticSnapshot();
+      assert.equal(await page.click('@1'), false, 'removed, new snapshot');
+      assert.equal(hits(), '');
+      assert.equal(await page.click('@3'), true);
+      assert.equal(hits(), 'C');
+      // Moved by an element inserted before it
+      load();
+      page.evaluate('document.querySelector("main").insertAdjacentHTML("afterbegin", "<button>Banner</button>")');
+      assert.equal(await page.click('@2'), true);
+      assert.equal(hits(), 'B');
+      // Replaced by an identical node (framework re-render)
+      load();
+      page.evaluate('{ const m = document.querySelector("main"); m.innerHTML = m.innerHTML; }');
+      assert.equal(await page.click('@2'), true);
+      assert.equal(hits(), 'B');
+      assert.equal(await page.click('@99'), false, 'never shown');
+    }
+  });
+  const value = (r: any) => String(r?.result?.value ?? r?.value ?? r ?? '');
+  async function goneCase(engine: NativeEngineAdapter | ChromeEngine, label: string) {
+    await test(`${label}: an @id whose element was removed fails`, async () => {
+      await engine.goto(`${base}/ids`);
+      await engine.getSemanticSnapshot();
+      await engine.evaluate('document.querySelector("button").remove()');
+      await engine.getSemanticSnapshot();
+      await assert.rejects(() => engine.act('@1', 'click'));
+      assert.equal(value(await engine.evaluate('window.hits.join()')), '');
+      await engine.act('@2', 'click');
+      assert.equal(value(await engine.evaluate('window.hits.join()')), 'Bravo');
+    });
+  }
+  const goneNative = new NativeEngineAdapter();
+  try { await goneCase(goneNative, 'native'); } finally { await goneNative.close(); }
+  if (findSystemChrome()) {
+    const goneChrome = new ChromeEngine({});
+    try { await goneCase(goneChrome, 'chrome'); } finally { await goneChrome.close(); }
+  }
 
   console.log('\nUpdate notice');
   await test('only a higher version counts as an update', () => {

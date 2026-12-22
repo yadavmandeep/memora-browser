@@ -11,8 +11,8 @@
 1. [Architectural Overview](#1-architectural-overview)
 2. [CLI Commands Reference](#2-cli-commands-reference)
    - [`orbis` (Root Daemon & Engine)](#orbis-root-daemon--engine)
-   - [`orbis replay` (Agent Flight Recorder)](#orbis-replay-agent-flight-recorder)
-   - [`orbis import-cookies` (Zero-Login Cookie Importer)](#orbis-import-cookies-zero-login-cookie-importer)
+   - [`orbis replay` (Agent Flight Recorder)](#orbis-replay-tracefile-agent-flight-recorder)
+   - [`orbis import-cookies` (Zero-Login Cookie Importer)](#orbis-import-cookies-filepath-zero-login-cookie-importer)
    - [`orbis fetch` / `read` / `links` / `scrape`](#orbis-fetch--read--links--scrape)
    - [`orbis firewall`](#orbis-firewall-scan--verify--policy)
    - [`orbis daemon` + short commands (Session Daemon)](#orbis-daemon--open--snap--click--type--press--do-session-daemon)
@@ -43,8 +43,8 @@
 Orbis by Memora is an **agentic browser engine** built from the ground up for autonomous AI workflows. Unlike traditional consumer browsers that prioritize rendering pixels for human vision, Orbis prioritizes **semantic token distillation**, **ultra-low memory footprint**, **deterministic locator execution**, and **local data privacy**.
 
 ### Core Performance Characteristics:
-- **11x Less RAM:** 107 MB with 10 tabs open vs 1,154 MB for headless Chrome (Windows 11 laptop, Node 22, October 2026).
-- **33–40% Fewer LLM Tokens:** Distills complex HTML DOM trees into clean Markdown + an interactive numbered Action Map (`[@1]`, `[@2]`, `[@3]`).
+- **7x Less RAM:** 144 MB with 10 tabs open vs 1,069 MB for headless Chrome (0.5.2, Windows 11 laptop, Node 22, December 2026).
+- **46–52% Fewer LLM Tokens on the benchmark pages:** Distills complex HTML DOM trees into clean Markdown + an interactive numbered Action Map (`[@1]`, `[@2]`, `[@3]`).
 - **Zero-Login Friction:** Directly imports cookies from local desktop browsers into AES-256-GCM encrypted vaults.
 - **Resilient Automation:** Recovers automatically from broken selectors using 4-tier DOM fallback algorithms.
 - **Client-Side Privacy:** Masks credit cards, API keys, passwords, emails, and SSNs before sending snapshots to LLM context windows.

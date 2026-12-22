@@ -193,11 +193,14 @@ export class NativeEngineAdapter implements EngineAgentAPI {
   private locate(target: string): { page: MemoraPage; selector: string } {
     if (target.startsWith('@')) {
       const act = this.actions.get(target);
-      if (act) {
-        const page = act.frame ? this.page.frameById(act.frame) : this.page;
-        if (page && page.querySelector(act.selector)) return { page, selector: act.selector };
+      if (act?.frame) {
+        const page = this.page.frameById(act.frame);
+        const el = page?.querySelector(act.selector);
+        const seen = this.page.refs.nodeOf(target) as MemoraElement | undefined;
+        // While the element is still in the frame, its selector must still lead to it
+        if (page && el && (!seen?.isConnected || seen === el)) return { page, selector: act.selector };
         // An id from an iframe must not fall back to the top document, where its selector means something else
-        if (act.frame) throw new Error(`${target} was in a frame that has changed or closed: take a new snapshot`);
+        throw new Error(`${target} was in a frame that has changed or closed: take a new snapshot`);
       }
       return { page: this.page, selector: target };
     }
@@ -427,9 +430,12 @@ export class NativeEngineAdapter implements EngineAgentAPI {
     return nativePdf(this.page, opts);
   }
 
+  private elementAt({ page, selector }: { page: MemoraPage; selector: string }): MemoraElement | null {
+    return (selector.startsWith('@') ? null : page.querySelector(selector)) ?? page.resolveElement(selector);
+  }
+
   private resolveTarget(target: string) {
-    const loc = this.locate(target);
-    return loc.page.querySelector(loc.selector) ?? loc.page.resolveElement(loc.selector);
+    return this.elementAt(this.locate(target));
   }
 
   private async runFailureHook(target: string, type: 'click' | 'type', text: string | undefined, error: string): Promise<FlightRetry | undefined> {
@@ -498,7 +504,7 @@ export class NativeEngineAdapter implements EngineAgentAPI {
     try {
       const loc = this.locate(target);
       page = loc.page;
-      el = loc.selector.startsWith('@') ? null : (page.querySelector(loc.selector) ?? page.resolveElement(loc.selector));
+      el = this.elementAt(loc);
     } catch {
       return null;
     }
