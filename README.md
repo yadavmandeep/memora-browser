@@ -6,7 +6,7 @@ It does not draw pixels, so it starts fast and uses little memory. Playwright, P
 
 [![npm version](https://img.shields.io/npm/v/@memoracompany/memora-orbis.svg?color=blue)](https://www.npmjs.com/package/@memoracompany/memora-orbis)
 [![PyPI](https://img.shields.io/pypi/v/memora-orbis.svg?color=brightgreen)](https://pypi.org/project/memora-orbis/)
-[![Changelog](https://img.shields.io/badge/changelog-v0.5.0-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/changelog-v0.5.2-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
 [![MCP](https://img.shields.io/badge/MCP-47%20tools-teal.svg)](#use-it-from-an-mcp-client)
 [![License](https://img.shields.io/badge/license-Commercial%20%26%20Community%20Evaluation-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/LICENSE.md)
 
@@ -21,6 +21,25 @@ It does not draw pixels, so it starts fast and uses little memory. Playwright, P
 <p align="center">
   <img src="https://orbis.memora.company/orbis-hero.png" alt="Orbis by Memora: a URL goes in, Markdown and a numbered action map come out" width="100%" />
 </p>
+
+## Benchmarks
+
+| | Orbis | Chrome | Edge |
+| :--- | ---: | ---: | ---: |
+| Load: MDN article | **232 ms** | 250 ms | 252 ms |
+| Load: Wikipedia article | **616 ms** | 794 ms | 892 ms |
+| Load: Hacker News | **1,125 ms** | 1,373 ms | 1,272 ms |
+| Load: GitHub repository | 831 ms | **640 ms** | 718 ms |
+| Load: memora.company/orbis | **307 ms** | 412 ms | 404 ms |
+| Load: example.com | **80 ms** | 97 ms | 89 ms |
+| 100 local pages, one tab | **353 ms** | 2,472 ms | 3,051 ms |
+| Memory, 10 tabs open | **144 MB** | 1,069 MB | 1,030 MB |
+
+Orbis 0.5.2 was faster on 5 of the 6 live sites. JavaScript was on and every page finished with 0 script errors. Orbis does not load images or draw the page, which Chrome and Edge do, so part of the difference is work it skips. "Load" is the page's load event. By default `goto()` also waits for requests the page starts afterwards, which takes 1.5 to 2 more seconds on MDN, GitHub and memora.company.
+
+One Windows 11 laptop, December 2026, median of 3 runs. Network times change from day to day.
+
+**Full reports:** [live websites](https://github.com/memora-company/memora-orbis/blob/main/reports/real-world-benchmark.md) · [speed and memory](https://github.com/memora-company/memora-orbis/blob/main/reports/benchmark-comparison.md) · [743 test cases in 44 suites](https://github.com/memora-company/memora-orbis/blob/main/reports/latest-report.md) · [how to run them yourself](https://github.com/memora-company/memora-orbis/blob/main/docs/testing-and-benchmarks.md)
 
 ## See it first
 
@@ -42,10 +61,11 @@ A model can read that in a few hundred tokens. It does not need to guess selecto
 
 ## Contents
 
+- [Benchmarks](#benchmarks)
 - [Install](#install)
 - [Quick start](#quick-start)
-- [What's new in 0.5.0](#whats-new-in-050)
-- [Speed and memory](#speed-and-memory)
+- [What's new in 0.5](#whats-new-in-05)
+- [Tokens and features](#tokens-and-features)
 - [Use it from an MCP client](#use-it-from-an-mcp-client)
 - [Use it from TypeScript](#use-it-from-typescript)
 - [Locators](#locators)
@@ -99,9 +119,16 @@ orbis --port 9222
 
 Stealth is on by default. Pass `--no-stealth` to turn it off.
 
-## What's new in 0.5.0
+## What's new in 0.5
 
-The short version: the MCP server grew from 23 tools to 47, and Orbis can now be used from the shell and by other agents. The full list is in the [changelog](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md).
+**0.5.2** loads real pages faster and closer to how a browser does. Tools, commands and the Python API did not change.
+
+- HTTPS requests to a site share one HTTP/2 connection, and each ES module is downloaded and run once per page.
+- Every page has its own prototypes. A script on one page can no longer change another page or your application.
+- Frameworks find more of what they need: custom elements, `attachShadow` and slots, `<template>` content, `TreeWalker`, streams.
+- `page.goto(url, { waitUntil: 'commit' })` returns server-rendered HTML without running scripts.
+
+**0.5.0**, the short version: the MCP server grew from 23 tools to 47, and Orbis can now be used from the shell and by other agents. The full list is in the [changelog](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md).
 
 - 24 new MCP tools. You get `press`, `hover`, `select`, `check`, `scroll`, `upload` and `drag`, plus tabs, back and forward, waits, dialogs, iframes, device emulation, downloads, PDF, the network log and HAR export. There is also an action cache that replays a task without the model, accessibility checks, Web Vitals, visual comparison and cookie-banner cleanup.
 - Smaller replies. `memora_browse { "mode": "delta" }`, `memora_snapshot` and `orbis snap --delta` return only what changed. An element keeps its `@id` while it stays on the page.
@@ -112,20 +139,22 @@ The short version: the MCP server grew from 23 tools to 47, and Orbis can now be
 - Your own Chrome. Use `--cdp-url`, `--chrome-profile` or `--headed`. With `--engine auto` (the default) pages load in the built-in engine first and move to Chrome per domain only when they need it.
 - Login help. `memora_vault_fill` reads from an encrypted file, `env:`, 1Password or Bitwarden. There is also TOTP, an OTP inbox, passkeys (Chrome), Web Bot Auth request signing and WebMCP.
 
-### Upgrading from 0.4.0
+### Upgrading
 
 Pin the new version and restart your MCP client:
 
 ```json
-"args": ["-y", "@memoracompany/memora-orbis@0.5.0", "--mcp"]
+"args": ["-y", "@memoracompany/memora-orbis@0.5.2", "--mcp"]
 ```
 
 ```bash
-npm install @memoracompany/memora-orbis@0.5.0
-pip install --upgrade memora-orbis==0.5.0   # the Python API did not change
+npm install @memoracompany/memora-orbis@0.5.2
+pip install --upgrade memora-orbis==0.5.2   # the Python API did not change
 ```
 
-Seven things behave differently. The [upgrade guide](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md#upgrading-from-040-to-050) explains each one.
+From 0.5.0 or 0.5.1, changing the version is enough for most setups; [these are the engine changes](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md#upgrading-from-050-or-051-to-052).
+
+From 0.4.0, seven things behave differently. The [upgrade guide](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md#upgrading-from-040-to-050) explains each one.
 
 1. `--engine auto` starts with the built-in engine. 0.4.0 used Chrome whenever it was installed. Pass `--engine chrome` to keep the old behaviour.
 2. `memora_browse` returns the whole page. 0.4.0 stopped at 4,000 characters and 80 actions. Use `maxActions`, `interactiveOnly`, `selector` or `mode: "delta"` to keep replies small.
@@ -135,17 +164,9 @@ Seven things behave differently. The [upgrade guide](https://github.com/memora-c
 6. `OrbisAgent.newTab(url)` goes through the firewall's `navigate` check.
 7. `--mask-pii` now works, and uses `[PII:TYPE:N]` placeholders.
 
-## Speed and memory
+## Tokens and features
 
-We measured this on one Windows 11 laptop with Node 22 in October 2026, median of three runs, against Playwright's headless Chrome shell. Your pages will give different numbers, so measure before you size anything.
-
-| Measurement | Headless Chrome | Orbis |
-| :--- | :--- | :--- |
-| Load 200 local test pages one after another | 3.4 s | 0.31 s |
-| Memory with 10 tabs open | 1,154 MB | 107 MB |
-| Tokens compared with raw HTML (4 test pages) | baseline | 33 to 40% fewer, 37% on average |
-| Parse a page and build the action map and Markdown | n/a | about 4 ms per test page |
-| `page.fork()` on a page with 400 interactive elements | n/a | 4.9 ms median |
+On four local test pages, the snapshot used 33 to 40% fewer tokens than the raw HTML (37% on average).
 
 The token saving is not automatic on real sites. Every action line carries a CSS selector, so on pages full of links the snapshot can be bigger than the HTML. The Hacker News front page is about 35 KB of HTML and gives about 17,800 estimated tokens. Use `focusSelector`, `excludeSelectors` or a compact list built from `snapshot.actions`. [Best practices](https://github.com/memora-company/memora-orbis/blob/main/docs/best-practices.md) shows how.
 
@@ -305,7 +326,7 @@ More: [Selenium and WebDriver](https://github.com/memora-company/memora-orbis/bl
 
 ## Use it from Python
 
-The Python client is its own package. It only uses the standard library and talks to an Orbis server over HTTP. Use the same version on both sides, for example `memora-orbis==0.5.0` with `@memoracompany/memora-orbis@0.5.0`.
+The Python client is its own package. It only uses the standard library and talks to an Orbis server over HTTP. Use the same version on both sides, for example `memora-orbis==0.5.2` with `@memoracompany/memora-orbis@0.5.2`.
 
 ```bash
 pip install memora-orbis
@@ -498,7 +519,7 @@ Orbis servers are meant for trusted networks. Read [Security](https://github.com
 
 ## What Orbis does not do
 
-Orbis does not lay out or paint the page, and it has no shadow DOM. Page scripts do not get `Worker`, `crypto`, `indexedDB`, `customElements` or `EventSource`. It works well on server-rendered pages and pages with a moderate amount of JavaScript. Heavy client-side apps may not work; use `--engine chrome` for those.
+Orbis does not lay out or paint the page, and it has no shadow DOM. Page scripts do not get `Worker`, `indexedDB` or `EventSource`. It works well on server-rendered pages and pages with a moderate amount of JavaScript. Heavy client-side apps may not work; use `--engine chrome` for those.
 
 Chrome or Edge is not needed to run Orbis. It is only used when:
 
@@ -539,7 +560,7 @@ Everything here is covered in more depth in the guides. Read them on [memora.com
 | [Use-case cookbook](https://github.com/memora-company/memora-orbis/blob/main/docs/use-cases.md) | copy a full recipe: research agent, RAG ingestion, price monitoring and more |
 | [Limitations and known issues](https://github.com/memora-company/memora-orbis/blob/main/docs/limitations.md) | check whether your site will work |
 | [Troubleshooting and FAQ](https://github.com/memora-company/memora-orbis/blob/main/docs/troubleshooting.md) | fix a common error |
-| [Upgrading](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md) | move between versions, including 0.4.0 to 0.5.0 |
+| [Upgrading](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md) | move between versions, including 0.4.0 to 0.5.0 and 0.5.x to 0.5.2 |
 
 ## Examples
 

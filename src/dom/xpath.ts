@@ -1,4 +1,4 @@
-import { MemoraNode, MemoraElement, MemoraTextNode, MemoraCommentNode } from './node.js';
+import { MemoraNode, MemoraElement, MemoraTextNode, MemoraCommentNode, isElement, isText } from './node.js';
 
 // Compact XPath 1.0 evaluator covering what test suites actually write:
 // location paths with all common axes, predicates, positions, unions, and the
@@ -190,7 +190,7 @@ class Parser {
 
 function isAttr(n: XNode): n is Attr { return (n as Attr).attr === true; }
 function isRealElement(n: MemoraNode): n is MemoraElement {
-  return n instanceof MemoraElement && !n.localName.startsWith('#');
+  return isElement(n) && !n.localName.startsWith('#');
 }
 
 function stringValue(n: XNode): string {
@@ -217,7 +217,7 @@ function toBool(v: Value): boolean {
 }
 
 function children(n: XNode): MemoraNode[] {
-  return isAttr(n) ? [] : n.childNodes;
+  return isAttr(n) ? [] : n._kids;
 }
 function parentOf(n: XNode): MemoraNode | null {
   return isAttr(n) ? n.owner : n.parentNode;
@@ -243,7 +243,7 @@ function axisNodes(n: XNode, axis: string): XNode[] {
     case 'following-sibling':
     case 'preceding-sibling': {
       if (isAttr(n) || !n.parentNode) return [];
-      const sibs = n.parentNode.childNodes;
+      const sibs = n.parentNode._kids;
       const idx = sibs.indexOf(n);
       return axis === 'following-sibling' ? sibs.slice(idx + 1) : sibs.slice(0, idx).reverse();
     }
@@ -251,7 +251,7 @@ function axisNodes(n: XNode, axis: string): XNode[] {
       const out: MemoraNode[] = [];
       let cur: XNode | null = n;
       while (cur && !isAttr(cur) && cur.parentNode) {
-        const sibs: MemoraNode[] = cur.parentNode.childNodes;
+        const sibs: MemoraNode[] = cur.parentNode._kids;
         for (const s of sibs.slice(sibs.indexOf(cur) + 1)) { out.push(s); descendants(s, out); }
         cur = cur.parentNode;
       }
@@ -261,7 +261,7 @@ function axisNodes(n: XNode, axis: string): XNode[] {
       const out: MemoraNode[] = [];
       let cur: XNode | null = n;
       while (cur && !isAttr(cur) && cur.parentNode) {
-        const sibs: MemoraNode[] = cur.parentNode.childNodes;
+        const sibs: MemoraNode[] = cur.parentNode._kids;
         for (const s of sibs.slice(0, sibs.indexOf(cur)).reverse()) {
           const sub: MemoraNode[] = []; descendants(s, sub);
           out.push(...sub.reverse(), s);
@@ -271,7 +271,7 @@ function axisNodes(n: XNode, axis: string): XNode[] {
       return out;
     }
     case 'attribute': {
-      if (isAttr(n) || !(n instanceof MemoraElement)) return [];
+      if (isAttr(n) || !(isElement(n))) return [];
       return Array.from(n.attributeMap.entries()).map(([name, value]) => ({ attr: true as const, name, value, owner: n }));
     }
     default:
@@ -288,7 +288,7 @@ function matchesTest(n: XNode, test: Test, axis: string): boolean {
   switch (test.kind) {
     case 'node': return true;
     case 'any': return isRealElement(n);
-    case 'text': return n instanceof MemoraTextNode;
+    case 'text': return isText(n);
     case 'comment': return n instanceof MemoraCommentNode;
     case 'name': return isRealElement(n) && n.localName === test.name;
   }
@@ -306,7 +306,7 @@ class Evaluator {
     if (!this.order) {
       this.order = new Map();
       let i = 0;
-      const walk = (n: MemoraNode) => { this.order!.set(n, i++); n.childNodes.forEach(walk); };
+      const walk = (n: MemoraNode) => { this.order!.set(n, i++); n._kids.forEach(walk); };
       walk(this.root);
     }
     const key = (n: XNode) => isAttr(n) ? (this.order!.get(n.owner) ?? 0) + 0.5 : (this.order!.get(n) ?? 0);

@@ -6,7 +6,7 @@ This package lets you drive Orbis from Python. It is small, it has no dependenci
 
 [![PyPI](https://img.shields.io/pypi/v/memora-orbis.svg?color=brightgreen)](https://pypi.org/project/memora-orbis/)
 [![npm version](https://img.shields.io/npm/v/@memoracompany/memora-orbis.svg?color=blue)](https://www.npmjs.com/package/@memoracompany/memora-orbis)
-[![Changelog](https://img.shields.io/badge/changelog-v0.5.0-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/changelog-v0.5.2-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
 
 - Website: [memora.company/orbis](https://memora.company/orbis)
 - Documentation: [memora.company/orbis/docs](https://memora.company/orbis/docs)
@@ -15,6 +15,25 @@ This package lets you drive Orbis from Python. It is small, it has no dependenci
 - Changelog: [CHANGELOG.md](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
 - Upgrading: [docs/upgrading.md](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md)
 - The server on npm: [@memoracompany/memora-orbis](https://www.npmjs.com/package/@memoracompany/memora-orbis)
+
+## Benchmarks
+
+| | Orbis | Chrome | Edge |
+| :--- | ---: | ---: | ---: |
+| Load: MDN article | **232 ms** | 250 ms | 252 ms |
+| Load: Wikipedia article | **616 ms** | 794 ms | 892 ms |
+| Load: Hacker News | **1,125 ms** | 1,373 ms | 1,272 ms |
+| Load: GitHub repository | 831 ms | **640 ms** | 718 ms |
+| Load: memora.company/orbis | **307 ms** | 412 ms | 404 ms |
+| Load: example.com | **80 ms** | 97 ms | 89 ms |
+| 100 local pages, one tab | **353 ms** | 2,472 ms | 3,051 ms |
+| Memory, 10 tabs open | **144 MB** | 1,069 MB | 1,030 MB |
+
+The numbers are for the Orbis server that this package talks to. Orbis 0.5.2 was faster on 5 of the 6 live sites. JavaScript was on and every page finished with 0 script errors. Orbis does not load images or draw the page, which Chrome and Edge do, so part of the difference is work it skips. "Load" is the page's load event. By default `goto()` also waits for requests the page starts afterwards, which takes 1.5 to 2 more seconds on MDN, GitHub and memora.company.
+
+One Windows 11 laptop, December 2026, median of 3 runs. Network times change from day to day.
+
+**Full reports:** [live websites](https://github.com/memora-company/memora-orbis/blob/main/reports/real-world-benchmark.md) · [speed and memory](https://github.com/memora-company/memora-orbis/blob/main/reports/benchmark-comparison.md) · [743 test cases in 44 suites](https://github.com/memora-company/memora-orbis/blob/main/reports/latest-report.md) · [how to run them yourself](https://github.com/memora-company/memora-orbis/blob/main/docs/testing-and-benchmarks.md)
 
 ## Contents
 
@@ -26,7 +45,7 @@ This package lets you drive Orbis from Python. It is small, it has no dependenci
 - [Errors](#errors)
 - [Browser-Use and LangChain](#browser-use-and-langchain)
 - [The other 47 tools](#the-other-47-tools)
-- [What's new in 0.5.0](#whats-new-in-050)
+- [What's new in 0.5](#whats-new-in-05)
 - [Running it in production](#running-it-in-production)
 - [More documentation](#more-documentation)
 - [License](#license)
@@ -45,10 +64,10 @@ pip install memora-orbis
 Then start the server in a second terminal:
 
 ```bash
-npx -y @memoracompany/memora-orbis@0.5.0 --port 9222
+npx -y @memoracompany/memora-orbis@0.5.2 --port 9222
 ```
 
-Keep the two versions the same, for example `memora-orbis==0.5.0` with `@memoracompany/memora-orbis@0.5.0`.
+Keep the two versions the same, for example `memora-orbis==0.5.2` with `@memoracompany/memora-orbis@0.5.2`.
 
 The server only listens on `127.0.0.1`. If you set `ORBIS_API_KEY` for the server, every request has to send that key. The Python client picks up `ORBIS_API_KEY` from its own environment, or you can pass `api_key=`.
 
@@ -161,10 +180,10 @@ Browser-Use connects to Orbis over CDP. Where you pass `cdp_url` depends on your
 
 ## The other 47 tools
 
-Orbis 0.5.0 has 47 MCP tools: tabs, waits, downloads, PDF, the network log, accessibility checks and more. They are not Python methods, but you can still call them from Python. Start the A2A server:
+Orbis 0.5 has 47 MCP tools: tabs, waits, downloads, PDF, the network log, accessibility checks and more. They are not Python methods, but you can still call them from Python. Start the A2A server:
 
 ```bash
-ORBIS_A2A_TOKEN=change-me npx -y @memoracompany/memora-orbis@0.5.0 a2a --port 8787
+ORBIS_A2A_TOKEN=change-me npx -y @memoracompany/memora-orbis@0.5.2 a2a --port 8787
 ```
 
 Then send it requests:
@@ -187,22 +206,29 @@ text, ctx = a2a("tabs", {"action": "list"}, ctx)   # same browser session
 
 Each `contextId` is its own browser session. The full tool list is in the [MCP server guide](https://github.com/memora-company/memora-orbis/blob/main/docs/mcp.md#tool-reference).
 
-## What's new in 0.5.0
+## What's new in 0.5
 
 The Python API did not change, so upgrading is one line:
 
 ```bash
-pip install --upgrade memora-orbis==0.5.0
+pip install --upgrade memora-orbis==0.5.2
 ```
 
-Upgrade the server to 0.5.0 at the same time. Most of the news is on the server side:
+Upgrade the server to 0.5.2 at the same time. The news is on the server side.
+
+0.5.2:
+
+- Pages load over HTTP/2 when the site supports it, and each ES module runs once per page.
+- Every page has its own prototypes, so a script on one page can no longer change another page.
+
+0.5.0:
 
 - 47 MCP tools, up from 23. You can reach all of them from Python through A2A, as shown above.
 - A session daemon (`orbis open`, `snap`, `click`, `type`, `press`, `do`) that keeps one browser open between shell commands.
 - PDF, DOCX, PPTX, XLSX, CSV/TSV, JSON, XML/RSS and ZIP URLs come back as Markdown.
 - With the firewall on, Orbis asks before text read on one site is typed or sent to another.
 
-Server changes that may affect you are listed in the [upgrade guide](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md#upgrading-from-040-to-050). Everything else is in the [changelog](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md).
+Server changes that may affect you are listed in the [upgrade guide](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md). Everything else is in the [changelog](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md).
 
 ## Running it in production
 

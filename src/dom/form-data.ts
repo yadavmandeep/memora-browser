@@ -1,9 +1,9 @@
-import { MemoraDocument, MemoraElement } from './node.js';
+import { MemoraDocument, MemoraElement, getAttr, hasAttr } from './node.js';
 
 // Successful controls per the HTML form submission algorithm (file inputs yield File entries)
 export function collectFormData(form: MemoraElement, doc: MemoraDocument, submitter?: MemoraElement): Array<[string, string | File]> {
   const entries: Array<[string, string | File]> = [];
-  const formId = form.getAttribute('id');
+  const formId = getAttr(form, 'id');
   const controls = form.querySelectorAll('input, select, textarea, button');
   if (formId) {
     for (const el of doc.querySelectorAll(`[form="${formId.replace(/"/g, '\\"')}"]`)) {
@@ -12,12 +12,12 @@ export function collectFormData(form: MemoraElement, doc: MemoraDocument, submit
   }
 
   for (const el of controls) {
-    const name = el.getAttribute('name');
-    if (!name || el.hasAttribute('disabled')) continue;
-    const type = (el.getAttribute('type') || '').toLowerCase();
+    const name = getAttr(el, 'name');
+    if (!name || hasAttr(el, 'disabled')) continue;
+    const type = (getAttr(el, 'type') || '').toLowerCase();
 
     if (el.localName === 'button' || (el.localName === 'input' && ['submit', 'image', 'reset', 'button'].includes(type))) {
-      if (el === submitter && type !== 'reset' && type !== 'button') entries.push([name, el.getAttribute('value') || '']);
+      if (el === submitter && type !== 'reset' && type !== 'button') entries.push([name, getAttr(el, 'value') || '']);
       continue;
     }
     if (el.localName === 'input') {
@@ -29,17 +29,17 @@ export function collectFormData(form: MemoraElement, doc: MemoraDocument, submit
         continue;
       }
       if (type === 'checkbox' || type === 'radio') {
-        if (el.hasAttribute('checked')) entries.push([name, el.getAttribute('value') ?? 'on']);
+        if (hasAttr(el, 'checked')) entries.push([name, getAttr(el, 'value') ?? 'on']);
         continue;
       }
       entries.push([name, el.value]);
     } else if (el.localName === 'select') {
       const options = el.querySelectorAll('option');
-      const selected = options.filter(o => o.hasAttribute('selected'));
-      const picked = selected.length ? selected : (el.hasAttribute('multiple') ? [] : options.slice(0, 1));
-      for (const o of picked) entries.push([name, o.getAttribute('value') ?? o.textContent.trim()]);
+      const selected = options.filter(o => hasAttr(o, 'selected'));
+      const picked = selected.length ? selected : (hasAttr(el, 'multiple') ? [] : options.slice(0, 1));
+      for (const o of picked) entries.push([name, getAttr(o, 'value') ?? o.textContent.trim()]);
     } else if (el.localName === 'textarea') {
-      entries.push([name, el.hasAttribute('value') ? el.value : el.textContent]);
+      entries.push([name, hasAttr(el, 'value') ? el.value : el.textContent]);
     }
   }
   return entries;

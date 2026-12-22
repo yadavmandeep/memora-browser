@@ -3,7 +3,7 @@
 // of a fixed average glyph width and line height, inline-style px sizes, display:none and flex rows are
 // honoured. Scripts get believable geometry (scrollHeight, offsetTop, getBoundingClientRect,
 // IntersectionObserver), which is what infinite scroll and lazy loading check.
-import { MemoraDocument, MemoraElement, MemoraNode, MemoraTextNode, domVersion, setGeometryProvider } from './node.js';
+import { MemoraDocument, MemoraElement, MemoraNode, MemoraTextNode, domVersion, setGeometryProvider, getAttr, hasAttr, isElement, isText } from './node.js';
 
 export interface Box { x: number; y: number; width: number; height: number }
 export interface DocumentLayout {
@@ -27,7 +27,7 @@ const FONT: Record<string, number> = { h1: 32, h2: 24, h3: 19, h4: 16, h5: 13, h
 const MARGIN: Record<string, number> = { p: 16, ul: 16, ol: 16, dl: 16, blockquote: 16, pre: 16, figure: 16, h1: 21, h2: 20, h3: 19, h4: 21, h5: 22, h6: 25, hr: 8, fieldset: 8 };
 
 function inlineStyle(el: MemoraElement): Record<string, string> {
-  const css = el.getAttribute('style');
+  const css = getAttr(el, 'style');
   const out: Record<string, string> = {};
   if (!css) return out;
   for (const decl of css.split(';')) {
@@ -51,10 +51,10 @@ function px(v: string | undefined, base: number): number | null {
 
 function displayOf(el: MemoraElement, st: Record<string, string>): string {
   if (st.display) return st.display.toLowerCase();
-  if (el.hasAttribute('hidden')) return 'none';
+  if (hasAttr(el, 'hidden')) return 'none';
   const tag = el.localName;
   if (HIDDEN_TAGS.has(tag)) return 'none';
-  if (tag === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return 'none';
+  if (tag === 'input' && (getAttr(el, 'type') || '').toLowerCase() === 'hidden') return 'none';
   if (INLINE_TAGS.has(tag)) return 'inline';
   if (tag in REPLACED) return 'inline-block';
   if (tag === 'tr') return 'table-row';
@@ -83,7 +83,7 @@ function computeLayout(doc: MemoraDocument, viewport: { width: number; height: n
   interface Run { chars: number; extraW: number; lineH: number; inlines: Array<{ el: MemoraElement; start: number; len: number; w?: number; h?: number }> }
   const zeroBox = (el: MemoraElement, x: number, y: number) => {
     boxes.set(el, { x, y, width: 0, height: 0 });
-    for (const c of el.childNodes) if (c instanceof MemoraElement) zeroBox(c, x, y);
+    for (const c of el._kids) if (isElement(c)) zeroBox(c, x, y);
   };
 
   // Lays out el's children as a block container at (x, y) with the given width; returns content height
@@ -114,19 +114,19 @@ function computeLayout(doc: MemoraDocument, viewport: { width: number; height: n
         const old = boxes.get(i.el);
         boxes.set(i.el, { x: bx, y: by, width: bw, height: bh });
         // Children of an inline box share its line(s)
-        if (!old || old.height === 0) for (const c of i.el.childNodes) if (c instanceof MemoraElement && !boxes.has(c)) boxes.set(c, { x: bx, y: by, width: bw, height: bh });
+        if (!old || old.height === 0) for (const c of i.el._kids) if (isElement(c) && !boxes.has(c)) boxes.set(c, { x: bx, y: by, width: bw, height: bh });
       }
       cursor += h;
       prevMargin = 0;
       run = null;
     };
     const addInline = (node: MemoraNode, r: Run, d: number) => {
-      if (node instanceof MemoraTextNode) {
+      if (isText(node)) {
         const t = node.data.replace(/\s+/g, ' ');
         if (t.trim() || r.chars) r.chars += t.length;
         return;
       }
-      if (!(node instanceof MemoraElement)) return;
+      if (!(isElement(node))) return;
       const cst = inlineStyle(node);
       const cdisp = displayOf(node, cst);
       if (cdisp === 'none') { zeroBox(node, x, cursor); return; }
@@ -143,18 +143,18 @@ function computeLayout(doc: MemoraDocument, viewport: { width: number; height: n
         return;
       }
       const before = r.chars + Math.ceil(r.extraW / CHAR_W);
-      for (const c of node.childNodes) addInline(c, r, d + 1);
+      for (const c of node._kids) addInline(c, r, d + 1);
       r.inlines.push({ el: node, start, len: Math.max(1, r.chars + Math.ceil(r.extraW / CHAR_W) - before) });
     };
 
-    for (const child of el.childNodes) {
-      if (child instanceof MemoraTextNode) {
+    for (const child of el._kids) {
+      if (isText(child)) {
         if (!child.data.trim() && !run) continue;
         run ??= { chars: 0, extraW: 0, lineH, inlines: [] };
         addInline(child, run, depth);
         continue;
       }
-      if (!(child instanceof MemoraElement)) continue;
+      if (!(isElement(child))) continue;
       const cst = inlineStyle(child);
       const cdisp = displayOf(child, cst);
       if (cdisp === 'none') { zeroBox(child, x, cursor); continue; }
@@ -198,8 +198,8 @@ function computeLayout(doc: MemoraDocument, viewport: { width: number; height: n
   // Table rows: cells side by side with equal widths, the row as tall as its tallest cell
   const layoutRows = (el: MemoraElement, x: number, y: number, width: number, depth: number): number => {
     let cursor = y;
-    for (const child of el.childNodes) {
-      if (!(child instanceof MemoraElement)) continue;
+    for (const child of el._kids) {
+      if (!(isElement(child))) continue;
       const cst = inlineStyle(child);
       if (displayOf(child, cst) === 'none') { zeroBox(child, x, cursor); continue; }
       if (child.localName === 'tr' || displayOf(child, cst) === 'table-row') {
@@ -218,8 +218,8 @@ function computeLayout(doc: MemoraDocument, viewport: { width: number; height: n
 
   // Children side by side (flex row / table row); widths from inline styles, else shared equally
   const layoutFlexRow = (el: MemoraElement, x: number, y: number, width: number, depth: number, pad = 0): number => {
-    const kids = el.childNodes.filter((c): c is MemoraElement => c instanceof MemoraElement && displayOf(c, inlineStyle(c)) !== 'none');
-    for (const c of el.childNodes) if (c instanceof MemoraElement && !kids.includes(c)) zeroBox(c, x, y);
+    const kids = el._kids.filter((c): c is MemoraElement => isElement(c) && displayOf(c, inlineStyle(c)) !== 'none');
+    for (const c of el._kids) if (isElement(c) && !kids.includes(c)) zeroBox(c, x, y);
     if (!kids.length) {
       // a row with only text
       const text = el.textContent.replace(/\s+/g, ' ').trim();
@@ -243,8 +243,8 @@ function computeLayout(doc: MemoraDocument, viewport: { width: number; height: n
   const rootSt = inlineStyle(root);
   boxes.set(root, { x: 0, y: 0, width: viewport.width, height: 0 });
   let cursor = 0;
-  for (const child of root.childNodes) {
-    if (!(child instanceof MemoraElement)) continue;
+  for (const child of root._kids) {
+    if (!(isElement(child))) continue;
     const cst = inlineStyle(child);
     if (displayOf(child, cst) === 'none') { zeroBox(child, 0, 0); continue; }
     // body has an 8px margin in every browser's UA style sheet
@@ -261,7 +261,7 @@ function computeLayout(doc: MemoraDocument, viewport: { width: number; height: n
 const MAX_DEPTH = 512;
 
 function numAttr(el: MemoraElement, name: string): number | null {
-  const v = el.getAttribute(name);
+  const v = getAttr(el, name);
   if (v === null) return null;
   const n = parseFloat(v);
   return Number.isFinite(n) && /^\s*[\d.]+\s*(px)?\s*$/.test(v) ? n : null;

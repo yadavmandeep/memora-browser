@@ -1,4 +1,4 @@
-import { MemoraElement } from '../dom/node.js';
+import { MemoraElement, getAttr, hasAttr } from '../dom/node.js';
 import type { MemoraPage } from '../engine/page.js';
 import { elementsFromPoint, isFocusable, setTextValue } from './dom-compat.js';
 
@@ -114,7 +114,7 @@ export function activeEditable(page: MemoraPage): MemoraElement | null {
   const el: any = (page.document as any).activeElement;
   if (!el || el.nodeType !== 1) return null;
   // Buttons, checkboxes, radios, file pickers... are focusable inputs, but nothing is typed into them
-  if (el.localName === 'input') return NON_TEXT_INPUT.test(el.getAttribute('type') || '') ? null : el;
+  if (el.localName === 'input') return NON_TEXT_INPUT.test(getAttr(el, 'type') || '') ? null : el;
   if (el.localName === 'textarea' || el.isContentEditable) return el;
   return null;
 }
@@ -122,7 +122,7 @@ export function activeEditable(page: MemoraPage): MemoraElement | null {
 const NON_TEXT_INPUT = /^(checkbox|radio|button|submit|reset|image|file|hidden|range|color)$/i;
 
 export function currentText(el: MemoraElement): string {
-  if (el.localName === 'textarea' && !el.hasAttribute('value')) return el.textContent;
+  if (el.localName === 'textarea' && !hasAttr(el, 'value')) return el.textContent;
   if (el.localName !== 'input' && el.localName !== 'textarea') return el.textContent;
   return el.value;
 }
@@ -155,11 +155,11 @@ export async function implicitSubmit(page: MemoraPage, input: MemoraElement): Pr
   const form = page.formOwner(input);
   if (!form) return;
   const submitter = form.querySelectorAll('button, input').find(b => {
-    const t = (b.getAttribute('type') || '').toLowerCase();
+    const t = (getAttr(b, 'type') || '').toLowerCase();
     return (b.localName === 'button' && (t === '' || t === 'submit')) || (b.localName === 'input' && (t === 'submit' || t === 'image'));
   });
   if (submitter) {
-    if (!submitter.hasAttribute('disabled')) await page.activate(submitter);
+    if (!hasAttr(submitter, 'disabled')) await page.activate(submitter);
     return;
   }
   await page.submitForm(form);

@@ -1,4 +1,5 @@
 import { Agent, undiciFull, type Dispatcher } from './undici.js';
+import { HttpsDispatcher } from './https-dispatcher.js';
 import { NetworkOptions } from '../types/index.js';
 import { RobotsStore } from './robots.js';
 import { ChallengeCooldown, DEFAULT_CHALLENGE_COOLDOWN_SEC } from '../challenge/cooldown.js';
@@ -114,7 +115,8 @@ export function createProxyDispatcher(proxy: string, options: NetworkOptions): D
 
 // Picks a direct or proxied dispatcher per request URL, caching one agent per proxy URL
 export class DispatcherPool {
-  private direct: Dispatcher;
+  private directHttp: Dispatcher;
+  private directHttps: HttpsDispatcher;
   private proxied: Map<string, Dispatcher> = new Map();
   private noProxy: string[];
   // Session-wide robots.txt cache, present when --obey-robots is on
@@ -127,7 +129,10 @@ export class DispatcherPool {
   constructor(private options: NetworkOptions) {
     this.cooldown = new ChallengeCooldown(options.challengeCooldownSec ?? DEFAULT_CHALLENGE_COOLDOWN_SEC);
     if (options.domainPolicy) this.domains = new DomainGuard(options.domainPolicy);
-    this.direct = new Agent({ connect: options.insecureTls ? { rejectUnauthorized: false } : undefined });
+    const connect = options.insecureTls ? { rejectUnauthorized: false } : undefined;
+    // HTTP/1.1 on parallel sockets: http:// sites and WebSocket handshakes
+    this.directHttp = new Agent({ keepAliveTimeout: 30_000, connect });
+    this.directHttps = new HttpsDispatcher(options.insecureTls);
     this.noProxy = resolveNoProxy(options);
     if (options.proxy) validateProxyUrl(options.proxy);
     if (options.obeyRobots) {
@@ -139,10 +144,12 @@ export class DispatcherPool {
     }
   }
 
-  public forUrl(targetUrl: string): Dispatcher {
+  // `webSocket`: the handshake is an HTTP/1.1 upgrade, so it never goes over an HTTP/2 connection
+  public forUrl(targetUrl: string, webSocket = false): Dispatcher {
     const proxy = resolveProxyFor(targetUrl, this.options);
     if (!proxy || shouldBypassProxy(targetUrl, this.noProxy)) {
-      return this.direct;
+      // fetch() only needs dispatch()
+      return /^https:/i.test(targetUrl) && !webSocket ? this.directHttps as unknown as Dispatcher : this.directHttp;
     }
     let agent = this.proxied.get(proxy);
     if (!agent) {
@@ -153,7 +160,7 @@ export class DispatcherPool {
   }
 
   public async close(): Promise<void> {
-    const all = [this.direct, ...this.proxied.values()];
+    const all = [this.directHttp, this.directHttps, ...this.proxied.values()];
     this.proxied.clear();
     await Promise.allSettled(all.map(d => d.close()));
   }

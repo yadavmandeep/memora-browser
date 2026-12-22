@@ -1,4 +1,4 @@
-import { MemoraDocument, MemoraElement, MemoraNode } from './node.js';
+import { MemoraDocument, MemoraElement, MemoraNode, getAttr, isElement } from './node.js';
 import { evaluateXPath } from './xpath.js';
 import { SemanticPageSnapshot } from '../types/index.js';
 
@@ -38,25 +38,25 @@ const IMPLICIT_ROLES: Record<string, string> = {
 
 // Accessible name, simplified: aria-label, aria-labelledby, <label>, alt/title/placeholder/value, text
 export function accessibleName(el: MemoraElement, doc: MemoraDocument): string {
-  const aria = el.getAttribute('aria-label');
+  const aria = getAttr(el, 'aria-label');
   if (aria) return aria.trim();
-  const labelledby = el.getAttribute('aria-labelledby');
+  const labelledby = getAttr(el, 'aria-labelledby');
   if (labelledby) {
     const t = labelledby.split(/\s+/).map((id) => doc.getElementById?.(id)?.textContent || '').join(' ').trim();
     if (t) return t;
   }
-  const id = el.getAttribute('id');
+  const id = getAttr(el, 'id');
   if (id) {
     for (const lbl of doc.querySelectorAll('label')) {
-      if (lbl.getAttribute('for') === id) return lbl.textContent.trim();
+      if (getAttr(lbl, 'for') === id) return lbl.textContent.trim();
     }
   }
   let p: MemoraNode | null = el.parentNode;
-  while (p && p instanceof MemoraElement) {
+  while (p && isElement(p)) {
     if (p.localName.toLowerCase() === 'label') return p.textContent.trim();
     p = p.parentNode;
   }
-  return (el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('placeholder') || el.getAttribute('value') || el.textContent || '').trim();
+  return (getAttr(el, 'alt') || getAttr(el, 'title') || getAttr(el, 'placeholder') || getAttr(el, 'value') || el.textContent || '').trim();
 }
 
 /**
@@ -96,9 +96,9 @@ export class ActionIdStrategy implements LocatorStrategy {
 
     // Fast-path: Check direct stamped __actionId on DOM nodes
     const findByActionId = (node: MemoraNode): MemoraElement | null => {
-      if (node instanceof MemoraElement) {
+      if (isElement(node)) {
         if ((node as any).__actionId === trimmed) return node;
-        for (const child of node.childNodes) {
+        for (const child of node._kids) {
           const found = findByActionId(child);
           if (found) return found;
         }
@@ -223,24 +223,24 @@ export class TextLocatorStrategy implements LocatorStrategy {
 
     const allElements: MemoraElement[] = [];
     const collect = (node: MemoraNode) => {
-      if (node instanceof MemoraElement) {
+      if (isElement(node)) {
         allElements.push(node);
-        for (const c of node.childNodes) collect(c);
+        for (const c of node._kids) collect(c);
       }
     };
     collect(ctx.document);
 
     // 1. Prioritize interactive elements (button, a, input, select)
     const interactive = allElements.filter(
-      e => ['button', 'a', 'input', 'select'].includes(e.localName.toLowerCase()) || e.getAttribute('role') === 'button'
+      e => ['button', 'a', 'input', 'select'].includes(e.localName.toLowerCase()) || getAttr(e, 'role') === 'button'
     );
     const interMatch = interactive.find(
-      e => (e.textContent || e.getAttribute('value') || '').trim().toLowerCase() === textQuery
+      e => (e.textContent || getAttr(e, 'value') || '').trim().toLowerCase() === textQuery
     );
     if (interMatch) return interMatch;
 
     const interSub = interactive.find(
-      e => (e.textContent || e.getAttribute('value') || '').toLowerCase().includes(textQuery)
+      e => (e.textContent || getAttr(e, 'value') || '').toLowerCase().includes(textQuery)
     );
     if (interSub) return interSub;
 
@@ -272,7 +272,7 @@ export class LabelLocatorStrategy implements LocatorStrategy {
     const labels = ctx.document.querySelectorAll('label');
     for (const lbl of labels) {
       if (lbl.textContent.trim().toLowerCase().includes(labelQuery)) {
-        const forId = lbl.getAttribute('for');
+        const forId = getAttr(lbl, 'for');
         if (forId) {
           try {
             const input = ctx.document.querySelector(`#${forId.replace(/"/g, '\\"')}`);
@@ -286,7 +286,7 @@ export class LabelLocatorStrategy implements LocatorStrategy {
 
     // B. Match aria-label (case-insensitive, like the <label> text above) or aria-labelledby
     for (const el of ctx.document.querySelectorAll('[aria-label]')) {
-      if ((el.getAttribute('aria-label') || '').toLowerCase().includes(labelQuery)) return el;
+      if ((getAttr(el, 'aria-label') || '').toLowerCase().includes(labelQuery)) return el;
     }
     for (const el of ctx.document.querySelectorAll('[aria-labelledby]')) {
       if (accessibleName(el, ctx.document).toLowerCase().includes(labelQuery)) return el;
@@ -375,7 +375,7 @@ export class RoleLocatorStrategy implements LocatorStrategy {
       const implicit = IMPLICIT_ROLES[role];
       const candidates = ctx.document.querySelectorAll(implicit ? `[role="${role}"], ${implicit}` : `[role="${role}"]`)
         // An explicit different role overrides the implicit one
-        .filter((c) => !c.getAttribute('role') || c.getAttribute('role')!.toLowerCase() === role);
+        .filter((c) => !getAttr(c, 'role') || getAttr(c, 'role')!.toLowerCase() === role);
       if (!wantedName) {
         return candidates.length > 0 ? candidates[0] : null;
       }

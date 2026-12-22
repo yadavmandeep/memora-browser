@@ -1,4 +1,4 @@
-import { MemoraDocument, MemoraElement } from '../dom/node.js';
+import { MemoraDocument, MemoraElement, getAttr } from '../dom/node.js';
 
 export interface DynamicExtractionSchema {
   // Field name -> description or expected type (e.g., { "rating": "number between 1-5", "reviews": "list of review texts" })
@@ -44,7 +44,7 @@ export function extractWithSchema(
   // 1. Ingest all JSON-LD without filtering types (supports Product, Place, JobPosting, Recipe, Event, etc.)
   const scripts = typeof doc.querySelectorAll === 'function' ? doc.querySelectorAll('script') : [];
   for (const s of scripts) {
-    const type = typeof s.getAttribute === 'function' ? s.getAttribute('type') : s.type;
+    const type = typeof s.getAttribute === 'function' ? getAttr(s, 'type') : s.type;
     if (type === 'application/ld+json') {
       const raw = (s.textContent || '').trim();
       if (!raw) continue;

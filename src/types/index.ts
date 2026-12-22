@@ -8,7 +8,7 @@ export interface NodeAttribute {
 }
 
 // Standard DOM numeric node types: ELEMENT_NODE, TEXT_NODE, COMMENT_NODE, DOCUMENT_NODE
-export type NodeType = 1 | 3 | 8 | 9;
+export type NodeType = 1 | 3 | 8 | 9 | 11;
 
 export interface BoundingRect {
   x: number;

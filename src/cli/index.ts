@@ -12,6 +12,7 @@ import { PromptFirewall, type ConfirmHandler } from '../firewall/firewall.js';
 import { CAPABILITIES, Capability, FirewallPolicyInput, isPreset, loadPolicyFile, resolvePolicy } from '../firewall/policy.js';
 import { verifyAuditLog } from '../firewall/audit.js';
 import { ORBIS_VERSION } from '../version.js';
+import { isNewerVersion } from './version-check.js';
 import { buildQAModule } from '../qa/module.js';
 import { buildDeclutterModule } from '../declutter/module.js';
 import { addAgentBrowserOptions, parseAgentBrowserOptions, type AgentBrowserOptions } from './agent-options.js';
@@ -206,7 +207,7 @@ async function checkOrbisVersion(): Promise<void> {
       const data: any = await res.json().catch(() => null);
       if (data?.deprecated) {
         console.warn(`\n⚠️  [ORBIS ADVISORY] ${data.message || 'This version is deprecated. Please upgrade to the latest release.'}\n`);
-      } else if (data?.latest && data.latest !== ORBIS_VERSION) {
+      } else if (isNewerVersion(data?.latest, ORBIS_VERSION)) {
         // stderr: stdout carries the MCP JSON-RPC stream
         console.error(`\n✨ [UPDATE AVAILABLE] Orbis v${data.latest} is available! (Current: v${ORBIS_VERSION}). Run: npm i -g @memoracompany/memora-orbis\n`);
       }

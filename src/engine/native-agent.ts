@@ -1,3 +1,4 @@
+import { getAttr, hasAttr } from '../dom/node.js';
 // Waits, downloads and PDF output for NativeEngineAdapter (EngineAgentAPI on the native engine)
 import path from 'node:path';
 import type { MemoraElement } from '../dom/node.js';
@@ -205,22 +206,22 @@ function requestForTarget(page: MemoraPage, el: MemoraElement): DownloadRequest 
     for (let cur: MemoraElement | null = el; cur && cur.nodeType === 1; cur = cur.parentNode) if (test(cur)) return cur;
     return null;
   };
-  const link = closest(e => (e.localName === 'a' || e.localName === 'area') && e.hasAttribute('href'));
+  const link = closest(e => (e.localName === 'a' || e.localName === 'area') && hasAttr(e, 'href'));
   if (link) {
-    const href = link.getAttribute('href')!;
+    const href = getAttr(link, 'href')!;
     if (/^javascript:/i.test(href.trim())) throw new Error('The link runs JavaScript instead of pointing at a file; click it with act() instead');
-    const dl = link.getAttribute('download');
+    const dl = getAttr(link, 'download');
     return { url: new URL(href, page.url).toString(), suggested: dl ? dl : null };
   }
   // Only what a click would submit: a submit button (or the form itself). A text field, select or plain
   // button inside a form submits nothing when clicked, so it must not post the form here either.
-  const type = (el.getAttribute('type') || '').toLowerCase();
+  const type = (getAttr(el, 'type') || '').toLowerCase();
   const isSubmitter = (el.localName === 'button' && (!type || type === 'submit')) || (el.localName === 'input' && (type === 'submit' || type === 'image'));
   const form = el.localName === 'form' ? el : isSubmitter ? page.formOwner(el) : null;
   if (form) {
     const submitter = el.localName === 'form' ? undefined : el;
-    const method = (submitter?.getAttribute('formmethod') || form.getAttribute('method') || 'get').toUpperCase();
-    const action = new URL(submitter?.getAttribute('formaction') || form.getAttribute('action') || page.url, page.url);
+    const method = (submitter?.getAttribute('formmethod') || getAttr(form, 'method') || 'get').toUpperCase();
+    const action = new URL(submitter?.getAttribute('formaction') || getAttr(form, 'action') || page.url, page.url);
     const params = new URLSearchParams();
     for (const [name, value] of collectFormData(form, page.document, submitter)) params.append(name, typeof value === 'string' ? value : value.name);
     if (method === 'POST') {
@@ -231,7 +232,7 @@ function requestForTarget(page: MemoraPage, el: MemoraElement): DownloadRequest 
     action.search = params.toString();
     return { url: action.toString() };
   }
-  const src = el.getAttribute('src') || el.getAttribute('data');
+  const src = getAttr(el, 'src') || getAttr(el, 'data');
   if (src) return { url: new URL(src, page.url).toString() };
   throw new Error('The element is not a link, a form control, or an element with a src: nothing to download');
 }

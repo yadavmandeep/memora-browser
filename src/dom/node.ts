@@ -30,49 +30,146 @@ export function setGeometryProvider(fn: (el: MemoraElement) => BoundingRect): vo
 export function domVersion(): number { return mutationVersion; }
 export function bumpDomVersion(): void { mutationVersion++; }
 
+// Custom element callbacks (custom-elements.ts); null until a page defines an element
+export interface ElementReactions {
+  created(el: MemoraElement): void;
+  inserted(node: MemoraNode): void;
+  removed(node: MemoraNode, parent: MemoraNode): void;
+  attribute(el: MemoraElement, name: string, old: string | null, value: string | null): void;
+}
+let reactions: ElementReactions | null = null;
+export function setElementReactions(r: ElementReactions): void { reactions = r; }
+
+// ---- Page realms (runtime/realm.ts)
+// Every page has its own prototypes for DOM nodes and Web API objects, so a page patching one changes neither other
+// pages nor the engine. They carry REALM, which leads from an object to its page. Documents parsed outside a page have
+// no realm; their nodes use MemoraElement.prototype and so on.
+export const REALM = Symbol('orbis.realm');
+export interface ObjectRealm {
+  // Creates an engine object with this page's prototype. (Changing prototypes afterwards is slow in V8: it stops
+  // sharing hidden classes after a few hundred changes, and then every property access misses its cache)
+  build<T>(Class: new (...args: any[]) => T, args: any[]): T;
+  // Node list as the page sees it
+  list<T>(items: T[]): T[];
+  // Any other object handed to page code
+  adopt<T>(value: T): T;
+  // Moves a subtree without a realm here (nodes the embedding application created itself)
+  place(root: MemoraNode): void;
+}
+// `new Class(...args)` in the realm of `owner`
+export function make<T, A extends any[]>(owner: { readonly [REALM]?: ObjectRealm }, Class: new (...args: A) => T, ...args: A): T {
+  const realm = owner[REALM];
+  return realm ? realm.build(Class, args) : new Class(...args);
+}
+
+// ---- Tree and attribute primitives. DOM members use these, never `this.setAttribute()` or `this.appendChild()`: those
+// may be page patches, which a browser's own members do not call either (a hook could recurse without end)
+export function insertNode<T extends MemoraNode>(parent: MemoraNode, child: T, ref: MemoraNode | null = null): T {
+  const before = ref && ref.parentNode === (parent as any) ? ref : null;
+  // Inserting a fragment inserts its children and leaves it empty
+  if (child.nodeType === 11) {
+    for (const node of [...child._kids]) insertNode(parent, node, before);
+    return child;
+  }
+  if ((child as MemoraNode) === before) return child;
+  if (child.parentNode) removeNode(child.parentNode, child);
+  child.parentNode = parent as any;
+  // looked up after the removal: moving a node within its parent shifts the positions
+  if (before) parent._kids.splice(parent._kids.indexOf(before), 0, child);
+  else parent._kids.push(child);
+  if (!child[REALM]) parent[REALM]?.place(child);
+  mutationVersion++;
+  reactions?.inserted(child);
+  return child;
+}
+
+export function removeNode<T extends MemoraNode>(parent: MemoraNode | null, child: T): T {
+  const idx = parent ? parent._kids.indexOf(child) : -1;
+  if (idx !== -1) {
+    parent!._kids.splice(idx, 1);
+    child.parentNode = null;
+    mutationVersion++;
+    reactions?.removed(child, parent!);
+  }
+  return child;
+}
+
+export function getAttr(el: MemoraElement, name: string): string | null {
+  return el._attrs?.get(name.toLowerCase()) ?? null;
+}
+
+export function hasAttr(el: MemoraElement, name: string): boolean {
+  return el._attrs?.has(name.toLowerCase()) ?? false;
+}
+
+export function setAttr(el: MemoraElement, name: string, value: string): void {
+  const key = name.toLowerCase();
+  const old = reactions && getAttr(el, key);
+  (el._attrs ??= new Map()).set(key, String(value));
+  mutationVersion++;
+  reactions?.attribute(el, key, old, String(value));
+}
+
+export function removeAttr(el: MemoraElement, name: string): void {
+  const key = name.toLowerCase();
+  const old = reactions && getAttr(el, key);
+  if (!el._attrs?.delete(key)) return;
+  mutationVersion++;
+  reactions?.attribute(el, key, old, null);
+}
+
+// For nodes of a tree: cheaper than instanceof, in code that visits every node
+export function isElement(node: MemoraNode | null | undefined): node is MemoraElement {
+  return !!node && node.nodeType !== 3 && node.nodeType !== 8;
+}
+// Elements only: documents and fragments share the MemoraElement class but are not tags
+export function isTag(node: MemoraNode): node is MemoraElement {
+  return node.nodeType === 1;
+}
+export function isText(node: MemoraNode | null | undefined): node is MemoraTextNode {
+  return !!node && node.nodeType === 3;
+}
+export function textOf(node: MemoraNode): string {
+  if (!isElement(node)) return (node as MemoraTextNode).data;
+  let text = '';
+  const kids = node._kids;
+  for (let i = 0; i < kids.length; i++) text += textOf(kids[i]);
+  return text;
+}
+
+// instanceof on the Memora classes asks what the object is, not which prototypes it has: nodes of a page have the
+// page's own
+const isNode = (o: any): o is MemoraNode => typeof o === 'object' && o !== null && MemoraNode.isNode(o);
+
 export abstract class MemoraNode {
+  readonly #node = true;
+  static isNode(o: object): boolean { return #node in o; }
+  static [Symbol.hasInstance](o: any): boolean { return isNode(o); }
+  declare readonly [REALM]?: ObjectRealm;
   public abstract nodeType: NodeType;
   public parentNode: MemoraElement | null = null;
-  public childNodes: MemoraNode[] = [];
+  // Children, for engine code: a plain array, which V8 handles much faster than a page's NodeList
+  public _kids: MemoraNode[] = [];
+
+  // The same children for pages. The first read turns the array into the page's live NodeList, which then stays
+  public get childNodes(): MemoraNode[] {
+    const realm = this[REALM];
+    return realm ? (this._kids = realm.list(this._kids)) : this._kids;
+  }
 
   public abstract get textContent(): string;
   public abstract set textContent(val: string);
 
   public appendChild<T extends MemoraNode>(child: T): T {
-    if (child.parentNode) {
-      child.parentNode.removeChild(child);
-    }
-    child.parentNode = this as any;
-    this.childNodes.push(child);
-    mutationVersion++;
-    return child;
+    return insertNode(this, child);
   }
 
   public removeChild<T extends MemoraNode>(child: T): T {
-    const idx = this.childNodes.indexOf(child);
-    if (idx !== -1) {
-      this.childNodes.splice(idx, 1);
-      child.parentNode = null;
-      mutationVersion++;
-    }
-    return child;
+    return removeNode(this, child);
   }
 
   public insertBefore<T extends MemoraNode>(newChild: T, refChild: MemoraNode | null): T {
-    if (!refChild) {
-      return this.appendChild(newChild);
-    }
-    const idx = this.childNodes.indexOf(refChild);
-    if (idx === -1) {
-      return this.appendChild(newChild);
-    }
-    if (newChild.parentNode) {
-      newChild.parentNode.removeChild(newChild);
-    }
-    newChild.parentNode = this as any;
-    this.childNodes.splice(idx, 0, newChild);
-    mutationVersion++;
-    return newChild;
+    return insertNode(this, newChild, refChild);
   }
 
   // ---- Standard DOM traversal surface (what real-world scripts and Playwright expect)
@@ -95,6 +192,10 @@ export abstract class MemoraNode {
     return this.nodeType === 3 || this.nodeType === 8 ? this.textContent : null;
   }
 
+  public set nodeValue(val: string | null) {
+    if (this.nodeType === 3 || this.nodeType === 8) this.textContent = val === null ? '' : String(val);
+  }
+
   public get parentElement(): MemoraElement | null {
     return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
   }
@@ -104,39 +205,47 @@ export abstract class MemoraNode {
   public _creatorDocument?: MemoraDocument;
 
   public get ownerDocument(): MemoraDocument | null {
-    let cur: MemoraNode = this;
-    while (cur.parentNode) cur = cur.parentNode;
+    const cur = this.composedRoot();
     if (this instanceof MemoraDocument) return null;
     return cur instanceof MemoraDocument ? cur : (this._creatorDocument ?? null);
   }
 
   public get isConnected(): boolean {
-    let cur: MemoraNode = this;
-    while (cur.parentNode) cur = cur.parentNode;
-    return cur instanceof MemoraDocument;
+    return this.composedRoot() instanceof MemoraDocument;
   }
 
-  public getRootNode(): MemoraNode {
+  // Topmost ancestor, going from a shadow root on to its host
+  private composedRoot(): MemoraNode {
+    let cur: MemoraNode = this;
+    for (;;) {
+      const up: MemoraNode | null = cur.parentNode ?? (cur instanceof MemoraShadowRoot ? cur.host : null);
+      if (!up) return cur;
+      cur = up;
+    }
+  }
+
+  public getRootNode(options?: { composed?: boolean }): MemoraNode {
+    if (options?.composed) return this.composedRoot();
     let cur: MemoraNode = this;
     while (cur.parentNode) cur = cur.parentNode;
     return cur;
   }
 
   public get firstChild(): MemoraNode | null {
-    return this.childNodes[0] ?? null;
+    return this._kids[0] ?? null;
   }
 
   public get lastChild(): MemoraNode | null {
-    return this.childNodes[this.childNodes.length - 1] ?? null;
+    return this._kids[this._kids.length - 1] ?? null;
   }
 
   public get nextSibling(): MemoraNode | null {
-    const sibs = this.parentNode?.childNodes;
+    const sibs = this.parentNode?._kids;
     return sibs ? sibs[sibs.indexOf(this) + 1] ?? null : null;
   }
 
   public get previousSibling(): MemoraNode | null {
-    const sibs = this.parentNode?.childNodes;
+    const sibs = this.parentNode?._kids;
     return sibs ? sibs[sibs.indexOf(this) - 1] ?? null : null;
   }
 
@@ -153,7 +262,7 @@ export abstract class MemoraNode {
   }
 
   public hasChildNodes(): boolean {
-    return this.childNodes.length > 0;
+    return this._kids.length > 0;
   }
 
   public contains(other: MemoraNode | null): boolean {
@@ -171,6 +280,7 @@ for (const [name, value] of Object.entries({ ELEMENT_NODE: 1, TEXT_NODE: 3, COMM
 }
 
 export class MemoraTextNode extends MemoraNode {
+  static [Symbol.hasInstance](o: any): boolean { return isNode(o) && o.nodeType === 3; }
   public nodeType: NodeType = 3;
   public data: string;
 
@@ -198,6 +308,7 @@ export class MemoraTextNode extends MemoraNode {
 }
 
 export class MemoraCommentNode extends MemoraNode {
+  static [Symbol.hasInstance](o: any): boolean { return isNode(o) && o.nodeType === 8; }
   public nodeType: NodeType = 8;
   public data: string;
 
@@ -219,12 +330,24 @@ export class MemoraCommentNode extends MemoraNode {
   }
 }
 
+// Parses markup into detached nodes, complete before any of them enters a document
+function parseNodes(html: string, owner: MemoraNode): MemoraNode[] {
+  if (!fragmentParser) return [];
+  const holder = make(owner, MemoraFragment);
+  fragmentParser(html, holder);
+  const nodes = holder._kids;
+  for (const node of nodes) node.parentNode = null;
+  return nodes;
+}
+
 export class MemoraElement extends MemoraNode {
+  // Documents and fragments are elements too in this class tree
+  static [Symbol.hasInstance](o: any): boolean { return isNode(o) && o.nodeType !== 3 && o.nodeType !== 8; }
   public nodeType: NodeType = 1;
   // Lowercase element name (HTML parser normalises case). Internal code compares against this.
   public localName: string;
   // Attribute map, allocated on first write/access (many elements have no attributes)
-  private _attrs?: Map<string, string>;
+  public _attrs?: Map<string, string>;
 
   // Internal attribute store (name -> value, insertion order). Engine code uses this.
   public get attributeMap(): Map<string, string> {
@@ -233,7 +356,7 @@ export class MemoraElement extends MemoraNode {
 
   // DOM `element.attributes`: a NamedNodeMap view (length, [i], item(), getNamedItem(), iterates Attr
   // objects) as page scripts and tools such as Playwright's trace snapshotter expect it.
-  private _attrView?: any;
+  public _attrView?: any;
   public get attributes(): any {
     return (this._attrView ??= createNamedNodeMap(this));
   }
@@ -276,10 +399,33 @@ export class MemoraElement extends MemoraNode {
   }
 
   public readonly namespaceURI = 'http://www.w3.org/1999/xhtml';
-  public readonly shadowRoot = null;
+  public _shadow?: MemoraShadowRoot;
+  // null for closed roots, as in browsers
+  public get shadowRoot(): MemoraShadowRoot | null {
+    return this._shadow?.mode === 'open' ? this._shadow : null;
+  }
+
+  // Shadow trees are kept apart from the page's own tree: selectors, text and snapshots of the document do not
+  // include them
+  public attachShadow(init: { mode: 'open' | 'closed'; delegatesFocus?: boolean }): MemoraShadowRoot {
+    if (init?.mode !== 'open' && init?.mode !== 'closed') throw new TypeError("Failed to execute 'attachShadow' on 'Element': Failed to read the 'mode' property from 'ShadowRootInit'.");
+    if (!this.localName.includes('-') && !SHADOW_HOSTS.has(this.localName)) throw new DOMException("Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow", 'NotSupportedError');
+    if (this._shadow) throw new DOMException("Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.", 'NotSupportedError');
+    return (this._shadow = make(this, MemoraShadowRoot, this, init.mode));
+  }
+
+  // <template>.content: its markup, outside the page's tree
+  public _content?: MemoraFragment;
+  public get content(): any {
+    if (this.localName === 'template') return (this._content ??= make(this, MemoraFragment));
+    return this.localName === 'meta' ? getAttr(this, 'content') ?? '' : undefined;
+  }
+  public set content(value: any) {
+    if (this.localName === 'meta') setAttr(this, 'content', String(value));
+  }
 
   public get children(): MemoraElement[] {
-    return this.childNodes.filter((c): c is MemoraElement => c.nodeType === 1);
+    return this._kids.filter((c): c is MemoraElement => c.nodeType === 1);
   }
 
   public get childElementCount(): number {
@@ -315,111 +461,112 @@ export class MemoraElement extends MemoraNode {
   }
 
   public get id(): string {
-    return this.getAttribute('id') || '';
+    return getAttr(this, 'id') || '';
   }
 
   public set id(val: string) {
-    this.setAttribute('id', val);
+    setAttr(this, 'id', val);
   }
 
   public get className(): string {
-    return this.getAttribute('class') || '';
+    return getAttr(this, 'class') || '';
   }
 
   public set className(val: string) {
-    this.setAttribute('class', val);
+    setAttr(this, 'class', val);
   }
 
-  public get classList(): {
-    contains: (cls: string) => boolean;
-    add: (...classes: string[]) => void;
-    remove: (...classes: string[]) => void;
-    toggle: (cls: string) => boolean;
-  } {
-    return {
-      contains: (cls: string) => this.className.split(/\s+/).filter(Boolean).includes(cls),
-      add: (...classes: string[]) => {
-        const cur = new Set(this.className.split(/\s+/).filter(Boolean));
-        classes.forEach(c => cur.add(c));
-        this.className = Array.from(cur).join(' ');
-      },
-      remove: (...classes: string[]) => {
-        const cur = new Set(this.className.split(/\s+/).filter(Boolean));
-        classes.forEach(c => cur.delete(c));
-        this.className = Array.from(cur).join(' ');
-      },
-      toggle: (cls: string) => {
-        const cur = new Set(this.className.split(/\s+/).filter(Boolean));
-        const has = cur.has(cls);
-        if (has) cur.delete(cls); else cur.add(cls);
-        this.className = Array.from(cur).join(' ');
-        return !has;
-      }
-    };
+  public _classList?: MemoraTokenList;
+  public get classList(): MemoraTokenList {
+    return (this._classList ??= tokenList(this, 'class'));
   }
 
   public getAttribute(name: string): string | null {
-    return this._attrs?.get(name.toLowerCase()) ?? null;
+    return getAttr(this, name);
   }
 
   public setAttribute(name: string, value: string): void {
-    (this._attrs ??= new Map()).set(name.toLowerCase(), String(value));
-    mutationVersion++;
+    setAttr(this, name, value);
   }
 
   public hasAttribute(name: string): boolean {
-    return this._attrs?.has(name.toLowerCase()) ?? false;
+    return hasAttr(this, name);
   }
 
   public removeAttribute(name: string): void {
-    this._attrs?.delete(name.toLowerCase());
-    mutationVersion++;
+    removeAttr(this, name);
   }
 
   public get textContent(): string {
-    let text = '';
-    for (const child of this.childNodes) {
-      text += child.textContent;
-    }
-    return text;
+    return textOf(this);
   }
 
   public set textContent(val: string) {
-    for (const child of this.childNodes) child.parentNode = null;
-    this.childNodes = [];
-    mutationVersion++;
+    this.removeAllChildren();
     if (val !== null && val !== undefined && val !== '') {
-      this.appendChild(new MemoraTextNode(String(val)));
+      insertNode(this, make(this, MemoraTextNode, String(val)));
     }
   }
 
   // ParentNode.append / prepend: nodes or strings (strings become text nodes)
   public append(...nodes: Array<MemoraNode | string>): void {
-    for (const n of nodes) this.appendChild(typeof n === 'string' ? new MemoraTextNode(n) : n);
+    for (const n of nodes) insertNode(this, typeof n === 'string' ? make(this, MemoraTextNode, n) : n);
   }
 
   public prepend(...nodes: Array<MemoraNode | string>): void {
-    const first = this.childNodes[0] ?? null;
-    for (const n of nodes) this.insertBefore(typeof n === 'string' ? new MemoraTextNode(n) : n, first);
+    const first = this._kids[0] ?? null;
+    for (const n of nodes) insertNode(this, typeof n === 'string' ? make(this, MemoraTextNode, n) : n, first);
   }
 
   public get innerHTML(): string {
+    if (this._content) return this._content.innerHTML;
     // Raw-text elements serialize their text as-is (HTML serialization algorithm): CSS like
     // `a > b` or JS like `x && y` must not come back entity-escaped
     const raw = RAW_TEXT_ELEMENTS.has(this.localName);
-    return this.childNodes.map(child => {
-      if (child instanceof MemoraElement) return child.outerHTML;
-      if (child instanceof MemoraTextNode) return raw ? child.data : escapeHtml(child.data);
+    return this._kids.map(child => {
+      if (isElement(child)) return child.outerHTML;
+      if (isText(child)) return raw ? child.data : escapeHtml(child.data);
       return '';
     }).join('');
   }
 
   public set innerHTML(html: string) {
-    this.childNodes = [];
+    if (this.localName === 'template') { this.content.innerHTML = html; return; }
+    this.removeAllChildren();
+    for (const node of parseNodes(html, this)) insertNode(this, node);
+  }
+
+  private removeAllChildren(): void {
+    const old = this._kids;
+    for (const child of old) child.parentNode = null;
+    this._kids = [];
     mutationVersion++;
-    if (fragmentParser) {
-      fragmentParser(html, this);
+    if (reactions) for (const child of old) reactions.removed(child, this);
+  }
+
+  public insertAdjacentHTML(position: string, html: string): void {
+    this.insertAdjacentNodes('insertAdjacentHTML', position, () => parseNodes(String(html), this));
+  }
+
+  public insertAdjacentElement(position: string, element: MemoraElement): MemoraElement | null {
+    return this.insertAdjacentNodes('insertAdjacentElement', position, () => [element]) ? element : null;
+  }
+
+  public insertAdjacentText(position: string, text: string): void {
+    this.insertAdjacentNodes('insertAdjacentText', position, () => [make(this, MemoraTextNode, String(text))]);
+  }
+
+  private insertAdjacentNodes(method: string, position: string, make: () => MemoraNode[]): boolean {
+    const where = String(position).toLowerCase();
+    const inside = where === 'afterbegin' || where === 'beforeend';
+    if (!inside && where !== 'beforebegin' && where !== 'afterend') {
+      throw new DOMException(`Failed to execute '${method}' on 'Element': The value provided ('${position}') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.`, 'SyntaxError');
     }
+    const parent = inside ? this : this.parentNode;
+    if (!parent) return false;
+    const before = where === 'beforebegin' ? this : where === 'afterbegin' ? this.firstChild : where === 'afterend' ? this.nextSibling : null;
+    for (const node of make()) insertNode(parent, node, before);
+    return true;
   }
 
   public get outerHTML(): string {
@@ -428,7 +575,7 @@ export class MemoraElement extends MemoraNode {
       .join('');
     
     const selfClosing = ['img', 'br', 'hr', 'input', 'meta', 'link'].includes(this.localName);
-    if (selfClosing && this.childNodes.length === 0) {
+    if (selfClosing && this._kids.length === 0) {
       return `<${this.localName}${attrs} />`;
     }
     return `<${this.localName}${attrs}>${this.innerHTML}</${this.localName}>`;
@@ -438,7 +585,7 @@ export class MemoraElement extends MemoraNode {
   private _files?: File[];
 
   public get isFileInput(): boolean {
-    return this.localName === 'input' && (this.getAttribute('type') || '').toLowerCase() === 'file';
+    return this.localName === 'input' && (getAttr(this, 'type') || '').toLowerCase() === 'file';
   }
 
   // FileList-like: indexable, length, item(i), iterable. null for anything but a file input.
@@ -465,15 +612,15 @@ export class MemoraElement extends MemoraNode {
       return opt ? opt.value : '';
     }
     if (this.localName === 'option') {
-      const v = this.getAttribute('value');
+      const v = getAttr(this, 'value');
       return v !== null ? v : this.textContent.replace(/\s+/g, ' ').trim();
     }
     // HTML "default/on" value mode: a checkbox or radio without a value attribute has the value "on"
-    if (this.localName === 'input' && /^(checkbox|radio)$/i.test(this.getAttribute('type') || '')) {
-      const v = this.getAttribute('value');
+    if (this.localName === 'input' && /^(checkbox|radio)$/i.test(getAttr(this, 'type') || '')) {
+      const v = getAttr(this, 'value');
       return v !== null ? v : 'on';
     }
-    return this.getAttribute('value') || '';
+    return getAttr(this, 'value') || '';
   }
 
   public set value(val: string) {
@@ -485,18 +632,18 @@ export class MemoraElement extends MemoraNode {
     if (this.localName === 'select') {
       const target = String(val);
       for (const o of this.querySelectorAll('option')) {
-        if (o.value === target) o.setAttribute('selected', '');
-        else o.removeAttribute('selected');
+        if (o.value === target) setAttr(o, 'selected', '');
+        else removeAttr(o, 'selected');
       }
       return;
     }
-    this.setAttribute('value', val);
+    setAttr(this, 'value', val);
   }
 
   // <select>: the selected <option> (the first one when none is marked, as browsers do for single selects)
   private selectedOption(): MemoraElement | null {
     const opts = this.querySelectorAll('option');
-    return opts.find((o) => o.hasAttribute('selected')) ?? (this.hasAttribute('multiple') ? null : opts[0] ?? null);
+    return opts.find((o) => hasAttr(o, 'selected')) ?? (hasAttr(this, 'multiple') ? null : opts[0] ?? null);
   }
 
   // HTMLOptionElement.text (whitespace collapsed) / HTMLAnchorElement.text etc. (textContent)
@@ -510,7 +657,7 @@ export class MemoraElement extends MemoraNode {
 
   // HTMLOptionElement.label: the label attribute, else the option's text
   public get label(): string {
-    const l = this.getAttribute('label');
+    const l = getAttr(this, 'label');
     return l !== null ? l : this.localName === 'option' ? this.text : '';
   }
 
@@ -534,7 +681,7 @@ export class MemoraElement extends MemoraNode {
 
   public set selectedIndex(i: number) {
     if (this.localName !== 'select') return;
-    this.querySelectorAll('option').forEach((o, idx) => (idx === i ? o.setAttribute('selected', '') : o.removeAttribute('selected')));
+    this.querySelectorAll('option').forEach((o, idx) => (idx === i ? setAttr(o, 'selected', '') : removeAttr(o, 'selected')));
   }
 
   public getBoundingClientRect(): BoundingRect {
@@ -565,7 +712,7 @@ export class MemoraElement extends MemoraNode {
     event.currentTarget = this;
 
     let propHandler = (this as any)[`on${event.type}`];
-    const inlineCode = typeof propHandler !== 'function' ? this.getAttribute(`on${event.type}`) : null;
+    const inlineCode = typeof propHandler !== 'function' ? getAttr(this, `on${event.type}`) : null;
     if (inlineCode) {
       const compile = this.ownerDocument?.inlineHandlerCompiler;
       if (compile) {
@@ -634,7 +781,74 @@ export class MemoraElement extends MemoraNode {
   }
 }
 
+export class MemoraFragment extends MemoraElement {
+  static [Symbol.hasInstance](o: any): boolean { return isNode(o) && o.nodeType === 11; }
+  public nodeType: NodeType = 11;
+  constructor() { super('#document-fragment'); }
+  public get nodeName(): string { return '#document-fragment'; }
+}
+
+const SHADOW_HOSTS = new Set(['article', 'aside', 'blockquote', 'body', 'div', 'footer', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'main', 'nav', 'p', 'section', 'span']);
+
+export class MemoraShadowRoot extends MemoraFragment {
+  static [Symbol.hasInstance](o: any): boolean { return isNode(o) && o.nodeType === 11 && (o as any).host !== undefined; }
+  public adoptedStyleSheets: any[] = [];
+  constructor(public readonly host: MemoraElement, public readonly mode: 'open' | 'closed') { super(); }
+}
+
+// DOMTokenList (element.classList). Tokens are also readable by index, which generic array code relies on
+const tokenIndex = (key: string | symbol): number => (typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key) ? Number(key) : -1);
+const TOKEN_INDEXES: ProxyHandler<MemoraTokenList> = {
+  get(list, key, receiver) {
+    const i = tokenIndex(key);
+    return i < 0 ? Reflect.get(list, key, receiver) : list.item(i) ?? undefined;
+  },
+  has(list, key) {
+    const i = tokenIndex(key);
+    return i < 0 ? Reflect.has(list, key) : i < list.length;
+  },
+};
+
+export class MemoraTokenList {
+  readonly [index: number]: string;
+  constructor(private readonly owner: MemoraElement, private readonly attribute: string) { return new Proxy(this, TOKEN_INDEXES); }
+  private read(): string[] { return [...new Set((getAttr(this.owner, this.attribute) ?? '').split(/\s+/).filter(Boolean))]; }
+  private write(tokens: Iterable<string>): void { setAttr(this.owner, this.attribute, [...tokens].join(' ')); }
+  get length(): number { return this.read().length; }
+  get value(): string { return getAttr(this.owner, this.attribute) ?? ''; }
+  set value(v: string) { setAttr(this.owner, this.attribute, String(v)); }
+  item(i: number): string | null { return this.read()[i] ?? null; }
+  contains(token: string): boolean { return this.read().includes(String(token)); }
+  add(...tokens: string[]): void { this.write(new Set([...this.read(), ...tokens.map(String)])); }
+  remove(...tokens: string[]): void {
+    const now = this.read();
+    if (now.length) this.write(now.filter(t => !tokens.map(String).includes(t)));
+  }
+  toggle(token: string, force?: boolean): boolean {
+    const on = force ?? !this.contains(token);
+    if (on) this.add(token); else this.remove(token);
+    return on;
+  }
+  replace(token: string, next: string): boolean {
+    const now = this.read();
+    if (!now.includes(token)) return false;
+    this.write(new Set(now.map(t => (t === token ? String(next) : t))));
+    return true;
+  }
+  forEach(fn: (token: string, i: number, list: MemoraTokenList) => void, thisArg?: any): void { this.read().forEach((t, i) => fn.call(thisArg, t, i, this)); }
+  entries() { return this.read().entries(); }
+  keys() { return this.read().keys(); }
+  values() { return this.read().values(); }
+  [Symbol.iterator]() { return this.read().values(); }
+  toString(): string { return this.value; }
+}
+
+export function tokenList(owner: MemoraElement, attribute: string): MemoraTokenList {
+  return make(owner, MemoraTokenList, owner, attribute);
+}
+
 export class MemoraDocument extends MemoraElement {
+  static [Symbol.hasInstance](o: any): boolean { return isNode(o) && o.nodeType === 9; }
   public nodeType: NodeType = 9;
   public readonly readyState = 'complete';
   public inlineHandlerCompiler?: (code: string) => Function;
@@ -665,8 +879,8 @@ export class MemoraDocument extends MemoraElement {
     let titleEl = this.querySelector('title');
     if (!titleEl) {
       const head = this.querySelector('head') || this;
-      titleEl = new MemoraElement('title');
-      head.appendChild(titleEl);
+      titleEl = make(this, MemoraElement, 'title');
+      insertNode(head, titleEl);
     }
     titleEl.textContent = val;
   }
@@ -685,13 +899,14 @@ export class MemoraDocument extends MemoraElement {
   }
 
   public createElement(tagName: string): MemoraElement {
-    const el = new MemoraElement(tagName);
+    const el = make(this, MemoraElement, tagName);
     el._creatorDocument = this;
+    reactions?.created(el);
     return el;
   }
 
   public createTextNode(data: string): MemoraTextNode {
-    const t = new MemoraTextNode(data);
+    const t = make(this, MemoraTextNode, data);
     t._creatorDocument = this;
     return t;
   }
@@ -710,8 +925,8 @@ export class MemoraDocument extends MemoraElement {
     const stack: MemoraNode[] = [this];
     while (stack.length) {
       const node = stack.pop()!;
-      if (node !== this && node.nodeType === 1 && (node as MemoraElement).getAttribute('id') === wanted) return node as MemoraElement;
-      const kids = node.childNodes;
+      if (node !== this && node.nodeType === 1 && getAttr(node as MemoraElement, 'id') === wanted) return node as MemoraElement;
+      const kids = node._kids;
       for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
     }
     return null;
@@ -745,7 +960,7 @@ function escapeAttr(text: string): string {
 
 // Attr node for the NamedNodeMap view. Members live on the prototype, as in browsers
 // (JSON.stringify(attr) is "{}" and never walks into the DOM); value writes go through setAttribute.
-class MemoraAttr {
+export class MemoraAttr {
   constructor(private readonly owner: MemoraElement, public readonly name: string) {}
   get localName() { return this.name; }
   get nodeName() { return this.name; }
@@ -754,31 +969,31 @@ class MemoraAttr {
   get namespaceURI() { return null; }
   get prefix() { return null; }
   get ownerElement() { return this.owner; }
-  get value() { return this.owner.getAttribute(this.name) ?? ''; }
-  set value(v: string) { this.owner.setAttribute(this.name, String(v)); }
+  get value() { return getAttr(this.owner, this.name) ?? ''; }
+  set value(v: string) { setAttr(this.owner, this.name, String(v)); }
   get nodeValue() { return this.value; }
   get textContent() { return this.value; }
   toJSON() { return {}; }
 }
 
 function makeAttr(owner: MemoraElement, name: string) {
-  return new MemoraAttr(owner, name);
+  return make(owner, MemoraAttr, owner, name);
 }
 
 function createNamedNodeMap(owner: MemoraElement): any {
   const names = () => Array.from(owner.attributeMap.keys());
   const api: Record<string | symbol, any> = {
     item: (i: number) => { const n = names()[i]; return n === undefined ? null : makeAttr(owner, n); },
-    getNamedItem: (n: string) => owner.hasAttribute(n) ? makeAttr(owner, String(n).toLowerCase()) : null,
+    getNamedItem: (n: string) => hasAttr(owner, n) ? makeAttr(owner, String(n).toLowerCase()) : null,
     getNamedItemNS: (_ns: string | null, n: string) => api.getNamedItem(n),
     removeNamedItem: (n: string) => {
       const a = api.getNamedItem(n);
       if (!a) throw new Error(`Failed to execute 'removeNamedItem' on 'NamedNodeMap': No item with name '${n}' was found.`);
       const value = a.value;
-      owner.removeAttribute(n);
+      removeAttr(owner, n);
       return { name: a.name, localName: a.name, nodeName: a.name, nodeType: 2, value, ownerElement: null };
     },
-    setNamedItem: (attr: { name: string; value: string }) => { owner.setAttribute(attr.name, attr.value); return null; },
+    setNamedItem: (attr: { name: string; value: string }) => { setAttr(owner, attr.name, attr.value); return null; },
     [Symbol.iterator]: function* () { for (const n of names()) yield makeAttr(owner, n); },
     [Symbol.toStringTag]: 'NamedNodeMap',
   };
@@ -788,13 +1003,13 @@ function createNamedNodeMap(owner: MemoraElement): any {
       if (typeof prop === 'string' && /^\d+$/.test(prop)) return target.item(Number(prop)) ?? undefined;
       if (prop in target) return target[prop];
       // Named access (attributes.href / attributes['data-x']), as in browsers
-      if (typeof prop === 'string' && owner.hasAttribute(prop)) return makeAttr(owner, prop.toLowerCase());
+      if (typeof prop === 'string' && hasAttr(owner, prop)) return makeAttr(owner, prop.toLowerCase());
       return undefined;
     },
     has(target, prop) {
       if (prop === 'length' || prop in target) return true;
       if (typeof prop === 'string' && /^\d+$/.test(prop)) return Number(prop) < owner.attributeMap.size;
-      return typeof prop === 'string' && owner.hasAttribute(prop);
+      return typeof prop === 'string' && hasAttr(owner, prop);
     },
     ownKeys() { return names().map((_, i) => String(i)); },
     getOwnPropertyDescriptor(target, prop) {

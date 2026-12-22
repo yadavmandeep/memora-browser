@@ -414,7 +414,7 @@ export class NetworkFetcher {
     const cookie = this.getCookieHeader(url);
     if (cookie) headers['Cookie'] = cookie;
     const { WebSocket } = undiciFull();
-    return new WebSocket(url, { protocols, headers, dispatcher: this.pool.forUrl(httpUrl) } as any);
+    return new WebSocket(url, { protocols, headers, dispatcher: this.pool.forUrl(httpUrl, true) } as any);
   }
 
   // fetch() exposed to page scripts: same proxy, cookies and headers as navigations

@@ -16,6 +16,7 @@ import { redactHeaders } from '../src/network/network-log.js';
 import { MCPServer } from '../src/mcp/server.js';
 import { NativeEngineAdapter } from '../src/engine/native-adapter.js';
 import { ChromeEngine, findSystemChrome } from '../src/engine/chrome-engine.js';
+import { isNewerVersion } from '../src/cli/version-check.js';
 
 let passed = 0;
 async function test(name: string, fn: () => void | Promise<void>) {
@@ -145,6 +146,17 @@ try {
       assert.match((await call(m, 'memora_eval', { code: '"submits=" + window.submits' })).text, /submits=0/);
     } finally {
       await m.close();
+    }
+  });
+
+  console.log('\nUpdate notice');
+  await test('only a higher version counts as an update', () => {
+    for (const [latest, current, expected] of [
+      ['0.5.2', '0.5.1', true], ['0.10.0', '0.9.9', true], ['1.0.0', '0.99.0', true], ['0.5.2', '0.5.2-rc.1', true], ['0.5.2-rc.10', '0.5.2-rc.9', true],
+      ['0.5.0', '0.5.1', false], ['0.5.2', '0.5.2', false], ['0.9.9', '0.10.0', false], ['0.5.2-rc.1', '0.5.2', false],
+      [undefined, '0.5.2', false], ['latest', '0.5.2', false],
+    ] as Array<[unknown, string, boolean]>) {
+      assert.equal(isNewerVersion(latest, current), expected, `${latest} vs ${current}`);
     }
   });
 

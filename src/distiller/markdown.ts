@@ -1,4 +1,5 @@
-import { MemoraDocument, MemoraElement, MemoraNode, MemoraTextNode } from '../dom/node.js';
+import { MemoraDocument, MemoraElement, MemoraNode, MemoraTextNode, getAttr, hasAttr, isElement, isText } from '../dom/node.js';
+import { matchesSelector } from '../dom/selector.js';
 import { cleanUrlForLLM } from './semantic-tree.js';
 
 export interface MarkdownOptions {
@@ -17,9 +18,9 @@ const NON_RENDERABLE_TAGS = new Set([
 ]);
 
 function isElementHidden(elem: MemoraElement): boolean {
-  if (elem.hasAttribute('hidden')) return true;
-  if (elem.getAttribute('aria-hidden') === 'true') return true;
-  const style = elem.getAttribute('style') || '';
+  if (hasAttr(elem, 'hidden')) return true;
+  if (getAttr(elem, 'aria-hidden') === 'true') return true;
+  const style = getAttr(elem, 'style') || '';
   if (/display\s*:\s*none/i.test(style) || /visibility\s*:\s*hidden/i.test(style)) return true;
   return false;
 }
@@ -28,7 +29,7 @@ function isElementExcluded(elem: MemoraElement, excludeSelectors?: string[]): bo
   if (!excludeSelectors || excludeSelectors.length === 0) return false;
   for (const sel of excludeSelectors) {
     try {
-      if (elem.matches(sel)) return true;
+      if (matchesSelector(elem, sel)) return true;
     } catch {
       // Ignore invalid selector syntax
     }
@@ -38,18 +39,18 @@ function isElementExcluded(elem: MemoraElement, excludeSelectors?: string[]): bo
 
 function renderInlineChildren(element: MemoraElement, options?: MarkdownOptions): string {
   const parts: string[] = [];
-  for (const child of element.childNodes) {
+  for (const child of element._kids) {
     parts.push(renderInline(child, options));
   }
   return parts.join('');
 }
 
 export function renderInline(node: MemoraNode, options?: MarkdownOptions): string {
-  if (node instanceof MemoraTextNode) {
+  if (isText(node)) {
     return node.data.replace(/\s+/g, ' ');
   }
 
-  if (node instanceof MemoraElement) {
+  if (isElement(node)) {
     const tag = node.localName.toLowerCase();
     if (NON_RENDERABLE_TAGS.has(tag)) return '';
     if (options?.filterHidden !== false && isElementHidden(node)) return '';
@@ -57,7 +58,7 @@ export function renderInline(node: MemoraNode, options?: MarkdownOptions): strin
 
     switch (tag) {
       case 'a': {
-        const href = node.getAttribute('href');
+        const href = getAttr(node, 'href');
         const text = renderInlineChildren(node, options).trim();
         if (!text) return '';
         const cleanHref = href ? cleanUrlForLLM(href) : undefined;
@@ -83,8 +84,8 @@ export function renderInline(node: MemoraNode, options?: MarkdownOptions): strin
         return text ? `~~${text}~~` : '';
       }
       case 'img': {
-        const alt = node.getAttribute('alt') || 'image';
-        const src = node.getAttribute('src');
+        const alt = getAttr(node, 'alt') || 'image';
+        const src = getAttr(node, 'src');
         return src ? `![${alt}](${src})` : '';
       }
       case 'br':
@@ -136,13 +137,13 @@ export function convertToMarkdown(doc: MemoraDocument, options: MarkdownOptions 
 
   function processBlockNode(node: MemoraNode, listLevel = 0, depth = 0) {
     if (options.maxDepth !== undefined && depth > options.maxDepth) return;
-    if (node instanceof MemoraTextNode) {
+    if (isText(node)) {
       const text = node.data.replace(/\s+/g, ' ').trim();
       if (text) lines.push(text);
       return;
     }
 
-    if (node instanceof MemoraElement) {
+    if (isElement(node)) {
       const tag = node.localName.toLowerCase();
 
       if (NON_RENDERABLE_TAGS.has(tag)) return;
@@ -198,8 +199,8 @@ export function convertToMarkdown(doc: MemoraDocument, options: MarkdownOptions 
       if (tag === 'ul' || tag === 'ol') {
         lines.push('');
         let itemIndex = 1;
-        for (const child of node.childNodes) {
-          if (child instanceof MemoraElement && child.localName.toLowerCase() === 'li') {
+        for (const child of node._kids) {
+          if (isElement(child) && child.localName.toLowerCase() === 'li') {
             const indent = '  '.repeat(listLevel);
             const prefix = tag === 'ol' ? `${itemIndex++}. ` : '- ';
             const itemText = renderInlineChildren(child, options).trim();
@@ -219,7 +220,7 @@ export function convertToMarkdown(doc: MemoraDocument, options: MarkdownOptions 
       }
 
       // Generic container elements (div, section, article, main, etc.)
-      for (const child of node.childNodes) {
+      for (const child of node._kids) {
         processBlockNode(child, listLevel, depth + 1);
       }
     }
@@ -246,7 +247,7 @@ export function convertToMarkdown(doc: MemoraDocument, options: MarkdownOptions 
     } catch {}
 
     for (const a of anchors) {
-      const href = a.getAttribute('href');
+      const href = getAttr(a, 'href');
       if (!href || href.startsWith('#') || href.startsWith('javascript:') || href.startsWith('mailto:') || href.startsWith('tel:')) continue;
       if (seen.has(href)) continue;
       seen.add(href);
@@ -284,8 +285,8 @@ function renderMarkdownTable(table: MemoraElement, options?: MarkdownOptions): s
 
   for (const tr of trElements) {
     const cells: string[] = [];
-    for (const cell of tr.childNodes) {
-      if (cell instanceof MemoraElement && (cell.localName === 'td' || cell.localName === 'th')) {
+    for (const cell of tr._kids) {
+      if (isElement(cell) && (cell.localName === 'td' || cell.localName === 'th')) {
         const cellText = renderInlineChildren(cell, options).trim() || '-';
         cells.push(cellText);
       }

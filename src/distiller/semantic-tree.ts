@@ -1,13 +1,14 @@
-import { MemoraDocument, MemoraElement, MemoraNode } from '../dom/node.js';
+import { MemoraDocument, MemoraElement, MemoraNode, getAttr, hasAttr, isElement, textOf } from '../dom/node.js';
+import { matchesSelector } from '../dom/selector.js';
 import { InteractiveElement, SemanticPageSnapshot, SnapshotOptions } from '../types/index.js';
 import { convertToMarkdown } from './markdown.js';
 import type { RefRegistry } from './refs.js';
 
 function isElementHidden(node: MemoraElement): boolean {
-  if (node.hasAttribute('hidden')) return true;
-  if (node.getAttribute('aria-hidden') === 'true') return true;
-  if (node.localName.toLowerCase() === 'input' && node.getAttribute('type') === 'hidden') return true;
-  const style = node.getAttribute('style') || '';
+  if (hasAttr(node, 'hidden')) return true;
+  if (getAttr(node, 'aria-hidden') === 'true') return true;
+  if (node.localName.toLowerCase() === 'input' && getAttr(node, 'type') === 'hidden') return true;
+  const style = getAttr(node, 'style') || '';
   if (/display\s*:\s*none/i.test(style) || /visibility\s*:\s*hidden/i.test(style)) return true;
   return false;
 }
@@ -67,16 +68,39 @@ function hasHiddenAncestor(node: MemoraElement): boolean {
   return false;
 }
 
-function isElementExcluded(elem: MemoraElement, excludeSelectors?: string[]): boolean {
-  if (!excludeSelectors || excludeSelectors.length === 0) return false;
-  for (const sel of excludeSelectors) {
-    try {
-      if (elem.matches(sel)) return true;
-    } catch {
-      // Ignore invalid selector syntax
-    }
+function compileExcludeMatcher(excludeSelectors: string[]): (elem: MemoraElement) => boolean {
+  if (!excludeSelectors.length) return () => false;
+  const ids = new Set<string>();
+  const classes = new Set<string>();
+  const complex: string[] = [];
+  for (const raw of excludeSelectors) {
+    const sel = raw.trim();
+    if (/^#[a-zA-Z0-9_-]+$/.test(sel)) ids.add(sel.slice(1));
+    else if (/^\.[a-zA-Z0-9_-]+$/.test(sel)) classes.add(sel.slice(1));
+    else if (sel) complex.push(sel);
   }
-  return false;
+  return (elem: MemoraElement) => {
+    if (ids.size) {
+      const id = getAttr(elem, 'id');
+      if (id && ids.has(id)) return true;
+    }
+    if (classes.size) {
+      const cls = getAttr(elem, 'class');
+      if (cls) {
+        for (const c of cls.trim().split(/\s+/)) {
+          if (classes.has(c)) return true;
+        }
+      }
+    }
+    for (const sel of complex) {
+      try {
+        if (matchesSelector(elem, sel)) return true;
+      } catch {
+        // Ignore invalid selector syntax
+      }
+    }
+    return false;
+  };
 }
 
 function isUnique(selector: string, node: MemoraElement, root: MemoraDocument | MemoraElement): boolean {
@@ -88,17 +112,22 @@ function isUnique(selector: string, node: MemoraElement, root: MemoraDocument | 
   }
 }
 
-function getSiblingNthOfType(element: MemoraElement): number {
+// :nth-of-type position. `cache` holds every child of a parent after the first request: counting siblings again for
+// each element of a long list is quadratic
+function getSiblingNthOfType(element: MemoraElement, cache: Map<MemoraElement, number> = new Map()): number {
   if (!element.parentNode) return 1;
-  const tag = element.localName.toLowerCase();
-  let count = 0;
-  for (const child of element.parentNode.childNodes) {
-    if (child instanceof MemoraElement && child.localName.toLowerCase() === tag) {
-      count++;
-      if (child === element) return count;
-    }
+  const known = cache.get(element);
+  if (known !== undefined) return known;
+  const counts = new Map<string, number>();
+  const siblings = element.parentNode._kids;
+  for (let i = 0; i < siblings.length; i++) {
+    const child = siblings[i];
+    if (!isElement(child)) continue;
+    const n = (counts.get(child.localName) ?? 0) + 1;
+    counts.set(child.localName, n);
+    cache.set(child, n);
   }
-  return 1;
+  return cache.get(element) ?? 1;
 }
 
 // How often each candidate selector occurs in the page, built once per snapshot. Checking a candidate
@@ -108,6 +137,8 @@ export interface SelectorIndex {
   counts: Map<string, number>;
   // tag.class -> elements, for multi-class candidates
   byClass: Map<string, MemoraElement[]>;
+  // :nth-of-type positions computed so far
+  nth: Map<MemoraElement, number>;
 }
 
 const INDEXED_ATTRS = ['name', 'aria-label', 'placeholder'];
@@ -120,22 +151,22 @@ export function buildSelectorIndex(root: MemoraDocument | MemoraElement): Select
   const counts = new Map<string, number>();
   const byClass = new Map<string, MemoraElement[]>();
   const inc = (k: string) => counts.set(k, (counts.get(k) || 0) + 1);
-  const stack: MemoraNode[] = [...root.childNodes];
+  const stack: MemoraNode[] = [...root._kids];
   while (stack.length) {
     const n = stack.pop()!;
-    if (!(n instanceof MemoraElement)) continue;
+    if (!(isElement(n))) continue;
     const tag = n.localName.toLowerCase();
-    const id = n.getAttribute('id');
+    const id = getAttr(n, 'id');
     if (id) inc(`id:${id}`);
     for (const a of TEST_ATTRS) {
-      const v = n.getAttribute(a);
+      const v = getAttr(n, a);
       if (v !== null) inc(`[${a}="${q(v)}"]`);
     }
     for (const a of INDEXED_ATTRS) {
-      const v = n.getAttribute(a);
+      const v = getAttr(n, a);
       if (v !== null) inc(`${tag}[${a}="${q(v)}"]`);
     }
-    const cls = n.getAttribute('class');
+    const cls = getAttr(n, 'class');
     if (cls) {
       for (const c of new Set(cls.trim().split(/\s+/))) {
         if (!SIMPLE_CLASS.test(c)) continue;
@@ -146,9 +177,9 @@ export function buildSelectorIndex(root: MemoraDocument | MemoraElement): Select
         list.push(n);
       }
     }
-    for (let i = n.childNodes.length - 1; i >= 0; i--) stack.push(n.childNodes[i]);
+    for (let i = n._kids.length - 1; i >= 0; i--) stack.push(n._kids[i]);
   }
-  return { counts, byClass };
+  return { counts, byClass, nth: new Map() };
 }
 
 export function generateUniqueSelector(node: MemoraElement, root: MemoraDocument | MemoraElement, index?: SelectorIndex): string {
@@ -156,19 +187,20 @@ export function generateUniqueSelector(node: MemoraElement, root: MemoraDocument
   // With an index, a candidate is unique when it occurs once (the node itself has the attribute)
   const unique = (cand: string, key: string = cand) => (index ? index.counts.get(key) === 1 : isUnique(cand, node, root));
 
+  const id = getAttr(node, 'id');
   // 1. Try standard simple ID
-  if (node.id) {
-    if (SIMPLE_ID.test(node.id)) {
-      const cand = `#${node.id}`;
-      if (unique(cand, `id:${node.id}`)) return cand;
+  if (id) {
+    if (SIMPLE_ID.test(id)) {
+      const cand = `#${id}`;
+      if (unique(cand, `id:${id}`)) return cand;
     }
-    const idAttr = `[id="${q(node.id)}"]`;
-    if (unique(idAttr, `id:${node.id}`)) return idAttr;
+    const idAttr = `[id="${q(id)}"]`;
+    if (unique(idAttr, `id:${id}`)) return idAttr;
   }
 
   // 2. Try Test ID attributes
   for (const attr of TEST_ATTRS) {
-    const val = node.getAttribute(attr);
+    const val = getAttr(node, attr);
     if (val) {
       const cand = `[${attr}="${q(val)}"]`;
       if (unique(cand)) return cand;
@@ -176,29 +208,30 @@ export function generateUniqueSelector(node: MemoraElement, root: MemoraDocument
   }
 
   // 3. Try name attribute
-  const name = node.getAttribute('name');
+  const name = getAttr(node, 'name');
   if (name) {
     const cand = `${tag}[name="${q(name)}"]`;
     if (unique(cand)) return cand;
   }
 
   // 4. Try aria-label
-  const ariaLabel = node.getAttribute('aria-label');
+  const ariaLabel = getAttr(node, 'aria-label');
   if (ariaLabel) {
     const cand = `${tag}[aria-label="${q(ariaLabel)}"]`;
     if (unique(cand)) return cand;
   }
 
   // 5. Try placeholder
-  const placeholder = node.getAttribute('placeholder');
+  const placeholder = getAttr(node, 'placeholder');
   if (placeholder) {
     const cand = `${tag}[placeholder="${q(placeholder)}"]`;
     if (unique(cand)) return cand;
   }
 
   // 6. Try unique classes
-  if (node.className) {
-    const classes = node.className.trim().split(/\s+/).filter(c => /^[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(c));
+  const className = getAttr(node, 'class');
+  if (className) {
+    const classes = className.trim().split(/\s+/).filter(c => /^[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(c));
     for (const cls of classes) {
       const cand = `${tag}.${cls}`;
       if (unique(cand)) return cand;
@@ -210,7 +243,7 @@ export function generateUniqueSelector(node: MemoraElement, root: MemoraDocument
         const bucket = index.byClass.get(`${tag}.${combo[0]}`) || [];
         let n = 0;
         for (const el of bucket) {
-          const set = new Set((el.getAttribute('class') || '').trim().split(/\s+/));
+          const set = new Set((getAttr(el, 'class') || '').trim().split(/\s+/));
           if (combo.every((c) => set.has(c)) && ++n > 1) break;
         }
         if (n === 1) return cand;
@@ -230,7 +263,7 @@ export function generateUniqueSelector(node: MemoraElement, root: MemoraDocument
       path.unshift(`#${current.id}`);
       break;
     }
-    const nth = getSiblingNthOfType(current);
+    const nth = getSiblingNthOfType(current, index?.nth);
     path.unshift(`${curTag}:nth-of-type(${nth})`);
     current = current.parentNode;
   }
@@ -247,21 +280,29 @@ export function generateUniqueSelector(node: MemoraElement, root: MemoraDocument
 // Input types that are buttons, toggles or hidden: their value is a label or a constant, not typed text
 const BUTTON_LIKE_INPUTS = ['submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'hidden', 'file', 'range', 'color'];
 
-// Text of the <label> for a form control: <label for="id"> or a wrapping <label>
-function labelText(el: MemoraElement, doc: MemoraDocument): string {
+// Text of the <label> for a form control: pre-indexed <label for="id"> map or wrapping <label>
+function buildLabelForMap(doc: MemoraDocument): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const lbl of doc.querySelectorAll('label')) {
+    const f = getAttr(lbl, 'for');
+    if (f && !map.has(f)) map.set(f, textOf(lbl).trim());
+  }
+  return map;
+}
+
+function labelText(el: MemoraElement, labelMap: Map<string, string>): string {
   const tag = el.localName.toLowerCase();
   if (!['input', 'select', 'textarea'].includes(tag)) return '';
-  const id = el.getAttribute('id');
+  const id = getAttr(el, 'id');
   if (id) {
-    for (const lbl of doc.querySelectorAll('label')) {
-      if (lbl.getAttribute('for') === id) return lbl.textContent.trim();
-    }
+    const hit = labelMap.get(id);
+    if (hit) return hit;
   }
   let p = el.parentNode;
-  while (p && p instanceof MemoraElement) {
+  while (p && isElement(p)) {
     if (p.localName.toLowerCase() === 'label') {
       // The label's own words, without the text of the control inside it
-      return p.childNodes.filter((c) => c !== el).map((c) => c.textContent || '').join(' ').trim();
+      return p._kids.filter((c) => c !== el).map((c) => textOf(c)).join(' ').trim();
     }
     p = p.parentNode;
   }
@@ -296,11 +337,18 @@ function collectActions(doc: MemoraDocument, options: SnapshotOptions, frame?: s
 
   const actions: CollectedAction[] = [];
   let selectorIndex: SelectorIndex | undefined;
+  let labelMap: Map<string, string> | undefined;
   const effectiveExclude = [...(options.excludeSelectors || []), ...DEFAULT_NOISE_SELECTORS];
+  const isExcluded = compileExcludeMatcher(effectiveExclude);
   const maxDepth = options.maxDepth;
 
+  // Check ancestors of a focused subtree root once; top-down pruning handles descendants in O(1)
+  if (options.filterHidden !== false && rootNode !== doc && isElement(rootNode) && hasHiddenAncestor(rootNode)) {
+    return actions;
+  }
+
   function walk(node: MemoraNode, depth: number) {
-    if (node instanceof MemoraElement) {
+    if (isElement(node)) {
       if (maxDepth !== undefined && depth > maxDepth) return;
       const tag = node.localName.toLowerCase();
 
@@ -309,55 +357,53 @@ function collectActions(doc: MemoraDocument, options: SnapshotOptions, frame?: s
         return;
       }
 
-      // Check visibility filtering
-      if (options.filterHidden !== false) {
-        if (isElementHidden(node) || hasHiddenAncestor(node)) {
-          return;
-        }
-      }
-
-      // Check excluded selectors
-      if (isElementExcluded(node, effectiveExclude)) {
+      // Check visibility filtering (top-down pruning guarantees no hidden ancestor)
+      if (options.filterHidden !== false && isElementHidden(node)) {
         return;
       }
 
-      const role = (node.getAttribute('role') || '').toLowerCase();
+      // Check excluded selectors (O(1) fast-path for #id and .class)
+      if (isExcluded(node)) {
+        return;
+      }
+
+      const role = (getAttr(node, 'role') || '').toLowerCase();
       const isAriaInteractive = ['button', 'link', 'checkbox', 'radio', 'tab', 'menuitem', 'switch', 'option', 'treeitem'].includes(role);
       const isNativeInteractive = ['button', 'a', 'input', 'select', 'textarea', 'summary'].includes(tag);
-      const hasTabIndex = node.getAttribute('tabindex') === '0';
-      const hasOnClick = node.hasAttribute('onclick');
+      const hasTabIndex = getAttr(node, 'tabindex') === '0';
+      const hasOnClick = hasAttr(node, 'onclick');
 
       if (isNativeInteractive || isAriaInteractive || hasTabIndex || hasOnClick) {
         const isInput = tag === 'input' || tag === 'textarea' || tag === 'select';
-        const rawType = (node.getAttribute('type') || '').toLowerCase();
+        const rawType = (getAttr(node, 'type') || '').toLowerCase();
         // Fields whose value is what the user typed: never their name, and never shown verbatim
         const isTextField = tag === 'textarea' || (tag === 'input' && !BUTTON_LIKE_INPUTS.includes(rawType));
 
         // Accessible name: aria-label, then <label>, then placeholder / title; button-like controls may use their value
         let text = (
-          node.getAttribute('aria-label') ||
-          labelText(node, doc) ||
-          node.getAttribute('placeholder') ||
-          node.getAttribute('title') ||
-          (isTextField ? '' : node.getAttribute('value') || node.textContent || '')
+          getAttr(node, 'aria-label') ||
+          (isInput ? labelText(node, (labelMap ??= buildLabelForMap(doc))) : '') ||
+          getAttr(node, 'placeholder') ||
+          getAttr(node, 'title') ||
+          (isTextField ? '' : getAttr(node, 'value') || textOf(node) || '')
         ).trim();
 
         text = text.replace(/\s+/g, ' ').slice(0, 80);
 
         const isClickable = !isInput || rawType === 'submit' || rawType === 'button';
-        const type = node.getAttribute('type') || (tag === 'textarea' ? 'textarea' : tag === 'select' ? 'select' : undefined);
-        const name = node.getAttribute('name') || undefined;
+        const type = getAttr(node, 'type') || (tag === 'textarea' ? 'textarea' : tag === 'select' ? 'select' : undefined);
+        const name = getAttr(node, 'name') || undefined;
         // Passwords never leave the page; other typed values are kept for code but hidden from the text maps
-        const value = rawType === 'password' ? undefined : (tag === 'textarea' ? node.textContent || node.getAttribute('value') : node.getAttribute('value')) || undefined;
-        const filled = isTextField && !!(rawType === 'password' ? node.getAttribute('value') : value);
-        const placeholder = node.getAttribute('placeholder') || undefined;
-        const href = node.getAttribute('href') || undefined;
+        const value = rawType === 'password' ? undefined : (tag === 'textarea' ? textOf(node) || getAttr(node, 'value') : getAttr(node, 'value')) || undefined;
+        const filled = isTextField && !!(rawType === 'password' ? getAttr(node, 'value') : value);
+        const placeholder = getAttr(node, 'placeholder') || undefined;
+        const href = getAttr(node, 'href') || undefined;
 
         // Computed accessible state
-        const disabled = node.hasAttribute('disabled') || node.getAttribute('aria-disabled') === 'true';
-        const checked = node.hasAttribute('checked') || node.getAttribute('aria-checked') === 'true';
-        const expanded = node.getAttribute('aria-expanded') === 'true';
-        const selected = node.hasAttribute('selected') || node.getAttribute('aria-selected') === 'true';
+        const disabled = hasAttr(node, 'disabled') || getAttr(node, 'aria-disabled') === 'true';
+        const checked = hasAttr(node, 'checked') || getAttr(node, 'aria-checked') === 'true';
+        const expanded = getAttr(node, 'aria-expanded') === 'true';
+        const selected = hasAttr(node, 'selected') || getAttr(node, 'aria-selected') === 'true';
 
         // Collision-free unique selector
         const selector = generateUniqueSelector(node, doc, (selectorIndex ??= buildSelectorIndex(doc)));
@@ -366,7 +412,7 @@ function collectActions(doc: MemoraDocument, options: SnapshotOptions, frame?: s
           node,
           item: {
             ...(frame ? { frame } : {}),
-            ...(node.getAttribute('id') ? { domId: node.getAttribute('id')! } : {}),
+            ...(getAttr(node, 'id') ? { domId: getAttr(node, 'id')! } : {}),
             tag,
             role: role || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag),
             text: text || `[Untitled ${tag}]`,
@@ -388,7 +434,7 @@ function collectActions(doc: MemoraDocument, options: SnapshotOptions, frame?: s
         });
       }
 
-      for (const child of node.childNodes) {
+      for (const child of node._kids) {
         walk(child, depth + 1);
       }
     }

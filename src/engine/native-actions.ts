@@ -1,3 +1,4 @@
+import { getAttr, hasAttr, removeAttr, setAttr } from '../dom/node.js';
 // Agent actions on the native engine (EngineAgentAPI.act): the event sequences a real browser fires
 // for a person's mouse and keyboard, dispatched through the page's DOM, with the page's default
 // actions (links, form submission, checkboxes, <option>s) run by MemoraPage.activate().
@@ -39,10 +40,10 @@ function ancestors(el: MemoraElement | null): MemoraElement[] {
 
 function isDisabled(el: MemoraElement): boolean {
   if (!['button', 'input', 'select', 'textarea', 'option', 'optgroup', 'fieldset'].includes(el.localName)) return false;
-  if (el.hasAttribute('disabled')) return true;
+  if (hasAttr(el, 'disabled')) return true;
   // a disabled <fieldset> disables its controls
   for (let cur = el.parentNode; cur && cur.nodeType === 1; cur = cur.parentNode) {
-    if (cur.localName === 'fieldset' && cur.hasAttribute('disabled')) return true;
+    if (cur.localName === 'fieldset' && hasAttr(cur, 'disabled')) return true;
   }
   return false;
 }
@@ -116,7 +117,7 @@ async function mouseClick(page: MemoraPage, el: MemoraElement, opts: ActOptions,
   if (button === 'middle') {
     fire(page, el, 'PointerEvent', 'auxclick', { ...base, buttons: 0 });
     // middle-click on a link opens it in a background tab
-    const link = ancestors(el).find(a => a.localName === 'a' && a.hasAttribute('href'));
+    const link = ancestors(el).find(a => a.localName === 'a' && hasAttr(a, 'href'));
     const href = link?.getAttribute('href') || '';
     if (link && page.onPopup && !href.startsWith('#') && !/^javascript:/i.test(href)) {
       page.onPopup(new URL(href, page.url).toString(), { foreground: false, opener: page });
@@ -206,11 +207,11 @@ function parseChord(chord: string): { mods: KeyModifier[]; key: string } {
 // Focusable elements in sequential navigation order: positive tabindex ascending, then tree order
 function tabOrder(page: MemoraPage): MemoraElement[] {
   const all = page.document.querySelectorAll('*').filter(el =>
-    isFocusable(el) && !isDisabled(el) && isElementRendered(el) && Number(el.getAttribute('tabindex') ?? '0') >= 0
-    && !(el.localName === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden'));
-  const positive = all.filter(el => Number(el.getAttribute('tabindex') ?? '0') > 0)
-    .sort((a, b) => Number(a.getAttribute('tabindex')) - Number(b.getAttribute('tabindex')));
-  return [...positive, ...all.filter(el => !(Number(el.getAttribute('tabindex') ?? '0') > 0))];
+    isFocusable(el) && !isDisabled(el) && isElementRendered(el) && Number(getAttr(el, 'tabindex') ?? '0') >= 0
+    && !(el.localName === 'input' && (getAttr(el, 'type') || '').toLowerCase() === 'hidden'));
+  const positive = all.filter(el => Number(getAttr(el, 'tabindex') ?? '0') > 0)
+    .sort((a, b) => Number(getAttr(a, 'tabindex')) - Number(getAttr(b, 'tabindex')));
+  return [...positive, ...all.filter(el => !(Number(getAttr(el, 'tabindex') ?? '0') > 0))];
 }
 
 function moveCaret(el: MemoraElement, to: (len: number, pos: number) => number, extend: boolean): void {
@@ -255,7 +256,7 @@ async function pressKey(page: MemoraPage, chord: string): Promise<void> {
       else if (editable && editable.localName === 'textarea') editText(page, editable, '\n', 'insert');
       else if (editable && (editable as any).isContentEditable) editText(page, editable, '\n', 'insert');
       else if (editable && editable.localName === 'input') await implicitSubmit(page, editable);
-      else if (target.localName === 'a' || target.localName === 'button' || (target.localName === 'input' && /^(submit|button|reset|image)$/i.test(target.getAttribute('type') || ''))) await page.activate(target, { detail: 0 });
+      else if (target.localName === 'a' || target.localName === 'button' || (target.localName === 'input' && /^(submit|button|reset|image)$/i.test(getAttr(target, 'type') || ''))) await page.activate(target, { detail: 0 });
     } else if (k === 'Tab') {
       const order = tabOrder(page);
       if (order.length) {
@@ -272,7 +273,7 @@ async function pressKey(page: MemoraPage, chord: string): Promise<void> {
     } else if (editable && (k === 'ArrowLeft' || k === 'ArrowRight' || k === 'Home' || k === 'End')) {
       const multiline = editable.localName === 'textarea' || (editable as any).isContentEditable;
       moveCaret(editable, (len, pos) => k === 'ArrowLeft' ? pos - 1 : k === 'ArrowRight' ? pos + 1 : k === 'Home' ? (multiline ? pos - (currentText(editable).slice(0, pos).split('\n').pop() || '').length : 0) : len, state.shiftKey);
-    } else if (k === ' ' && !editable && (target.localName === 'button' || (target.localName === 'input' && /^(checkbox|radio|submit|button|reset|image)$/i.test(target.getAttribute('type') || '')))) {
+    } else if (k === ' ' && !editable && (target.localName === 'button' || (target.localName === 'input' && /^(checkbox|radio|submit|button|reset|image)$/i.test(getAttr(target, 'type') || '')))) {
       // Space activates buttons and checkboxes when the key is released
       activateOnKeyUp = target;
     } else if (def.text && def.text !== '\r' && !shortcut && !state.altKey) {
@@ -297,18 +298,18 @@ function isEditable(el: MemoraElement): boolean {
   if (el.localName === 'textarea') return true;
   if ((el as any).isContentEditable) return true;
   if (el.localName !== 'input') return false;
-  const t = (el.getAttribute('type') || 'text').toLowerCase();
+  const t = (getAttr(el, 'type') || 'text').toLowerCase();
   return !['checkbox', 'radio', 'file', 'submit', 'button', 'reset', 'image', 'hidden', 'range', 'color'].includes(t);
 }
 
 function assertWritable(el: MemoraElement): void {
   if (isDisabled(el)) throw new Error('Element is disabled');
-  if (el.hasAttribute('readonly') && el.localName !== 'div') throw new Error('Element is read-only');
+  if (hasAttr(el, 'readonly') && el.localName !== 'div') throw new Error('Element is read-only');
 }
 
 async function fill(page: MemoraPage, el: MemoraElement, value: string): Promise<void> {
   if (el.localName === 'select') throw new Error('Element is a <select>: use the "select" action');
-  const type = (el.getAttribute('type') || '').toLowerCase();
+  const type = (getAttr(el, 'type') || '').toLowerCase();
   const settable = el.localName === 'input' && ['range', 'color', 'hidden'].includes(type);
   if (!isEditable(el) && !settable) throw new Error(`Element is not an <input>, <textarea> or [contenteditable] element that can be filled`);
   assertWritable(el);
@@ -383,7 +384,7 @@ async function selectOptions(page: MemoraPage, el: MemoraElement, wanted: string
     return;
   }
   if (isDisabled(select)) throw new Error('Element is disabled');
-  const multiple = select.hasAttribute('multiple');
+  const multiple = hasAttr(select, 'multiple');
   if (!multiple && wanted.length > 1) throw new Error('Cannot select multiple options in a single <select>');
   const options = select.querySelectorAll('option');
   const chosen: MemoraElement[] = [];
@@ -398,8 +399,8 @@ async function selectOptions(page: MemoraPage, el: MemoraElement, wanted: string
   }
   focusElement(page, select);
   for (const o of options) {
-    if (chosen.includes(o)) o.setAttribute('selected', '');
-    else o.removeAttribute('selected');
+    if (chosen.includes(o)) setAttr(o, 'selected', '');
+    else removeAttr(o, 'selected');
   }
   fire(page, select, 'Event', 'input', { cancelable: false });
   fire(page, select, 'Event', 'change', { cancelable: false });
@@ -411,10 +412,10 @@ function checkable(el: MemoraElement): { el: MemoraElement; kind: 'checkbox' | '
     const ctl = (el as any).control as MemoraElement | null;
     if (ctl) target = ctl;
   }
-  const type = (target.getAttribute('type') || '').toLowerCase();
+  const type = (getAttr(target, 'type') || '').toLowerCase();
   if (target.localName === 'input' && (type === 'checkbox' || type === 'radio')) return { el: target, kind: type };
-  const role = (target.getAttribute('role') || '').toLowerCase();
-  if (['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio', 'option'].includes(role) || target.hasAttribute('aria-checked')) {
+  const role = (getAttr(target, 'role') || '').toLowerCase();
+  if (['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio', 'option'].includes(role) || hasAttr(target, 'aria-checked')) {
     return { el: target, kind: role === 'radio' || role === 'menuitemradio' ? 'radio' : 'aria' };
   }
   const inner = el.querySelector('input[type="checkbox"], input[type="radio"]');
@@ -423,8 +424,8 @@ function checkable(el: MemoraElement): { el: MemoraElement; kind: 'checkbox' | '
 }
 
 function isChecked(c: { el: MemoraElement; kind: string }): boolean {
-  if (c.el.localName === 'input') return c.el.hasAttribute('checked');
-  return (c.el.getAttribute('aria-checked') || c.el.getAttribute('aria-selected')) === 'true';
+  if (c.el.localName === 'input') return hasAttr(c.el, 'checked');
+  return (getAttr(c.el, 'aria-checked') || getAttr(c.el, 'aria-selected')) === 'true';
 }
 
 async function setChecked(page: MemoraPage, el: MemoraElement, want: boolean, opts: ActOptions): Promise<void> {
@@ -462,9 +463,9 @@ function scroll(page: MemoraPage, el: MemoraElement | null, opts: ActOptions): v
 }
 
 function isDraggable(el: MemoraElement): boolean {
-  const d = el.getAttribute('draggable');
+  const d = getAttr(el, 'draggable');
   if (d !== null) return d.toLowerCase() === 'true';
-  return (el.localName === 'a' && el.hasAttribute('href')) || el.localName === 'img';
+  return (el.localName === 'a' && hasAttr(el, 'href')) || el.localName === 'img';
 }
 
 async function drag(page: MemoraPage, source: MemoraElement, dest: MemoraElement): Promise<void> {
@@ -483,7 +484,7 @@ async function drag(page: MemoraPage, source: MemoraElement, dest: MemoraElement
   const dragged = ancestors(source).find(isDraggable);
   const dataTransfer = page.sandbox.evaluateRaw('new DataTransfer()');
   if (dragged && downOk) {
-    if (dragged.localName === 'a') dataTransfer.setData('text/uri-list', (dragged as any).href || dragged.getAttribute('href'));
+    if (dragged.localName === 'a') dataTransfer.setData('text/uri-list', (dragged as any).href || getAttr(dragged, 'href'));
     const dragInit = (p: typeof from, extra: Record<string, any> = {}) => ({ ...p, button: 0, buttons: 1, dataTransfer, ...extra });
     if (fire(page, dragged, 'DragEvent', 'dragstart', dragInit(from))) {
       // the pointer stream is taken over by the drag

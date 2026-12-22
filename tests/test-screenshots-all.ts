@@ -77,7 +77,8 @@ async function main() {
     const shot = await call('memora_screenshot', {});
     assert.equal(shot.isError, false, shot.text);
     assert.match(shot.text, /^data:image\/png;base64,/);
-    assert.deepEqual(pngSize(Buffer.from(shot.text.split(',')[1], 'base64')), [1280, 720]);
+    // MCP native engine uses DEFAULT_VIEWPORT (1280x800) from src/engine/agent-api.ts
+    assert.deepEqual(pngSize(Buffer.from(shot.text.split(',')[1], 'base64')), [1280, 800]);
     await mcp.close();
     console.log('  ✓ MCP (native engine): memora_screenshot');
   }

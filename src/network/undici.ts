@@ -28,3 +28,5 @@ function lite<T>(path: string, pick: (mod: any) => T, fallback: (u: typeof Undic
 export const fetch: typeof Undici.fetch = lite('undici/lib/web/fetch/index.js', m => m.fetch, u => u.fetch);
 export const Agent: typeof Undici.Agent = lite('undici/lib/dispatcher/agent.js', m => m, u => u.Agent);
 export type Dispatcher = Undici.Dispatcher;
+export const Client: typeof Undici.Client = lite('undici/lib/dispatcher/client.js', m => m, u => u.Client);
+export const buildConnector: typeof Undici.buildConnector = lite('undici/lib/core/connect.js', m => m, u => u.buildConnector);

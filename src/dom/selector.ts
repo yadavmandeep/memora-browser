@@ -1,25 +1,25 @@
 import * as CSSselect from 'css-select';
 import type { Options } from 'css-select';
-import { MemoraNode, MemoraElement, setSelectorEngine } from './node.js';
+import { MemoraNode, MemoraElement, setSelectorEngine, getAttr, hasAttr, isTag, textOf } from './node.js';
 
 export type Adapter<Node, ElementNode extends Node> = NonNullable<Options<Node, ElementNode>['adapter']>;
 
 // Custom adapter connecting css-select to Memora's ultra-fast DOM
 export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
   isTag(node: MemoraNode): node is MemoraElement {
-    return node instanceof MemoraElement && !node.localName.startsWith('#');
+    return isTag(node);
   },
 
   getAttributeValue(elem: MemoraElement, name: string): string | undefined {
-    return elem.getAttribute(name) ?? undefined;
+    return getAttr(elem, name) ?? undefined;
   },
 
   getChildren(node: MemoraNode): MemoraNode[] {
-    return node.childNodes;
+    return node._kids;
   },
 
   getName(elem: MemoraElement): string {
-    return elem.localName.toLowerCase();
+    return elem.localName;
   },
 
   getParent(node: MemoraElement): MemoraNode | null {
@@ -27,16 +27,16 @@ export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
   },
 
   getSiblings(node: MemoraNode): MemoraNode[] {
-    return node.parentNode ? node.parentNode.childNodes : [node];
+    return node.parentNode ? node.parentNode._kids : [node];
   },
 
   prevElementSibling(node: MemoraNode): MemoraElement | null {
     if (!node.parentNode) return null;
-    const siblings = node.parentNode.childNodes;
+    const siblings = node.parentNode._kids;
     const idx = siblings.indexOf(node);
     for (let i = idx - 1; i >= 0; i--) {
       const sibling = siblings[i];
-      if (sibling instanceof MemoraElement && !sibling.localName.startsWith('#')) {
+      if (isTag(sibling)) {
         return sibling;
       }
     }
@@ -44,11 +44,11 @@ export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
   },
 
   getText(node: MemoraNode): string {
-    return node.textContent;
+    return textOf(node);
   },
 
   hasAttrib(elem: MemoraElement, name: string): boolean {
-    return elem.hasAttribute(name);
+    return hasAttr(elem, name);
   },
 
   removeSubsets(nodes: MemoraNode[]): MemoraNode[] {
@@ -68,19 +68,20 @@ export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
   },
 
   existsOne(test: (elem: MemoraElement) => boolean, elems: MemoraNode[]): boolean {
-    return elems.some(elem => (elem instanceof MemoraElement && !elem.localName.startsWith('#') && test(elem)) || 
-      this.existsOne(test, elem.childNodes));
+    return elems.some(elem => (isTag(elem) && test(elem)) || 
+      this.existsOne(test, elem._kids));
   },
 
   findAll(test: (elem: MemoraElement) => boolean, nodes: MemoraNode[]): MemoraElement[] {
     const result: MemoraElement[] = [];
     const walk = (items: MemoraNode[]) => {
-      for (const item of items) {
-        if (item instanceof MemoraElement && !item.localName.startsWith('#')) {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (isTag(item)) {
           if (test(item)) {
             result.push(item);
           }
-          walk(item.childNodes);
+          walk(item._kids);
         }
       }
     };
@@ -89,10 +90,11 @@ export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
   },
 
   findOne(test: (elem: MemoraElement) => boolean, nodes: MemoraNode[]): MemoraElement | null {
-    for (const item of nodes) {
-      if (item instanceof MemoraElement && !item.localName.startsWith('#')) {
+    for (let i = 0; i < nodes.length; i++) {
+      const item = nodes[i];
+      if (isTag(item)) {
         if (test(item)) return item;
-        const sub = this.findOne(test, item.childNodes);
+        const sub = this.findOne(test, item._kids);
         if (sub) return sub;
       }
     }
@@ -102,7 +104,7 @@ export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
 
 export function selectOne(selector: string, root: MemoraNode): MemoraElement | null {
   try {
-    return CSSselect.selectOne(selector, root.childNodes, { adapter: memoraAdapter }) ?? null;
+    return CSSselect.selectOne(selector, root._kids, { adapter: memoraAdapter }) ?? null;
   } catch (err) {
     return null;
   }
@@ -110,7 +112,7 @@ export function selectOne(selector: string, root: MemoraNode): MemoraElement | n
 
 export function selectAll(selector: string, root: MemoraNode): MemoraElement[] {
   try {
-    return CSSselect.selectAll(selector, root.childNodes, { adapter: memoraAdapter });
+    return CSSselect.selectAll(selector, root._kids, { adapter: memoraAdapter });
   } catch (err) {
     return [];
   }

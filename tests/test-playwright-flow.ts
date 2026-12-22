@@ -2,6 +2,8 @@
 // existing page + context.newPage(), goto(waitUntil: load), $$eval, title, fill/click form,
 // repeated navigation (leak / hang check), goBack, close.
 import http from 'node:http';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import { AddressInfo } from 'node:net';
 import { chromium } from 'playwright-core';
@@ -9,6 +11,10 @@ import { MemoraBrowser } from '../src/index.js';
 import { CDPServer } from '../src/cdp/server.js';
 
 const PORT = 9244;
+
+// The leak check compares live memory, so it needs a real collection (global.gc only exists with --expose-gc)
+v8.setFlagsFromString('--expose-gc');
+const collectGarbage = vm.runInNewContext('gc') as () => void;
 
 const pages: Record<string, (q: URLSearchParams) => string> = {
   '/': () => `<!DOCTYPE html><html><head><title>Home</title></head><body>
@@ -139,7 +145,7 @@ try {
 
   await step('50x goto on the same page (no hang / leak)', async () => {
     const urls = ['/', '/a', '/b', '/form'];
-    global.gc?.();
+    collectGarbage();
     const heapBefore = process.memoryUsage().heapUsed;
     const t0 = Date.now();
     for (let i = 0; i < 50; i++) {
@@ -150,7 +156,7 @@ try {
       assert.ok((await fresh.title()).length > 0);
     }
     const ms = Date.now() - t0;
-    global.gc?.();
+    collectGarbage();
     const heapAfter = process.memoryUsage().heapUsed;
     const growthMb = (heapAfter - heapBefore) / 1024 / 1024;
     console.log(`    50 navigations in ${ms} ms (${(ms / 50).toFixed(1)} ms/page), heap growth ${growthMb.toFixed(1)} MB`);
@@ -160,6 +166,13 @@ try {
   await step('page.close()', async () => {
     await fresh.close();
     assert.equal(context.pages().length, 1);
+  });
+
+  await step('server stop() disconnects a client that is still connected', async () => {
+    const disconnected = new Promise<void>((r) => pw.once('disconnected', () => r()));
+    let timer: NodeJS.Timeout;
+    const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('stop() still pending after 5 s')), 5000); });
+    await Promise.race([Promise.all([cdp.stop(), disconnected]), late]).finally(() => clearTimeout(timer));
   });
 
   await pw.close();

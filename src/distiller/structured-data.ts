@@ -1,4 +1,4 @@
-import { MemoraDocument, MemoraElement } from '../dom/node.js';
+import { MemoraDocument, MemoraElement, getAttr } from '../dom/node.js';
 
 export interface StructuredPageData {
   url: string;
@@ -24,9 +24,9 @@ export function extractStructuredData(doc: MemoraDocument, url: string): Structu
   // 1. Process <meta> tags
   const metaTags = doc.querySelectorAll('meta');
   for (const meta of metaTags) {
-    const name = meta.getAttribute('name')?.toLowerCase();
-    const prop = meta.getAttribute('property')?.toLowerCase();
-    const content = meta.getAttribute('content') || meta.getAttribute('value') || '';
+    const name = getAttr(meta, 'name')?.toLowerCase();
+    const prop = getAttr(meta, 'property')?.toLowerCase();
+    const content = getAttr(meta, 'content') || getAttr(meta, 'value') || '';
 
     if (!content) continue;
 
@@ -49,13 +49,13 @@ export function extractStructuredData(doc: MemoraDocument, url: string): Structu
   // 2. Canonical link
   const canonicalEl = doc.querySelector('link[rel="canonical"]');
   if (canonicalEl) {
-    result.canonical = canonicalEl.getAttribute('href') || undefined;
+    result.canonical = getAttr(canonicalEl, 'href') || undefined;
   }
 
   // 3. JSON-LD scripts (<script type="application/ld+json">)
   const scripts = doc.querySelectorAll('script');
   for (const s of scripts) {
-    const type = s.getAttribute('type');
+    const type = getAttr(s, 'type');
     if (type === 'application/ld+json') {
       const txt = s.textContent.trim();
       if (txt) {
@@ -163,7 +163,7 @@ export function extractLinks(doc: MemoraDocument, url: string): LinksGraph {
 
   const anchorEls = doc.querySelectorAll('a[href]');
   for (const a of anchorEls) {
-    const rawHref = a.getAttribute('href') || '';
+    const rawHref = getAttr(a, 'href') || '';
     if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:') || rawHref.startsWith('mailto:') || rawHref.startsWith('tel:')) {
       continue;
     }

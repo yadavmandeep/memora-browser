@@ -1,5 +1,5 @@
 import { parseHTML } from '../dom/parser.js';
-import { MemoraElement } from '../dom/node.js';
+import { MemoraElement, getAttr, isElement, removeAttr, setAttr } from '../dom/node.js';
 import type { FlightDomSnapshot } from './types.js';
 
 export const DEFAULT_SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024;
@@ -24,7 +24,7 @@ export function absolutizeCssUrls(css: string, sheetUrl: string): string {
 
 function walk(el: MemoraElement, fn: (e: MemoraElement) => void): void {
   fn(el);
-  for (const c of [...el.childNodes]) if (c instanceof MemoraElement) walk(c, fn);
+  for (const c of [...el._kids]) if (isElement(c)) walk(c, fn);
 }
 
 // Builds a replay-safe, self-contained copy of a page: no script can run when it is opened
@@ -48,22 +48,22 @@ export function buildDomSnapshot(opts: {
   if (root) {
     walk(root, (el) => {
       const tag = el.localName;
-      if (tag === 'script' || tag === 'noscript' || (tag === 'meta' && /refresh/i.test(el.getAttribute('http-equiv') || ''))) {
+      if (tag === 'script' || tag === 'noscript' || (tag === 'meta' && /refresh/i.test(getAttr(el, 'http-equiv') || ''))) {
         toRemove.push(el);
         return;
       }
       for (const name of el.getAttributeNames()) {
-        const value = el.getAttribute(name) || '';
-        if (/^on/i.test(name)) el.removeAttribute(name);
-        else if (/^(href|src|action|formaction|xlink:href)$/i.test(name) && /^\s*javascript:/i.test(value)) el.removeAttribute(name);
+        const value = getAttr(el, name) || '';
+        if (/^on/i.test(name)) removeAttr(el, name);
+        else if (/^(href|src|action|formaction|xlink:href)$/i.test(name) && /^\s*javascript:/i.test(value)) removeAttr(el, name);
       }
-      if (tag === 'link' && /(^|\s)stylesheet(\s|$)/i.test(el.getAttribute('rel') || '')) {
+      if (tag === 'link' && /(^|\s)stylesheet(\s|$)/i.test(getAttr(el, 'rel') || '')) {
         let abs = '';
-        try { abs = new URL(el.getAttribute('href') || '', opts.url).toString(); } catch {}
+        try { abs = new URL(getAttr(el, 'href') || '', opts.url).toString(); } catch {}
         const css = sheets.get(abs);
         if (css !== undefined) {
           const style = doc.createElement('style');
-          style.setAttribute('data-orbis-inlined', abs);
+          setAttr(style, 'data-orbis-inlined', abs);
           style.textContent = absolutizeCssUrls(css, abs);
           el.parentNode?.insertBefore(style, el);
           toRemove.push(el);
@@ -77,11 +77,11 @@ export function buildDomSnapshot(opts: {
   const head = doc.querySelector('head');
   if (head) {
     const base = doc.createElement('base');
-    base.setAttribute('href', /^https?:/i.test(opts.url) ? opts.url : 'about:blank');
-    head.insertBefore(base, head.childNodes[0] ?? null);
+    setAttr(base, 'href', /^https?:/i.test(opts.url) ? opts.url : 'about:blank');
+    head.insertBefore(base, head._kids[0] ?? null);
     for (const css of unlinked) {
       const style = doc.createElement('style');
-      style.setAttribute('data-orbis-inlined', 'cssom');
+      setAttr(style, 'data-orbis-inlined', 'cssom');
       style.textContent = css;
       head.appendChild(style);
       inlined++;
@@ -111,9 +111,9 @@ export function linkedStylesheetUrls(html: string, pageUrl: string, limit = 8): 
   const doc = parseHTML(html);
   const out: string[] = [];
   for (const el of doc.querySelectorAll('link')) {
-    if (!/(^|\s)stylesheet(\s|$)/i.test(el.getAttribute('rel') || '')) continue;
+    if (!/(^|\s)stylesheet(\s|$)/i.test(getAttr(el, 'rel') || '')) continue;
     try {
-      const abs = new URL(el.getAttribute('href') || '', pageUrl).toString();
+      const abs = new URL(getAttr(el, 'href') || '', pageUrl).toString();
       if (/^https?:/i.test(abs) && !out.includes(abs)) out.push(abs);
     } catch {}
     if (out.length >= limit) break;

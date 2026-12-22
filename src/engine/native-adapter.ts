@@ -1,3 +1,4 @@
+import { getAttr } from '../dom/node.js';
 import { MemoraBrowser } from './browser.js';
 import { MemoraPage } from './page.js';
 import { NetworkMonitor } from '../network/network-log.js';
@@ -502,7 +503,7 @@ export class NativeEngineAdapter implements EngineAgentAPI {
       return null;
     }
     if (!el) return null;
-    return { tag: el.localName.toLowerCase(), type: el.getAttribute('type'), inForm: !!page.formOwner(el) };
+    return { tag: el.localName.toLowerCase(), type: getAttr(el, 'type'), inForm: !!page.formOwner(el) };
   }
 
   public async inspect(): Promise<SemanticPageSnapshot> {

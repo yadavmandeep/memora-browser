@@ -631,7 +631,10 @@ export class CDPServer {
           }
           resolve();
         });
+        this.httpServer.closeAllConnections();
       });
+      // wss.close() only stops new connections and then waits for the clients to leave
+      for (const client of this.wss.clients) client.terminate();
     });
   }
 

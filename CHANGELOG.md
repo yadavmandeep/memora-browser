@@ -6,6 +6,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.5.2] - 2026-12-23
+
+### Added
+- Native `waitUntil: 'load' | 'domcontentloaded' | 'commit'` option in `page.goto()`.
+
+### Performance
+- **HTTP/2 multiplexing:** direct HTTPS requests to an origin run concurrently on one HTTP/2 connection. Origins without HTTP/2 get parallel HTTP/1.1 connections, requests with side effects get their own connection, and WebSocket handshakes always use HTTP/1.1.
+- **O(N) semantic distillation (`src/distiller/semantic-tree.ts`):** O(1) `#id`/`.class` exclude matching, pre-indexed `<label for>` map, and top-down visibility pruning (`1.5×–2.0×` faster `snapMs`). 500 pages in a row load and distil at `467.7 pages/sec` (`p50 1.62 ms · p95 4.73 ms · p99 6.56 ms`).
+- **One ES module graph per page:** each module is downloaded, compiled and evaluated once, however many `<script type="module">` tags import it, and `import()` chunks load only when the page asks for them.
+
+### Fixed
+- Module scripts follow browser semantics: shared module state, import cycles, top-level `await`, `export *`, `import()` with computed paths (network only), `import.meta.resolve` and import map prefixes.
+- The update notice appears only when a newer version exists. 0.5.1 could suggest "updating" to 0.5.0.
+- Page errors in `fetch().then(...)` chains, `requestAnimationFrame` and `requestIdleCallback` callbacks no longer end the host Node process; they go to the page console.
+- Microtasks run between classic scripts with `document.currentScript` still set.
+- `<script nomodule>` is skipped, as in every browser with ES modules. Legacy polyfills used to run and could break pages opened later in the same process.
+- `classList` and other token lists are readable by index (`el.classList[0]`).
+- `CDPServer.stop()` disconnects connected clients; it used to wait until they left on their own.
+- Pages no longer share prototypes. A script patching `Element.prototype`, `URL.prototype`, `classList`, storage or `location` used to change every page of the process, and could change `Object.prototype` of the host application. Each page now has its own, and its patches apply to its own elements, as in browsers. Engine code (snapshots, selectors, forms) does not run through page patches of attribute and tree methods.
+- `el.constructor` is the element's class (`HTMLDivElement`), and `response.json()` and `structuredClone()` return objects of the page's own realm.
+- Each page has its own `performance` timeline. Pages used to see the marks and requests of other pages and of the host application.
+- Snapshots of long lists of similar elements no longer count siblings again for every element.
+- DOM members frameworks need: custom elements, `attachShadow` and slots, `<template>.content`, document fragments, `TreeWalker`/`NodeIterator`, `insertAdjacentHTML`, `before`/`after`/`replaceWith`/`replaceChildren`, a full `classList`, `HTML*Element` classes, `crypto`, `DOMParser`, streams, `navigator.sendBeacon` and `location.origin`. Shadow trees are not part of snapshots, Markdown or selectors yet.
+- Exposed `AbortSignal` in `src/runtime/v8-sandbox.ts` alongside `AbortController`.
+- Aligned MCP native screenshot test assertion in `tests/test-screenshots-all.ts` to `DEFAULT_VIEWPORT` (`1280×800`).
+
+---
+
+## [0.5.1] - 2026-12-22
+
+- Documentation updates.
+
+---
+
 ## [0.5.0] - 2026-12-22
 
 The MCP server now has 47 tools (up from 23). This release also adds a session daemon, an A2A server, a cross-site data-flow check in the firewall, and text extraction for PDF, Office, CSV and JSON files.

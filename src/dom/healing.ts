@@ -1,4 +1,4 @@
-import { MemoraDocument, MemoraElement } from './node.js';
+import { MemoraDocument, MemoraElement, getAttr } from './node.js';
 import { SemanticPageSnapshot, InteractiveElement } from '../types/index.js';
 
 export interface HealedLocator {
@@ -36,11 +36,11 @@ export class SelfHealingLocator {
     const targetText = (targetClue?.text || target.replace(/^[#.@]/, '')).trim().toLowerCase();
     if (targetText.length >= 2) {
       for (const el of allInteractive) {
-        const text = (el.textContent || el.getAttribute('value') || '').trim().toLowerCase();
+        const text = (el.textContent || getAttr(el, 'value') || '').trim().toLowerCase();
         if (text === targetText || (text.includes(targetText) && targetText.length > 3)) {
           const tag = el.localName.toLowerCase();
-          const selector = el.getAttribute('id')
-            ? `#${el.getAttribute('id')}`
+          const selector = getAttr(el, 'id')
+            ? `#${getAttr(el, 'id')}`
             : `${tag}:has-text("${el.textContent.trim().slice(0, 30)}")`;
           return {
             originalTarget: target,
@@ -57,9 +57,9 @@ export class SelfHealingLocator {
     if (targetClue?.name || targetText) {
       const searchName = (targetClue?.name || targetText).toLowerCase();
       for (const el of allInteractive) {
-        const aria = (el.getAttribute('aria-label') || '').trim().toLowerCase();
+        const aria = (getAttr(el, 'aria-label') || '').trim().toLowerCase();
         if (aria && (aria === searchName || aria.includes(searchName))) {
-          const selector = `[aria-label="${el.getAttribute('aria-label')}"]`;
+          const selector = `[aria-label="${getAttr(el, 'aria-label')}"]`;
           return {
             originalTarget: target,
             healedSelector: selector,
@@ -75,9 +75,9 @@ export class SelfHealingLocator {
     if (targetClue?.placeholder || targetText) {
       const searchPlaceholder = (targetClue?.placeholder || targetText).toLowerCase();
       for (const el of allInteractive) {
-        const ph = (el.getAttribute('placeholder') || '').trim().toLowerCase();
+        const ph = (getAttr(el, 'placeholder') || '').trim().toLowerCase();
         if (ph && (ph === searchPlaceholder || ph.includes(searchPlaceholder))) {
-          const selector = `input[placeholder="${el.getAttribute('placeholder')}"]`;
+          const selector = `input[placeholder="${getAttr(el, 'placeholder')}"]`;
           return {
             originalTarget: target,
             healedSelector: selector,

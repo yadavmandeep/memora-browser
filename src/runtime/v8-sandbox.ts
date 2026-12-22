@@ -1,10 +1,13 @@
+import { selectAll } from '../dom/selector.js';
 import vm from 'node:vm';
-import { MemoraDocument, MemoraElement } from '../dom/node.js';
+import { webcrypto } from 'node:crypto';
+import { MemoraDocument, MemoraElement, REALM } from '../dom/node.js';
 import { PageFormData, PageDataTransfer } from './file-api.js';
 import { createPageWebSocketClass, PageWebSocket, InnerWebSocket } from './websocket.js';
+import { PageRealm, defineLazy, REALM_INTRINSICS_SOURCE } from './realm.js';
 import { undiciFull } from '../network/undici.js';
 import { generateStealthScript } from '../stealth/fingerprint.js';
-import { transformInlineModule } from './esm-bundler.js';
+import { transformInlineModule } from './esm-loader.js';
 import { baselineEnv, evaluateMediaQuery, type SandboxEnv } from '../engine/native-emulation.js';
 import { installWindow, type WindowControl } from '../engine/native-window.js';
 
@@ -235,9 +238,15 @@ const JS_MIME_TYPES = new Set([
   'text/x-ecmascript', 'text/x-javascript',
 ]);
 
-export type ScriptKind = 'classic' | 'module' | 'data';
+// nomodule: a classic script for browsers without ES modules; every browser that has them skips it
+export type ScriptKind = 'classic' | 'module' | 'nomodule' | 'data';
 
 export function scriptKind(script: MemoraElement): ScriptKind {
+  const kind = declaredKind(script);
+  return kind === 'classic' && script.hasAttribute('nomodule') ? 'nomodule' : kind;
+}
+
+function declaredKind(script: MemoraElement): 'classic' | 'module' | 'data' {
   const typeAttr = script.getAttribute('type');
   if (typeAttr === null || typeAttr.trim() === '') {
     const lang = script.getAttribute('language');
@@ -261,7 +270,7 @@ export interface PageScript {
 // (external scripts are fetched and interleaved by MemoraPage)
 export function collectRunnableScripts(document: MemoraDocument): string[] {
   const out: string[] = [];
-  for (const script of document.querySelectorAll('script')) {
+  for (const script of selectAll('script', document)) {
     if (scriptKind(script) !== 'classic' && scriptKind(script) !== 'module') continue;
     if (script.hasAttribute('src')) continue;
     const code = script.textContent;
@@ -282,11 +291,18 @@ const MAX_TRACKED_TIMER_DELAY_MS = 1000;
 // A timer scheduled from a timer callback is nested one level deeper; polling loops stop
 // counting as pending work past this depth (like the browser's nesting-level clamp)
 const MAX_TRACKED_TIMER_NESTING = 10;
-const BODY_METHODS = ['json', 'text', 'arrayBuffer', 'blob', 'formData', 'bytes'];
 
 // Rejections nobody handles in page code (an async function throwing, an un-awaited fetch
 // failing) must not take the whole Node process down: they are reported to the page console.
 const contextPromiseProtos = new WeakMap<object, V8Sandbox>();
+// Object.prototype of each page realm: tells which page an error object came from
+const contextObjectProtos = new WeakMap<object, V8Sandbox>();
+function realmOf(value: any): V8Sandbox | undefined {
+  if (value === null || typeof value !== 'object') return undefined;
+  let proto = value;
+  for (let next = Object.getPrototypeOf(proto); next; next = Object.getPrototypeOf(proto)) proto = next;
+  return contextObjectProtos.get(proto);
+}
 const hostPagePromises = new WeakMap<object, V8Sandbox>();
 let rejectionGuardInstalled = false;
 
@@ -294,7 +310,7 @@ function installRejectionGuard(): void {
   if (rejectionGuardInstalled) return;
   rejectionGuardInstalled = true;
   process.on('unhandledRejection', (reason: any, promise: Promise<any>) => {
-    const owner = hostPagePromises.get(promise) || contextPromiseProtos.get(Object.getPrototypeOf(promise));
+    const owner = hostPagePromises.get(promise) || contextPromiseProtos.get(Object.getPrototypeOf(promise)) || realmOf(reason);
     if (owner) {
       owner.reportError('Uncaught (in promise)', reason);
       return;
@@ -315,8 +331,15 @@ function formatLogArg(a: any): string {
   return String(a);
 }
 
+const PROMISE_PROTO = new vm.Script('Promise.prototype');
+const OBJECT_PROTO = new vm.Script('Object.prototype');
+const REALM_INTRINSICS = new vm.Script(REALM_INTRINSICS_SOURCE);
+
 export class V8Sandbox {
   private context: vm.Context;
+  public readonly realm: PageRealm;
+  // The object behind the page's globalThis. Defining a global here skips the vm module's slow property interceptors
+  public get globals(): any { return this.context; }
   private document: MemoraDocument;
   private url: URL;
   private pendingNavigation: string | null = null;
@@ -360,6 +383,7 @@ export class V8Sandbox {
     const locationObj = {
       get href(): string { return self.url.href; },
       set href(v: string) { navigate(v); },
+      get origin(): string { return self.url.origin; },
       get protocol(): string { return self.url.protocol; },
       get host(): string { return self.url.host; },
       get hostname(): string { return self.url.hostname; },
@@ -381,6 +405,13 @@ export class V8Sandbox {
       platform: 'Win32',
       cookieEnabled: true,
       get onLine(): boolean { return !self.env.offline; },
+      // Fire-and-forget POST: never delays load or settle
+      sendBeacon: (url: string, body?: any): boolean => {
+        const target = new URL(String(url), self.url);
+        if (!/^https?:$/.test(target.protocol)) throw new TypeError(`Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).`);
+        rawFetch(target.href, { method: 'POST', body, keepalive: true }).then((r: any) => r?.body?.cancel?.(), () => {});
+        return true;
+      },
     };
 
     const screenObj = {
@@ -397,8 +428,6 @@ export class V8Sandbox {
       location: locationObj,
       navigator: navigatorObj,
       screen: screenObj,
-      localStorage: this.localStorage,
-      sessionStorage: this.sessionStorage,
       console: {
         log: (...args: any[]) => this.log('log', args),
         warn: (...args: any[]) => this.log('warn', args),
@@ -413,17 +442,8 @@ export class V8Sandbox {
       queueMicrotask: (fn: () => void) => queueMicrotask(() => {
         try { fn(); } catch (err) { this.reportError('Uncaught', err); }
       }),
-      URL,
-      URLSearchParams,
-      Headers,
-      Request,
-      Response,
-      FormData: PageFormData,
-      AbortController,
-      Blob,
-      File,
-      DataTransfer: PageDataTransfer,
-      fetch: (input: any, init?: any) => this.trackedFetch(rawFetch, input, init),
+      crypto: this.pageCrypto(),
+      fetch: (input: any, init?: any) => this.toPagePromise(this.trackedFetch(rawFetch, input, init)),
       WebSocket: createPageWebSocketClass({
         open: (url, protocols) => {
           if (this.disposed) throw new DOMException('The page was unloaded', 'InvalidStateError');
@@ -450,7 +470,17 @@ export class V8Sandbox {
     installCodeGenGuard();
     this.context = vm.createContext(sandbox);
     installRejectionGuard();
-    contextPromiseProtos.set(vm.runInContext('Promise.prototype', this.context), this);
+    contextPromiseProtos.set(PROMISE_PROTO.runInContext(this.context), this);
+    contextObjectProtos.set(OBJECT_PROTO.runInContext(this.context), this);
+    // Documents of a page are parsed into its realm; others (a document built by the embedding application) join one now
+    this.realm = (document[REALM] as PageRealm | undefined) ?? new PageRealm();
+    this.realm.attach({
+      intrinsics: REALM_INTRINSICS.runInContext(this.context),
+      promise: host => this.toPagePromise(host),
+      track: work => this.track(work),
+    });
+    if (!document[REALM]) this.realm.place(document);
+    this.installPageClasses(sandbox);
     // window/self/top/parent aliases + window EventTarget, compiled once per process
     PRELUDE_SCRIPT.runInContext(this.context);
     WEB_APIS_SCRIPT.runInContext(this.context);
@@ -490,6 +520,24 @@ export class V8Sandbox {
     }
     // The stealth script replaces screen and redefines navigator.languages with constants
     this.windowControl.installAfterStealth();
+  }
+
+  // Web API classes and objects as this page's own (see realm.ts)
+  private installPageClasses(globals: any): void {
+    const { realm } = this;
+    const entries: Record<string, () => any> = {
+      FormData: () => realm.expose(PageFormData),
+      DataTransfer: () => realm.expose(PageDataTransfer),
+    };
+    for (const Host of [URL, URLSearchParams, Headers, Request, Response, AbortController, AbortSignal, Blob, File]) entries[Host.name] = () => realm.expose(Host as any);
+    let storage: ReturnType<typeof realm.facade> | undefined;
+    const storages = () => (storage ??= realm.facade('Storage', this.localStorage, this.sessionStorage));
+    entries.Storage = () => storages().Class;
+    entries.localStorage = () => storages().objects[0];
+    entries.sessionStorage = () => storages().objects[1];
+    defineLazy(globals, entries);
+    for (const name of ['location', 'navigator', 'screen', 'console', 'crypto']) Object.setPrototypeOf(globals[name], realm.objectProto);
+    Object.setPrototypeOf(globals.crypto.subtle, realm.objectProto);
   }
 
   private applyEnvToRealm(): void {
@@ -542,6 +590,12 @@ export class V8Sandbox {
   public callFunction(body: string, args: any[], timeoutMs: number = 30000): any {
     const fn = vm.runInContext(`(function() {\n${body}\n})`, this.context, { timeout: timeoutMs });
     return fn.apply(null, args);
+  }
+
+  // Runs one of the engine's own scripts, compiled once per process. No `timeout`: a watchdog thread per call costs more
+  // than these scripts take, and they do not run page code
+  public runEngineScript(script: vm.Script): any {
+    return script.runInContext(this.context);
   }
 
   // Evaluates code and returns the raw value (throws on error); used by CDP remote objects
@@ -599,6 +653,47 @@ export class V8Sandbox {
     }
   }
 
+  // Runs one classic script and the microtasks it queued; resolves when both are done
+  public async runScriptElement(script: PageScript): Promise<void> {
+    this.executeScriptElements([script]);
+    this.document.currentScript = script.element ?? null;
+    await new Promise<void>(r => setImmediate(r));
+    if (this.document.currentScript === script.element) this.document.currentScript = null;
+  }
+
+  // Runs host-driven page code (module evaluation) under the page script time limit
+  public runTimed<T>(fn: () => T): T | undefined {
+    if (this.disposed) return undefined;
+    Object.defineProperty(this.context, SCRIPT_RUNNER_GLOBAL, { value: fn, configurable: true, writable: false, enumerable: false });
+    try {
+      return RUN_SCRIPTS.runInContext(this.context, { timeout: SCRIPT_TIMEOUT_MS, displayErrors: false });
+    } catch (err: any) {
+      if (err?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') throw new Error(`Script terminated after ${SCRIPT_TIMEOUT_MS}ms`);
+      throw err;
+    } finally {
+      delete (this.context as any)[SCRIPT_RUNNER_GLOBAL];
+    }
+  }
+
+  // Compiles a strict function body inside the page realm
+  public compileFunction(body: string, params: string[], filename: string): Function {
+    return vm.runInContext(`(function (${params.join(', ')}) { "use strict"; ${body}\n})`, this.context, { filename });
+  }
+
+  // Wraps async host work as a function returning a page-realm promise. The work counts as pending page work
+  // (settle), and a rejection nobody handles is reported to the page console like any other
+  public pagePromise(work: (...args: any[]) => Promise<any>): (...args: any[]) => Promise<any> {
+    return (...args) => this.toPagePromise(this.track(work(...args)));
+  }
+
+  // Host promises handed to page code: a chain the page builds on one (fetch(url).then(...)) would be a host
+  // promise too, and its unhandled rejection would end the Node process instead of reaching the page console
+  private newPagePromise?: (host: Promise<any>, adopt: (v: any) => any) => Promise<any>;
+  private toPagePromise(host: Promise<any>): Promise<any> {
+    this.newPagePromise ??= vm.runInContext('((host, adopt) => new Promise((resolve, reject) => { host.then((v) => resolve(adopt(v)), reject); }))', this.context) as NonNullable<V8Sandbox['newPagePromise']>;
+    return this.newPagePromise(host, v => this.realm.adopt(v));
+  }
+
   // ---- console
 
   public log(type: V8ConsoleLog['type'], args: any[]): void {
@@ -626,6 +721,9 @@ export class V8Sandbox {
       if (this.disposed) return;
       const prevDepth = this.timerDepth;
       this.timerDepth = depth;
+      const doc = this.document;
+      const script = doc.currentScript;
+      doc.currentScript = null;
       try {
         if (callback) callback.apply(undefined, args);
         else vm.runInContext(source!, this.context);
@@ -633,6 +731,7 @@ export class V8Sandbox {
         this.reportError('Uncaught', err);
       } finally {
         this.timerDepth = prevDepth;
+        doc.currentScript = script;
         // removed after the callback so work it starts (fetch, nested timer) is already counted
         if (!repeat) this.removeTimer(id);
       }
@@ -685,23 +784,22 @@ export class V8Sandbox {
     const pageSignal: AbortSignal | undefined = init?.signal ?? undefined;
     const signal = pageSignal ? AbortSignal.any([pageSignal, this.abortController.signal]) : this.abortController.signal;
     const request = Promise.resolve()
-      .then(() => rawFetch(input, { ...(init || {}), signal }))
-      .then((resp: any) => {
-        // Body reads (response.json() / text() ...) are async work of the page too
-        if (resp && typeof resp === 'object') {
-          for (const m of BODY_METHODS) {
-            const orig = resp[m];
-            if (typeof orig !== 'function') continue;
-            Object.defineProperty(resp, m, {
-              value: (...a: any[]) => this.track(Promise.resolve().then(() => orig.apply(resp, a))),
-              configurable: true,
-              writable: true,
-            });
-          }
-        }
-        return resp;
-      });
+      .then(() => rawFetch(input, { ...(init || {}), signal }));
     return this.track(request);
+  }
+
+  // Web Crypto; subtle's promises become page-realm ones
+  private pageCrypto(): object {
+    const subtle: Record<string, Function> = {};
+    for (const name of Object.getOwnPropertyNames(Object.getPrototypeOf(webcrypto.subtle))) {
+      const fn = (webcrypto.subtle as any)[name];
+      if (name !== 'constructor' && typeof fn === 'function') subtle[name] = (...args: any[]) => this.toPagePromise(this.track(fn.apply(webcrypto.subtle, args)));
+    }
+    return {
+      getRandomValues: (array: any) => webcrypto.getRandomValues(array),
+      randomUUID: () => webcrypto.randomUUID(),
+      subtle,
+    };
   }
 
   public get pendingWork(): { fetches: number; timers: number } {
