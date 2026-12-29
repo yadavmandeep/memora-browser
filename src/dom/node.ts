@@ -1,4 +1,5 @@
 import { NodeType, BoundingRect } from '../types/index.js';
+import { assignedSlot } from './flat-tree.js';
 
 export type EventCallback = (event: any) => void;
 
@@ -40,6 +41,27 @@ export interface ElementReactions {
 let reactions: ElementReactions | null = null;
 export function setElementReactions(r: ElementReactions): void { reactions = r; }
 
+// MutationObserver bookkeeping (mutation-observer.ts); null while no page observes anything
+export interface MutationHooks {
+  children(parent: MemoraNode, added: MemoraNode[], removed: MemoraNode[], prev: MemoraNode | null, next: MemoraNode | null): void;
+  attribute(el: MemoraElement, name: string, old: string | null): void;
+  text(node: MemoraNode, old: string): void;
+}
+let mutations: MutationHooks | null = null;
+export function setMutationHooks(hooks: MutationHooks | null): void { mutations = hooks; }
+
+// Bumped when a <style> or stylesheet <link> changes, or enters or leaves a tree (style.ts)
+let sheetVersion = 0;
+export function styleSheetVersion(): number { return sheetVersion; }
+export function bumpStyleSheetVersion(): void { sheetVersion++; mutationVersion++; }
+const isSheetElement = (node: MemoraNode): boolean => node.nodeType === 1 && ((node as MemoraElement).localName === 'style' || (node as MemoraElement).localName === 'link');
+// Marks the way from a tree's root to its stylesheets, so that they are found without visiting every node
+function sheetMoved(node: MemoraNode, parent: MemoraNode): void {
+  sheetVersion++;
+  node._hasSheet = true;
+  for (let up: MemoraNode | null = parent; up && !up._hasSheet; up = up.parentNode) up._hasSheet = true;
+}
+
 // ---- Page realms (runtime/realm.ts)
 // Every page has its own prototypes for DOM nodes and Web API objects, so a page patching one changes neither other
 // pages nor the engine. They carry REALM, which leads from an object to its page. Documents parsed outside a page have
@@ -55,6 +77,14 @@ export interface ObjectRealm {
   adopt<T>(value: T): T;
   // Moves a subtree without a realm here (nodes the embedding application created itself)
   place(root: MemoraNode): void;
+  // <script> and <link> elements made by script that have not been started yet
+  readonly unstarted: Set<MemoraElement>;
+  // Starts those of them that are connected by now
+  startConnected(): void;
+  // Reports an error thrown by page code
+  report(err: unknown): void;
+  // Runs engine-driven page code (event listeners) under the page's time limit
+  run<T>(fn: () => T): T | undefined;
 }
 // `new Class(...args)` in the realm of `owner`
 export function make<T, A extends any[]>(owner: { readonly [REALM]?: ObjectRealm }, Class: new (...args: A) => T, ...args: A): T {
@@ -65,33 +95,89 @@ export function make<T, A extends any[]>(owner: { readonly [REALM]?: ObjectRealm
 // ---- Tree and attribute primitives. DOM members use these, never `this.setAttribute()` or `this.appendChild()`: those
 // may be page patches, which a browser's own members do not call either (a hook could recurse without end)
 export function insertNode<T extends MemoraNode>(parent: MemoraNode, child: T, ref: MemoraNode | null = null): T {
-  const before = ref && ref.parentNode === (parent as any) ? ref : null;
   // Inserting a fragment inserts its children and leaves it empty
   if (child.nodeType === 11) {
-    for (const node of [...child._kids]) insertNode(parent, node, before);
+    insertNodes(parent, child._kids, ref);
     return child;
   }
+  const before = ref && ref.parentNode === (parent as any) ? ref : null;
   if ((child as MemoraNode) === before) return child;
   if (child.parentNode) removeNode(child.parentNode, child);
+  mutations?.children(parent, [child], [], before ? before.previousSibling : parent.lastChild, before);
+  link(parent, child, before);
+  started(parent);
+  return child;
+}
+
+// Inserts several nodes as one mutation
+export function insertNodes(parent: MemoraNode, nodes: MemoraNode[], ref: MemoraNode | null = null): void {
+  const all = nodes.flatMap(n => (n.nodeType === 11 ? n._kids : [n]));
+  if (!all.length) return;
+  for (const n of all) if (n.parentNode) removeNode(n.parentNode, n);
+  const before = ref && ref.parentNode === (parent as any) ? ref : null;
+  mutations?.children(parent, all, [], before ? before.previousSibling : parent.lastChild, before);
+  for (const n of all) link(parent, n, before);
+  started(parent);
+}
+
+function link(parent: MemoraNode, child: MemoraNode, before: MemoraNode | null): void {
   child.parentNode = parent as any;
   // looked up after the removal: moving a node within its parent shifts the positions
   if (before) parent._kids.splice(parent._kids.indexOf(before), 0, child);
   else parent._kids.push(child);
   if (!child[REALM]) parent[REALM]?.place(child);
   mutationVersion++;
+  if (child._hasSheet || isSheetElement(child) || isSheetElement(parent)) sheetMoved(child, parent);
   reactions?.inserted(child);
-  return child;
+}
+
+function started(parent: MemoraNode): void {
+  const realm = parent[REALM];
+  if (realm?.unstarted.size) realm.startConnected();
 }
 
 export function removeNode<T extends MemoraNode>(parent: MemoraNode | null, child: T): T {
   const idx = parent ? parent._kids.indexOf(child) : -1;
   if (idx !== -1) {
+    mutations?.children(parent!, [], [child], parent!._kids[idx - 1] ?? null, parent!._kids[idx + 1] ?? null);
     parent!._kids.splice(idx, 1);
     child.parentNode = null;
     mutationVersion++;
+    if (child._hasSheet || isSheetElement(parent!)) sheetVersion++;
     reactions?.removed(child, parent!);
   }
   return child;
+}
+
+// Replaces every child as one mutation (innerHTML, textContent, replaceChildren)
+export function replaceAll(parent: MemoraNode, nodes: MemoraNode[]): void {
+  const all = nodes.flatMap(n => (n.nodeType === 11 ? n._kids : [n]));
+  for (const n of all) if (n.parentNode && n.parentNode !== (parent as any)) removeNode(n.parentNode, n);
+  const old = parent._kids;
+  if (!old.length && !all.length) return;
+  mutations?.children(parent, all, [...old], null, null);
+  for (const child of old) child.parentNode = null;
+  parent._kids = [];
+  mutationVersion++;
+  if (parent._hasSheet || isSheetElement(parent)) sheetVersion++;
+  if (reactions) for (const child of old) reactions.removed(child, parent);
+  for (const n of all) link(parent, n, null);
+  if (all.length) started(parent);
+}
+
+// Replaces one child by others as one mutation (replaceWith, replaceChild)
+export function replaceNode(parent: MemoraNode, old: MemoraNode, nodes: MemoraNode[]): void {
+  const all = nodes.flatMap(n => (n.nodeType === 11 ? n._kids : [n]));
+  for (const n of all) if (n !== old && n.parentNode) removeNode(n.parentNode, n);
+  const next = old.nextSibling;
+  mutations?.children(parent, all, [old], old.previousSibling, next);
+  parent._kids.splice(parent._kids.indexOf(old), 1);
+  old.parentNode = null;
+  mutationVersion++;
+  if (old._hasSheet || isSheetElement(parent)) sheetVersion++;
+  if (!all.includes(old)) reactions?.removed(old, parent);
+  for (const n of all) link(parent, n, next);
+  if (all.length) started(parent);
 }
 
 export function getAttr(el: MemoraElement, name: string): string | null {
@@ -104,17 +190,23 @@ export function hasAttr(el: MemoraElement, name: string): boolean {
 
 export function setAttr(el: MemoraElement, name: string, value: string): void {
   const key = name.toLowerCase();
-  const old = reactions && getAttr(el, key);
+  const old = reactions || mutations ? getAttr(el, key) : null;
+  mutations?.attribute(el, key, old);
   (el._attrs ??= new Map()).set(key, String(value));
   mutationVersion++;
+  if (el._hasSheet && isSheetElement(el)) sheetVersion++;
   reactions?.attribute(el, key, old, String(value));
+  if (key === 'src' || key === 'href') started(el);
 }
 
 export function removeAttr(el: MemoraElement, name: string): void {
   const key = name.toLowerCase();
-  const old = reactions && getAttr(el, key);
-  if (!el._attrs?.delete(key)) return;
+  const old = reactions || mutations ? getAttr(el, key) : null;
+  if (!el._attrs?.has(key)) return;
+  mutations?.attribute(el, key, old);
+  el._attrs.delete(key);
   mutationVersion++;
+  if (el._hasSheet && isSheetElement(el)) sheetVersion++;
   reactions?.attribute(el, key, old, null);
 }
 
@@ -130,7 +222,7 @@ export function isText(node: MemoraNode | null | undefined): node is MemoraTextN
   return !!node && node.nodeType === 3;
 }
 export function textOf(node: MemoraNode): string {
-  if (!isElement(node)) return (node as MemoraTextNode).data;
+  if (!isElement(node)) return (node as MemoraTextNode)._data;
   let text = '';
   const kids = node._kids;
   for (let i = 0; i < kids.length; i++) text += textOf(kids[i]);
@@ -141,6 +233,13 @@ export function textOf(node: MemoraNode): string {
 // page's own
 const isNode = (o: any): o is MemoraNode => typeof o === 'object' && o !== null && MemoraNode.isNode(o);
 
+// Markup with shadow trees as <template shadowrootmode>, for copies of a page (innerHTML itself leaves them out)
+let serializeShadows = false;
+export function withShadowRoots<T>(fn: () => T): T {
+  serializeShadows = true;
+  try { return fn(); } finally { serializeShadows = false; }
+}
+
 export abstract class MemoraNode {
   readonly #node = true;
   static isNode(o: object): boolean { return #node in o; }
@@ -150,6 +249,10 @@ export abstract class MemoraNode {
   public parentNode: MemoraElement | null = null;
   // Children, for engine code: a plain array, which V8 handles much faster than a page's NodeList
   public _kids: MemoraNode[] = [];
+  // Set on stylesheet elements and their ancestors
+  declare _hasSheet?: boolean;
+  // MutationObserver registrations of this node
+  declare _observers?: any[];
 
   // The same children for pages. The first read turns the array into the page's live NodeList, which then stays
   public get childNodes(): MemoraNode[] {
@@ -279,10 +382,20 @@ for (const [name, value] of Object.entries({ ELEMENT_NODE: 1, TEXT_NODE: 3, COMM
   Object.defineProperty(MemoraNode.prototype, name, { value, enumerable: true, configurable: true, writable: false });
 }
 
+// Text of a text or comment node changed
+export function setData(node: MemoraTextNode | MemoraCommentNode, value: string): void {
+  mutations?.text(node, node._data);
+  node._data = value;
+  mutationVersion++;
+  if (node.parentNode && isSheetElement(node.parentNode)) sheetVersion++;
+}
+
 export class MemoraTextNode extends MemoraNode {
   static [Symbol.hasInstance](o: any): boolean { return isNode(o) && o.nodeType === 3; }
   public nodeType: NodeType = 3;
-  public data: string;
+  public _data: string;
+  public get data(): string { return this._data; }
+  public set data(val: string) { setData(this, val === null ? '' : String(val)); }
 
   public get nodeName(): string {
     return '#text';
@@ -294,23 +407,24 @@ export class MemoraTextNode extends MemoraNode {
 
   constructor(data: string) {
     super();
-    this.data = data;
+    this._data = String(data);
   }
 
   public get textContent(): string {
-    return this.data;
+    return this._data;
   }
 
   public set textContent(val: string) {
-    this.data = val;
-    mutationVersion++;
+    setData(this, val === null ? '' : String(val));
   }
 }
 
 export class MemoraCommentNode extends MemoraNode {
   static [Symbol.hasInstance](o: any): boolean { return isNode(o) && o.nodeType === 8; }
   public nodeType: NodeType = 8;
-  public data: string;
+  public _data: string;
+  public get data(): string { return this._data; }
+  public set data(val: string) { setData(this, val === null ? '' : String(val)); }
 
   public get nodeName(): string {
     return '#comment';
@@ -318,15 +432,15 @@ export class MemoraCommentNode extends MemoraNode {
 
   constructor(data: string) {
     super();
-    this.data = data;
+    this._data = String(data);
   }
 
   public get textContent(): string {
-    return this.data;
+    return this._data;
   }
 
   public set textContent(val: string) {
-    this.data = val;
+    setData(this, val === null ? '' : String(val));
   }
 }
 
@@ -338,6 +452,83 @@ function parseNodes(html: string, owner: MemoraNode): MemoraNode[] {
   const nodes = holder._kids;
   for (const node of nodes) node.parentNode = null;
   return nodes;
+}
+
+interface ListenerOptions { capture?: boolean; once?: boolean; passive?: boolean; signal?: AbortSignal }
+interface Listener { fn: EventCallback | { handleEvent(event: any): void }; capture: boolean; once: boolean; removed?: boolean }
+interface PathStep { node: MemoraElement; target: any }
+
+// Events a person causes cross shadow roots; the engine's own event objects do not say so
+const COMPOSED = /^(click|dblclick|auxclick|contextmenu|input|beforeinput|wheel|focus|blur|focusin|focusout|key(down|up|press)|(mouse|pointer|touch|drag|composition).*|drop)$/;
+
+// Nodes an event passes, with the target each of them sees: outside a shadow tree that is its host
+function eventPath(start: MemoraElement, event: any): PathStep[] {
+  const path: PathStep[] = [];
+  let target: any = event.target ?? start;
+  for (let n: MemoraElement | null = start; n;) {
+    path.push({ node: n, target });
+    if (n instanceof MemoraShadowRoot) {
+      let root: MemoraNode | null = target;
+      while (root?.parentNode) root = root.parentNode;
+      if (root === n) {
+        if (!(event.composed ?? COMPOSED.test(event.type))) break;
+        target = n.host;
+      }
+      n = n.host;
+      continue;
+    }
+    n = (n.parentNode?._shadow && assignedSlot(n)) || n.parentNode;
+  }
+  return path;
+}
+
+// Runs this node's listeners for an event; the on<type> handler goes with the bubbling ones
+function markupOf(node: MemoraElement): string {
+  // Raw-text elements serialize their text as-is (HTML serialization algorithm): CSS like
+  // `a > b` or JS like `x && y` must not come back entity-escaped
+  const raw = RAW_TEXT_ELEMENTS.has(node.localName);
+  return node._kids.map(child => {
+    if (isElement(child)) return child.outerHTML;
+    if (isText(child)) return raw ? child.data : escapeHtml(child.data);
+    return '';
+  }).join('');
+}
+
+function invoke(node: MemoraElement, event: any, capture: boolean): void {
+  const failed = (err: unknown) => {
+    const realm = node[REALM];
+    if (realm) realm.report(err); else console.error(`[MemoraDOM] Error in ${event.type} listener:`, err);
+  };
+  if (!capture) {
+    const property = `on${event.type}`;
+    let handler = (node as any)[property];
+    const inlineCode = typeof handler !== 'function' ? getAttr(node, property) : null;
+    if (inlineCode) {
+      try { handler = node.ownerDocument?.inlineHandlerCompiler?.(inlineCode); } catch (err) { failed(err); }
+    }
+    if (typeof handler === 'function') {
+      try { if (handler.call(node, event) === false) event.preventDefault(); } catch (err) { failed(err); }
+    }
+  }
+  const list = node._listeners?.get(event.type);
+  if (!list) return;
+  for (const l of list.slice()) {
+    if (l.capture !== capture || l.removed || event.__immediateStopped) continue;
+    if (l.once) node.removeEventListener(event.type, l.fn, l.capture);
+    try { typeof l.fn === 'function' ? l.fn.call(node, event) : l.fn.handleEvent(event); } catch (err) { failed(err); }
+  }
+}
+
+// Whether an event can reach a listener. Entering the page costs a timer thread, and most of the engine's events reach nobody
+export function hears(target: MemoraElement, event: { type: string; bubbles?: boolean; target?: any }): boolean {
+  const property = `on${event.type}`;
+  const path = eventPath(target, event);
+  for (const { node } of path) {
+    if (node._listeners?.get(event.type)?.length) return true;
+    if ((node === target || event.bubbles !== false) && (property in node || node._attrs?.has(property))) return true;
+  }
+  const top: any = path[path.length - 1].node;
+  return event.bubbles !== false && top.nodeType === 9 && event.type !== 'load' && !!top.__window && top.__windowHears?.(event.type) !== false;
 }
 
 export class MemoraElement extends MemoraNode {
@@ -365,7 +556,7 @@ export class MemoraElement extends MemoraNode {
     this._attrs = map;
   }
   // Created on first addEventListener (most elements never get a listener)
-  private eventListeners?: Map<string, Set<EventCallback>>;
+  public _listeners?: Map<string, Listener[]>;
   private _layoutBox?: BoundingRect;
 
   // Synthetic layout box estimate for agentic interaction (allocated on first use)
@@ -405,12 +596,14 @@ export class MemoraElement extends MemoraNode {
     return this._shadow?.mode === 'open' ? this._shadow : null;
   }
 
-  // Shadow trees are kept apart from the page's own tree: selectors, text and snapshots of the document do not
-  // include them
+  // Shadow trees are kept apart from the page's own tree: its selectors and text do not include them. What a person
+  // sees does (flat-tree.ts)
   public attachShadow(init: { mode: 'open' | 'closed'; delegatesFocus?: boolean }): MemoraShadowRoot {
     if (init?.mode !== 'open' && init?.mode !== 'closed') throw new TypeError("Failed to execute 'attachShadow' on 'Element': Failed to read the 'mode' property from 'ShadowRootInit'.");
     if (!this.localName.includes('-') && !SHADOW_HOSTS.has(this.localName)) throw new DOMException("Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow", 'NotSupportedError');
     if (this._shadow) throw new DOMException("Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.", 'NotSupportedError');
+    ((this[REALM] ?? this.getRootNode()) as { hasShadow?: boolean }).hasShadow = true;
+    mutationVersion++;
     return (this._shadow = make(this, MemoraShadowRoot, this, init.mode));
   }
 
@@ -502,46 +695,28 @@ export class MemoraElement extends MemoraNode {
   }
 
   public set textContent(val: string) {
-    this.removeAllChildren();
-    if (val !== null && val !== undefined && val !== '') {
-      insertNode(this, make(this, MemoraTextNode, String(val)));
-    }
+    replaceAll(this, val !== null && val !== undefined && val !== '' ? [make(this, MemoraTextNode, String(val))] : []);
   }
 
   // ParentNode.append / prepend: nodes or strings (strings become text nodes)
   public append(...nodes: Array<MemoraNode | string>): void {
-    for (const n of nodes) insertNode(this, typeof n === 'string' ? make(this, MemoraTextNode, n) : n);
+    insertNodes(this, nodes.map(n => (n instanceof MemoraNode ? n : make(this, MemoraTextNode, String(n)))));
   }
 
   public prepend(...nodes: Array<MemoraNode | string>): void {
-    const first = this._kids[0] ?? null;
-    for (const n of nodes) insertNode(this, typeof n === 'string' ? make(this, MemoraTextNode, n) : n, first);
+    const list = nodes.map(n => (n instanceof MemoraNode ? n : make(this, MemoraTextNode, String(n))));
+    insertNodes(this, list, this._kids.find(k => !list.includes(k)) ?? null);
   }
 
   public get innerHTML(): string {
     if (this._content) return this._content.innerHTML;
-    // Raw-text elements serialize their text as-is (HTML serialization algorithm): CSS like
-    // `a > b` or JS like `x && y` must not come back entity-escaped
-    const raw = RAW_TEXT_ELEMENTS.has(this.localName);
-    return this._kids.map(child => {
-      if (isElement(child)) return child.outerHTML;
-      if (isText(child)) return raw ? child.data : escapeHtml(child.data);
-      return '';
-    }).join('');
+    if (serializeShadows && this._shadow) return `<template shadowrootmode="${this._shadow.mode}">${this._shadow.innerHTML}</template>${markupOf(this)}`;
+    return markupOf(this);
   }
 
   public set innerHTML(html: string) {
     if (this.localName === 'template') { this.content.innerHTML = html; return; }
-    this.removeAllChildren();
-    for (const node of parseNodes(html, this)) insertNode(this, node);
-  }
-
-  private removeAllChildren(): void {
-    const old = this._kids;
-    for (const child of old) child.parentNode = null;
-    this._kids = [];
-    mutationVersion++;
-    if (reactions) for (const child of old) reactions.removed(child, this);
+    replaceAll(this, parseNodes(String(html ?? ''), this));
   }
 
   public insertAdjacentHTML(position: string, html: string): void {
@@ -565,7 +740,7 @@ export class MemoraElement extends MemoraNode {
     const parent = inside ? this : this.parentNode;
     if (!parent) return false;
     const before = where === 'beforebegin' ? this : where === 'afterbegin' ? this.firstChild : where === 'afterend' ? this.nextSibling : null;
-    for (const node of make()) insertNode(parent, node, before);
+    insertNodes(parent, make(), before);
     return true;
   }
 
@@ -691,16 +866,25 @@ export class MemoraElement extends MemoraNode {
   }
 
   // EventTarget implementation
-  public addEventListener(type: string, listener: EventCallback): void {
-    const map = (this.eventListeners ??= new Map());
-    if (!map.has(type)) {
-      map.set(type, new Set());
-    }
-    map.get(type)!.add(listener);
+  public addEventListener(type: string, listener: EventCallback | { handleEvent(event: any): void }, options?: boolean | ListenerOptions): void {
+    if (!listener) return;
+    const o: ListenerOptions = typeof options === 'object' && options ? options : { capture: !!options };
+    if (o.signal?.aborted) return;
+    const map = (this._listeners ??= new Map());
+    const list = map.get(type);
+    const capture = !!o.capture;
+    if (list?.some((l: Listener) => l.fn === listener && l.capture === capture)) return;
+    const entry: Listener = { fn: listener, capture, once: !!o.once };
+    if (list) list.push(entry); else map.set(type, [entry]);
+    o.signal?.addEventListener('abort', () => this.removeEventListener(type, listener, capture));
   }
 
-  public removeEventListener(type: string, listener: EventCallback): void {
-    this.eventListeners?.get(type)?.delete(listener);
+  public removeEventListener(type: string, listener: EventCallback | { handleEvent(event: any): void }, options?: boolean | { capture?: boolean }): void {
+    const list = this._listeners?.get(type);
+    const capture = typeof options === 'object' && options ? !!options.capture : !!options;
+    const i = list ? list.findIndex(l => l.fn === listener && l.capture === capture) : -1;
+    // A new array: a dispatch that is running keeps its own
+    if (i >= 0) { list![i].removed = true; this._listeners!.set(type, list!.filter((_l, j) => j !== i)); }
   }
 
   public dispatchEvent(event: any): boolean {
@@ -708,60 +892,67 @@ export class MemoraElement extends MemoraNode {
       event.defaultPrevented = event.defaultPrevented || false;
       event.preventDefault = function () { if (this.cancelable !== false) this.defaultPrevented = true; };
       event.stopPropagation = function () { this.__stopped = true; };
+      event.stopImmediatePropagation = function () { this.__stopped = this.__immediateStopped = true; };
     }
-    event.currentTarget = this;
+    if (event.__stopped) event.__stopped = event.__immediateStopped = false;
+    const target = event.target ?? this;
+    const path = eventPath(this, event);
+    // For composedPath()
+    if (this[REALM]) Object.defineProperty(event, '__path', { value: path.map(p => p.node), configurable: true, enumerable: false });
+    const enter = (step: PathStep) => {
+      if (step.target !== event.target && step.node !== this) event.target = step.target;
+      event.currentTarget = step.node;
+    };
+    event.eventPhase = 1;
+    for (let i = path.length - 1; i > 0 && !event.__stopped; i--) {
+      if (!path[i].node._listeners?.has(event.type)) continue;
+      enter(path[i]);
+      invoke(path[i].node, event, true);
+    }
+    if (!event.__stopped) {
+      event.target = target;
+      event.currentTarget = this;
+      event.eventPhase = 2;
+      invoke(this, event, true);
+      if (!event.__stopped) invoke(this, event, false);
+    }
+    if (event.bubbles !== false) {
+      event.eventPhase = 3;
+      for (let i = 1; i < path.length && !event.__stopped; i++) {
+        enter(path[i]);
+        invoke(path[i].node, event, false);
+      }
+      // Then the window, except for "load"
+      const top = path[path.length - 1].node;
+      if (!event.__stopped && top.nodeType === 9 && event.type !== 'load') (top as any).__window?.(event);
+    }
+    return !event.defaultPrevented;
+  }
 
-    let propHandler = (this as any)[`on${event.type}`];
-    const inlineCode = typeof propHandler !== 'function' ? getAttr(this, `on${event.type}`) : null;
-    if (inlineCode) {
-      const compile = this.ownerDocument?.inlineHandlerCompiler;
-      if (compile) {
-        try {
-          propHandler = compile(inlineCode);
-        } catch (err) {
-          console.error(`[MemoraDOM] Invalid inline on${event.type} handler:`, err);
-        }
-      }
-    }
-    if (typeof propHandler === 'function') {
-      try {
-        if (propHandler.call(this, event) === false) event.preventDefault();
-      } catch (err) {
-        console.error(`[MemoraDOM] Error in on${event.type} handler:`, err);
-      }
-    }
-
-    const listeners = this.eventListeners?.get(event.type);
-    if (listeners) {
-      for (const listener of listeners) {
-        try {
-          listener.call(this, event);
-        } catch (err) {
-          console.error(`[MemoraDOM] Error in ${event.type} listener:`, err);
-        }
-      }
-    }
-    // Bubble up to parent
-    if (this.parentNode && event.bubbles !== false && !event.__stopped) {
-      this.parentNode.dispatchEvent(event);
-    }
+  // dispatchEvent for the engine itself (a click, typed text): page listeners get the page's time limit
+  public _emit(event: any): boolean {
+    const realm = this[REALM];
+    if (!realm) return this.dispatchEvent(event);
+    if (!hears(this, event)) return !event.defaultPrevented;
+    realm.run(() => this.dispatchEvent(event));
     return !event.defaultPrevented;
   }
 
   // Returns false when a listener called preventDefault()
   public click(): boolean {
-    return this.dispatchEvent({
+    return this._emit({
       type: 'click',
       target: this,
       currentTarget: this,
       bubbles: true,
       cancelable: true,
+      composed: true,
       defaultPrevented: false,
     });
   }
 
   public focus(): void {
-    this.dispatchEvent({
+    this._emit({
       type: 'focus',
       target: this,
       currentTarget: this,
@@ -781,18 +972,32 @@ export class MemoraElement extends MemoraNode {
   }
 }
 
+function elementById(root: MemoraNode, id: string): MemoraElement | null {
+  // Tree walk instead of a "#id" selector: ids may contain characters that are not valid CSS
+  const wanted = String(id);
+  if (!wanted) return null;
+  const stack: MemoraNode[] = [root];
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (node !== root && node.nodeType === 1 && getAttr(node as MemoraElement, 'id') === wanted) return node as MemoraElement;
+    const kids = node._kids;
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+  }
+  return null;
+}
+
 export class MemoraFragment extends MemoraElement {
   static [Symbol.hasInstance](o: any): boolean { return isNode(o) && o.nodeType === 11; }
   public nodeType: NodeType = 11;
   constructor() { super('#document-fragment'); }
   public get nodeName(): string { return '#document-fragment'; }
+  public getElementById(id: string): MemoraElement | null { return elementById(this, id); }
 }
 
 const SHADOW_HOSTS = new Set(['article', 'aside', 'blockquote', 'body', 'div', 'footer', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'main', 'nav', 'p', 'section', 'span']);
 
 export class MemoraShadowRoot extends MemoraFragment {
   static [Symbol.hasInstance](o: any): boolean { return isNode(o) && o.nodeType === 11 && (o as any).host !== undefined; }
-  public adoptedStyleSheets: any[] = [];
   constructor(public readonly host: MemoraElement, public readonly mode: 'open' | 'closed') { super(); }
 }
 
@@ -850,7 +1055,12 @@ export function tokenList(owner: MemoraElement, attribute: string): MemoraTokenL
 export class MemoraDocument extends MemoraElement {
   static [Symbol.hasInstance](o: any): boolean { return isNode(o) && o.nodeType === 9; }
   public nodeType: NodeType = 9;
-  public readonly readyState = 'complete';
+  // 'loading' and 'interactive' while the page loads (engine/document-loader.ts)
+  public readyState: 'loading' | 'interactive' | 'complete' = 'complete';
+  // Encoding the document was read with (charset.ts)
+  public declare _charset?: string;
+  // Media query evaluation for this document's stylesheets (style.ts); without it only plain screen queries apply
+  public declare _matchMedia?: (query: string) => boolean;
   public inlineHandlerCompiler?: (code: string) => Function;
   // The <script> element whose code is currently running (null outside page script execution)
   public currentScript: MemoraElement | null = null;
@@ -901,6 +1111,7 @@ export class MemoraDocument extends MemoraElement {
   public createElement(tagName: string): MemoraElement {
     const el = make(this, MemoraElement, tagName);
     el._creatorDocument = this;
+    if (el.localName === 'script' || el.localName === 'link') this[REALM]?.unstarted.add(el);
     reactions?.created(el);
     return el;
   }
@@ -918,19 +1129,7 @@ export class MemoraDocument extends MemoraElement {
     return this.locationAccessor ? this.locationAccessor() : 'about:blank';
   }
 
-  public getElementById(id: string): MemoraElement | null {
-    // Tree walk instead of a "#id" selector: ids may contain characters that are not valid CSS
-    const wanted = String(id);
-    if (!wanted) return null;
-    const stack: MemoraNode[] = [this];
-    while (stack.length) {
-      const node = stack.pop()!;
-      if (node !== this && node.nodeType === 1 && getAttr(node as MemoraElement, 'id') === wanted) return node as MemoraElement;
-      const kids = node._kids;
-      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-    }
-    return null;
-  }
+  public getElementById(id: string): MemoraElement | null { return elementById(this, id); }
 
   public getElementsByTagName(tagName: string): MemoraElement[] {
     return this.querySelectorAll(tagName);

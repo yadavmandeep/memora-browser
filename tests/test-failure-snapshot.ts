@@ -44,8 +44,9 @@ async function main() {
   {
     const engine = new NativeEngineAdapter();
     await engine.goto(`${base}/`);
+    const loaded = cssRequests;
     await assert.rejects(engine.act('#missing', 'click'), /not found/);
-    assert.equal(cssRequests, 0, 'no stylesheet fetch on the failure path when recording is off');
+    assert.equal(cssRequests, loaded, 'no stylesheet fetch on the failure path when recording is off');
     await engine.close();
     console.log('  ✓ recording off: no snapshot work');
   }

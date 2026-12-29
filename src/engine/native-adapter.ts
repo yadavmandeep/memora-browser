@@ -272,9 +272,10 @@ export class NativeEngineAdapter implements EngineAgentAPI {
   }> {
     const page = this.page;
     this.submitBlock = null;
+    const running = page.pendingFetches();
     const res = await page.fillForm(options);
     // A field's change handler may have posted the form (see runAct)
-    await settleScriptNavigation(page);
+    await settleAction(page, running);
     if (this.submitBlock) throw this.submitBlock;
     return res;
   }
@@ -309,9 +310,11 @@ export class NativeEngineAdapter implements EngineAgentAPI {
       // @ids from the snapshots map to a frame and selector; anything else goes to the locator engine
       const loc = target ? this.locate(target) : { page, selector: '' };
       const resolvedOpts = opts.toTarget ? { ...opts, toTarget: this.locate(opts.toTarget).selector } : opts;
+      const running = page.pendingFetches();
+      const runningInFrame = loc.page.pendingFetches();
       await performAction(loc.page, loc.selector, type, text, resolvedOpts);
-      await settleScriptNavigation(loc.page);
-      if (loc.page !== page) await settleScriptNavigation(page);
+      await settleAction(loc.page, runningInFrame);
+      if (loc.page !== page) await settleAction(page, running);
       // A form post the firewall stopped (an onchange handler calling form.submit() fails silently in the
       // page's own navigation task): the agent gets the firewall's error
       if (this.submitBlock) throw this.submitBlock;
@@ -595,7 +598,7 @@ export class NativeEngineAdapter implements EngineAgentAPI {
         timer = setTimeout(() => reject(new Error('Timed out waiting for the promise')), promiseTimeoutMs);
       });
       try {
-        value = await Promise.race([Promise.resolve(value), timeout]);
+        value = await Promise.race([this.page.sandbox.settled(value), timeout]);
       } catch (err: any) {
         throw err instanceof Error ? err : new Error(err?.message || String(err));
       } finally {
@@ -660,6 +663,17 @@ async function settleScriptNavigation(page: MemoraPage): Promise<void> {
   if (page.autoNavigation) await page.autoNavigation;
   if (page.currentNavigation) await page.currentNavigation.catch(() => {});
 }
+
+// Then the work the action started (a lazy route's script, an API call) and what it draws, so the reply
+// shows the page after the action. `running`: requests already open before it (long polling), not waited for.
+async function settleAction(page: MemoraPage, running: number): Promise<void> {
+  await settleScriptNavigation(page);
+  const deadline = Date.now() + ACTION_SETTLE_MS;
+  if (running === 0) await page.waitForIdle(ACTION_SETTLE_MS);
+  else while (page.pendingFetches() > running && Date.now() < deadline) await new Promise<void>((r) => setTimeout(r, 20));
+  await settleScriptNavigation(page);
+}
+const ACTION_SETTLE_MS = 2000;
 
 // Page value -> JSON-safe value: undefined -> "undefined", functions and DOM nodes -> short strings
 function toPlainValue(val: any, depth = 0, seen: WeakSet<object> = new WeakSet()): any {

@@ -32,9 +32,12 @@ import {
 } from '../engine/engine-fallback.js';
 import {
   type CachedRecording, type CachedStep, type Fingerprint, isRecordable, fingerprintOf, bestMatch, matchScore, paramNameFor, isSecretField,
-  cacheName, cacheFile, saveRecording, loadRecording, listRecordings, deleteRecording, bindParams, resolveParams, compileSkill,
+  cacheName, cacheFile, saveRecording, loadRecording, listRecordings, deleteRecording, bindParams, resolveParams, compileSkill, updateRecording, readRunMark, writeRunMark,
 } from './action-cache.js';
 import * as fs from 'node:fs';
+
+// Recorded steps that only open or read pages
+const PASSIVE_STEPS = new Set(['memora_browse', 'memora_reload', 'memora_navigate', 'memora_wait', 'memora_smart_wait', 'memora_extract', 'memora_extract_schema']);
 
 // tools/list entry: the module contract plus MCP's optional annotations
 type ListedTool = ToolDefinition & { annotations?: Record<string, unknown> };
@@ -1161,14 +1164,18 @@ export class MCPServer {
       {
         name: 'memora_cache',
         annotations: { destructiveHint: false, idempotentHint: false },
-        description: 'Record a task once and replay it without the model. start: record the following tool calls (with element fingerprints) under "name"; stop: save it to .orbis/cache/; list; replay: run it again (each step goes through the firewall; a moved or renamed element is found again by its fingerprint; if that fails the replay stops and returns the page at that step); delete; compile: write a reusable parameterised script to .orbis/skills/ (format ts or json). Typed text becomes parameters (pass "params" to replay); password values are never stored.',
+        description: 'Record a task once and replay it without the model. start: record the following tool calls (with element fingerprints) under "name"; stop: save it to .orbis/cache/; list; replay: run it again (each step goes through the firewall; a moved or renamed element is found again by its fingerprint; if that fails the replay stops and returns the page at that step, and goes on with "fix" or "from"; a step that sent something is never repeated on its own); delete; compile: write a reusable parameterised script to .orbis/skills/ (format ts or json). Typed text becomes parameters (pass "params" to replay); password values are never stored. End a recording with memora_extract_schema or memora_extract to make the replay return just that data.',
         inputSchema: {
           type: 'object',
           properties: {
             action: { type: 'string', enum: CACHE_ACTIONS, description: 'start, stop, list, replay, delete or compile' },
             name: { type: 'string', description: 'Recording name (letters, digits, ".", "_", "-")' },
             params: { type: 'object', additionalProperties: { type: 'string' }, description: 'replay: parameter values (secrets such as passwords must be given)' },
-            format: { type: 'string', enum: ['ts', 'json'], description: 'compile: TypeScript (default) or JSON' }
+            format: { type: 'string', enum: ['ts', 'json'], description: 'compile: TypeScript (default) or JSON' },
+            expect: { type: 'string', description: 'stop: text the page shows when the task has worked; every replay checks for it. May hold {{parameters}}' },
+            fix: { type: 'string', description: 'replay: go on after a stop with this @id for the failing step, and keep it in the recording' },
+            from: { type: 'number', description: 'replay: go on after a stop at this step number, when you did the failing step yourself' },
+            rerun: { type: 'boolean', description: 'replay: run again although an unfinished run may have sent something already. Only after checking' }
           },
           required: ['action']
         }
@@ -1278,6 +1285,11 @@ export class MCPServer {
       this.setDiffBaseline(snapshot, {});
       this.view.record(snapshot);
       this.currentUrl = snapshot.url;
+      // A sign-in done in this window lives here only: the next memora_browse must not go back to native
+      for (const url of [status.url, snapshot.url]) {
+        const domain = url && registrableDomain(url);
+        if (domain) this.engineCache?.set(domain, 'chrome', 'a person completed a handoff here');
+      }
       return [
         'Handoff resolved: the check was completed. The session now continues in the visible Chrome window.',
         `URL: ${snapshot.url}`,
@@ -1411,7 +1423,7 @@ export class MCPServer {
       case 'memora_cache':
         // Recordings are the server's own store (.orbis/cache, like saved sessions); a compiled skill is a
         // script file written to disk (.orbis/skills). A replay's steps are each gated like live calls.
-        if (args.action === 'stop' || args.action === 'delete') return req('session');
+        if (args.action === 'stop' || args.action === 'delete' || (args.action === 'replay' && args.fix !== undefined)) return req('session');
         if (args.action === 'compile') return req('download');
         return req('read');
       case 'memora_engine':
@@ -1426,8 +1438,9 @@ export class MCPServer {
   private async callTool(name: string, args: any): Promise<string> {
     const tool = name.startsWith('orbis_') ? 'memora_' + name.slice(6) : name;
     const capture = this.recording && !this.replaying && isRecordable(tool, args) ? await this.captureTargets(tool, args) : null;
+    const before = capture ? this.lastRequestId() : 0;
     const text = await this.gatedCall(tool, name, args);
-    if (capture && this.recording) this.recordStep(tool, args, capture);
+    if (capture && this.recording) this.recordStep(tool, args, capture, this.sentSince(before, tool));
     return text;
   }
 
@@ -1806,7 +1819,7 @@ export class MCPServer {
     return { targets, hints, url: this.currentUrl };
   }
 
-  private recordStep(tool: string, args: any, cap: { targets: Record<string, Fingerprint>; hints: Record<string, Fingerprint | undefined>; url: string }): void {
+  private recordStep(tool: string, args: any, cap: { targets: Record<string, Fingerprint>; hints: Record<string, Fingerprint | undefined>; url: string }, sends: boolean): void {
     const rec = this.recording!;
     const a = JSON.parse(JSON.stringify(this.unmaskArgs(tool, args ?? {})));
     // Typed text becomes a parameter; a password's value is never written down
@@ -1823,7 +1836,29 @@ export class MCPServer {
       for (const k of Object.keys(a.fields)) a.fields[k] = param(`fields.${k}`, String(a.fields[k]));
     }
     if (!rec.steps.length && !rec.startUrl) rec.startUrl = tool === 'memora_browse' ? String(a.url || '') : cap.url;
-    rec.steps.push({ tool, args: a, targets: cap.targets, url: cap.url });
+    rec.steps.push({ tool, args: a, targets: cap.targets, url: cap.url, ...(sends ? { sends } : {}) });
+  }
+
+  private lastRequestId(): number {
+    return this.engine.getNetworkMonitor?.()?.entries.at(-1)?.id ?? 0;
+  }
+
+  // Whether a step sent something since then: a request other than a read. Beacons are analytics, and what a page posts
+  // while it opens is not the user's doing
+  private sentSince(id: number, tool: string): boolean {
+    return !PASSIVE_STEPS.has(tool) && !!this.engine.getNetworkMonitor?.()?.entries.some((e) => e.id > id && e.resourceType !== 'other' && !['GET', 'HEAD', 'OPTIONS'].includes(e.method));
+  }
+
+  private async pageShows(text: string, timeoutMs: number): Promise<boolean> {
+    // The content is Markdown: its marks are not text of the page
+    const norm = (t: string) => t.replace(/[\s*_`#>|\\]+/g, ' ').trim().toLowerCase();
+    const end = Date.now() + timeoutMs;
+    for (;;) {
+      const snap = await this.engine.getSemanticSnapshot({ maxActions: Infinity, compactSelectors: true });
+      if (norm(`${snap.title} ${snap.markdown} ${snap.actionMapText}`).includes(norm(text))) return true;
+      if (Date.now() >= end) return false;
+      await new Promise((r) => setTimeout(r, 200));
+    }
   }
 
   private async cacheTool(args: any): Promise<string> {
@@ -1846,6 +1881,12 @@ export class MCPServer {
       if (!this.recording) throw new Error('No recording in progress');
       if (args.name !== undefined && cacheName(args.name) !== this.recording.name) throw new Error(`The recording in progress is "${this.recording.name}"`);
       const { taken: _t, ...rec } = this.recording;
+      if (args.expect !== undefined) {
+        if (typeof args.expect !== 'string' || !args.expect.trim()) throw new Error('"expect" must be text the page shows when the task has worked');
+        const defaults = Object.fromEntries(Object.entries(rec.params).flatMap(([k, p]) => (p.default === undefined ? [] : [[k, p.default]])));
+        if (!(await this.pageShows(bindParams(args.expect, defaults), 0))) throw new Error(`The page does not show "${args.expect}" now, so a replay could never be confirmed by it. Still recording: call "stop" with text that is on the page`);
+        rec.expect = args.expect;
+      }
       this.recording = null;
       if (!rec.steps.length) return `Recording "${rec.name}" had no steps; nothing saved.`;
       const file = saveRecording(rec);
@@ -1865,7 +1906,9 @@ export class MCPServer {
       return `Compiled "${name}" (${rec.steps.length} step(s)) to ${out.file}.${params.length ? `\nParameters: ${params.join(', ')}` : ' No parameters.'}`;
     }
     if (args.params !== undefined && (!args.params || typeof args.params !== 'object' || Array.isArray(args.params))) throw new Error('"params" must be an object of parameter name -> value');
-    return this.replay(name, args.params || {});
+    if (args.from !== undefined && !(Number.isInteger(args.from) && args.from >= 1)) throw new Error('"from" must be a step number (1 or more)');
+    if (args.fix !== undefined && (typeof args.fix !== 'string' || !args.fix.startsWith('@'))) throw new Error('"fix" must be the @id of the element the step should use');
+    return this.replay(name, args.params || {}, { from: args.from, fix: args.fix, rerun: args.rerun === true });
   }
 
   // Finds each recorded element on the current page: the recorded @id when it still is the same element,
@@ -1875,6 +1918,7 @@ export class MCPServer {
     if (!keys.length) return { ok: true, args, notes: [] };
     const deadline = Date.now() + 5000;
     for (;;) {
+      let unsure = 0;
       const snap: SemanticPageSnapshot = await this.engine.getSemanticSnapshot({ maxActions: Infinity, compactSelectors: true });
       const actions: InteractiveElement[] = snap.actions || [];
       const out = JSON.parse(JSON.stringify(args));
@@ -1889,7 +1933,9 @@ export class MCPServer {
         if (!force && same && matchScoreFor(fp, same) >= perfect) pick = same;
         else {
           const m = bestMatch(fp, actions.filter((a) => !force || a.actionId !== recordedId || matchScoreFor(fp, a) >= perfect));
-          if (m && m.score >= 4) pick = m.ambiguous && same && matchScoreFor(fp, same) === m.score ? same : m.el;
+          // Several elements fit equally well: guessing is fine for a menu, not for what sends an order
+          if (m && m.score >= 4 && m.ambiguous && step.sends && !(same && matchScoreFor(fp, same) === m.score)) unsure = m.score;
+          else if (m && m.score >= 4) pick = m.ambiguous && same && matchScoreFor(fp, same) === m.score ? same : m.el;
         }
         if (!pick) { missing = fp; break; }
         if (pick.actionId !== recordedId) notes.push(`healed ${recordedId} -> ${pick.actionId} by fingerprint`);
@@ -1903,18 +1949,47 @@ export class MCPServer {
       }
       if (!missing) return { ok: true, args: out, notes };
       if (Date.now() >= deadline) {
+        if (unsure) return { ok: false, reason: `several elements on ${snap.url} match the recorded [${missing.role}] "${missing.text}" equally well, and this step sends something` };
         return { ok: false, reason: `no element on ${snap.url} matches the recorded [${missing.role}] "${missing.text}"${missing.name ? ` name="${missing.name}"` : ''}${missing.domId ? ` id="${missing.domId}"` : ''}` };
       }
       await new Promise((r) => setTimeout(r, 250));
     }
   }
 
-  private async replay(name: string, given: Record<string, unknown>): Promise<string> {
+  // The stopped replay of this session: its page is still open, so it can go on from there
+  private stoppedReplay: { name: string; index: number; values: Record<string, string> } | null = null;
+
+  private async replay(name: string, given: Record<string, unknown>, opts: { from?: number; fix?: string; rerun?: boolean } = {}): Promise<string> {
     const rec = loadRecording(name);
-    const values = resolveParams(rec, given);
+    const { steps } = rec;
+    const open = this.stoppedReplay?.name === name ? this.stoppedReplay : null;
+    const going = opts.from !== undefined || opts.fix !== undefined;
+    if (going && !open) throw new Error(`"from" and "fix" continue a replay that stopped in this session, and "${name}" has none: replay it from the start`);
+    const start = opts.from !== undefined ? opts.from - 1 : going ? open!.index : 0;
+    if (start > steps.length) throw new Error(`"${name}" has ${steps.length} step(s)`);
+    if (opts.fix !== undefined && !(start < steps.length && 'actionId' in steps[start].args)) throw new Error(`Step ${start + 1} does not use a single element: do it yourself, then replay with "from": ${start + 2}`);
+    // Values given before the stop still hold, secrets included
+    const values = resolveParams(rec, going ? { ...open!.values, ...given } : given);
+    const mark = going ? null : readRunMark(rec, values);
+    if (mark && !opts.rerun) {
+      return [
+        `Replay of "${name}" not started: an earlier run with the same parameters did not finish, and its step ${mark.step} (${mark.label}) ${mark.state === 'sent' ? 'was carried out' : 'may have been carried out'} at ${mark.at}.`,
+        'Running it again could send the same thing twice. Check on the site whether it went through; if it has to run again, pass "rerun": true.',
+      ].join('\n');
+    }
+    let fixed: Fingerprint | null = null;
+    if (opts.fix !== undefined) {
+      const el = this.engine.getActionInfo?.(opts.fix);
+      if (!el) throw new Error(`${opts.fix} is not on the current page: take a memora_snapshot and use one of its @ids`);
+      fixed = fingerprintOf(el);
+    }
+    this.stoppedReplay = null;
     const done: string[] = [];
     let last = '';
+    // The mark of the last step known to have sent something
+    let sent = readRunMark(rec, values);
     const stopped = async (index: number, label: string, reason: string): Promise<string> => {
+      this.stoppedReplay = { name, index, values };
       // The page as it is at the failing step, fenced like any page content
       let page = '';
       try {
@@ -1925,8 +2000,11 @@ export class MCPServer {
         page = `(no snapshot: ${e?.message || e})`;
       }
       return [
-        `Replay of "${rec.name}" stopped at step ${index + 1} of ${rec.steps.length} (${label}): ${reason}`,
+        `Replay of "${rec.name}" stopped ${index < steps.length ? `at step ${index + 1} of ${steps.length} (${label})` : 'after the last step'}: ${reason}`,
         ...done,
+        index < steps.length && 'actionId' in steps[index].args
+          ? `To go on: replay with "fix": "@id" of the right element below (the recording learns it), or do the step yourself and replay with "from": ${index + 2}.`
+          : `To go on: do what is missing yourself, then replay with "from": ${Math.min(index + 2, steps.length + 1)}.`,
         '',
         '--- Page at the failing step ---',
         page,
@@ -1934,35 +2012,58 @@ export class MCPServer {
     };
     this.replaying = true;
     try {
-      for (let i = 0; i < rec.steps.length; i++) {
-        const step = rec.steps[i];
+      for (let i = start; i < steps.length; i++) {
+        const step: CachedStep = fixed && i === start ? { ...steps[i], args: { ...steps[i].args, actionId: opts.fix }, targets: { ...steps[i].targets, actionId: fixed } } : steps[i];
         const label = `${step.tool}${step.args.type ? ` ${step.args.type}` : step.args.action ? ` ${step.args.action}` : ''}${step.args.actionId ? ` ${step.args.actionId}` : ''}`;
         const args = bindParams(step.args, values);
         const first = await this.resolveStepTargets(step, args, false);
-        if (!first.ok) return stopped(i, label, first.reason);
+        if (!first.ok) return await stopped(i, label, first.reason);
         const notes = [...first.notes];
+        const mark = (state: 'sending' | 'sent') => writeRunMark(rec, values, { step: i + 1, label, state, at: new Date().toISOString() });
+        if (step.sends) mark('sending');
+        const before = this.lastRequestId();
         try {
           last = await this.callTool(step.tool, first.args);
         } catch (err: any) {
           const msg = err?.message || String(err);
-          if (err instanceof FirewallBlockedError) return stopped(i, label, `blocked by the firewall: ${msg}`);
-          if (!Object.keys(step.targets).length) return stopped(i, label, msg);
+          if (this.sentSince(before, step.tool)) {
+            mark('sending');
+            return await stopped(i, label, `${msg}. It had already sent something, so it was not tried again: check whether it went through`);
+          }
+          // Nothing left the browser. What an earlier step sent stays marked
+          if (step.sends) writeRunMark(rec, values, sent);
+          if (err instanceof FirewallBlockedError) return await stopped(i, label, `blocked by the firewall: ${msg}`);
+          if (!Object.keys(step.targets).length) return await stopped(i, label, msg);
           // Self-heal: the element may have been re-rendered or moved; find it again by fingerprint alone
           const again = await this.resolveStepTargets(step, args, true);
-          if (!again.ok) return stopped(i, label, `${msg}; healing failed: ${again.reason}`);
+          if (!again.ok) return await stopped(i, label, `${msg}; healing failed: ${again.reason}`);
+          if (step.sends) mark('sending');
           try {
             last = await this.callTool(step.tool, again.args);
             notes.push(...again.notes, 'retried after healing');
           } catch (err2: any) {
-            return stopped(i, label, `${err2?.message || err2} (also after healing)`);
+            if (step.sends && !this.sentSince(before, step.tool)) writeRunMark(rec, values, sent);
+            return await stopped(i, label, `${err2?.message || err2} (also after healing)`);
           }
+        }
+        if (step.sends || this.sentSince(before, step.tool)) {
+          mark('sent');
+          sent = readRunMark(rec, values);
+        }
+        if (fixed && i === start) {
+          steps[i] = step;
+          updateRecording(rec);
+          notes.push('recording repaired');
         }
         done.push(`ok ${i + 1}. ${label}${notes.length ? ` (${notes.join('; ')})` : ''}`);
       }
+      const expect = rec.expect && bindParams(rec.expect, values);
+      if (expect && !(await this.pageShows(expect, 5000))) return await stopped(steps.length, 'result', `every step ran, but the page does not show "${expect}"`);
+      writeRunMark(rec, values, null);
     } finally {
       this.replaying = false;
     }
-    return [`Replayed "${rec.name}" without the model: ${rec.steps.length} step(s).`, ...done, '', '--- Output of the last step ---', last].join('\n');
+    return [`Replayed "${rec.name}" without the model: ${steps.length - start} step(s)${rec.expect ? ', result confirmed' : ''}.`, ...done, '', '--- Output of the last step ---', last].join('\n');
   }
 
   private firewallTool(args: any): string {

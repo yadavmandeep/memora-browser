@@ -6,6 +6,49 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.5.3] - 2026-12-30
+
+### Added
+- **`memora_cache` replay goes on after a stop.** `fix: "@id"` uses another element for the failing step and keeps it in the recording; `from: <step>` goes on after a step you did yourself. `stop` takes `expect`, text every replay must find at the end. `memora_extract` and `memora_extract_schema` are recorded: as the last step, the replay returns their data instead of a page.
+- **Replay does not send twice.** A step that sent something (a form post, an API call other than GET) is not tried again when it fails. If a run ended before the task was complete, also by a crash, the next one with the same parameters does not start unless you pass `rerun: true`. Such a step also no longer picks one of several equal elements.
+- **`waitUntil: 'ready'`** in `page.goto()`, `network.waitUntil` and `--wait-until <mode>` (native engine). Like `'load'`, but does not wait for prefetches, for requests and timers of other sites' scripts, or for timers that keep restarting themselves. Requests of the page itself are still waited for, so sites without such extra work load in the same time.
+- **Page APIs of the native engine:** `MutationObserver` calls its callbacks. `Worker` (classic and module), `SharedWorker`, `MessageChannel`, `BroadcastChannel`, `EventSource`, `indexedDB`, service workers and `caches` exist. Workers share the thread of the page; databases and caches live in memory; service workers answer `fetch()` and XHR, not navigations. `--no-service-workers` turns service workers off.
+- **Stylesheets decide what is hidden.** Snapshots, Markdown, `waitForSelector` and WebDriver `displayed` leave out elements hidden by `display: none` or `visibility: hidden` in `<style>`, linked sheets and `@import`. `--no-stylesheets` restores the old behaviour.
+- **Shadow DOM** is part of snapshots and Markdown, with slots in their place.
+- **HTTP sessions:** `POST /orbis/sessions` gives a client its own page and cookies; send the ID in `X-Orbis-Session`. `--max-sessions` and `--session-idle-timeout` now apply to them too.
+- `GET /metrics` (Prometheus) and `GET /health` on the CDP and WebDriver servers.
+- `--max-memory <mb>`: over the limit, idle pages are closed and new ones refused.
+- `--supervise` runs the server in a child process and starts it again when it crashes or hangs. `orbis_restarts_total` counts it.
+- **WebDriver:** frames, shadow roots, dialogs and `/print`. Dialogs are answered when they open; the capability `orbis:dialogAnswer` sets the answer.
+- **PDF over CDP:** Playwright `page.pdf()` works when Chrome or Edge is installed.
+- **Frames:** `parent`, `top`, `frameElement`, `contentWindow` and `postMessage` connect a page and its iframes, also between origins.
+- **Sessions in the SDKs:** `OrbisAgent.connect(isolated=True)` in Python, `openSession()` on the TypeScript remote agent.
+- Limits: responses over 100 MB (`--max-response`) and request bodies over 64 MB are refused.
+
+### Changed
+- `--recycle-after` only gives unused memory back. It used to close pages that were in use.
+- `GET /health` answers without the API key, with the status only.
+- A server on a loopback address without an API key refuses requests with a foreign `Host` (DNS rebinding).
+- A page load downloads the page's stylesheets, so it makes more requests than before.
+- The 5 second limit covers all page code. Endless promise chains, async functions, timers, event handlers and workers used to block the process for good.
+- Pages with scripts load about 2 ms slower than in 0.5.2 (median 10.9 ms against 8.8 ms on a local test page), because each page has more APIs and its own promise queue.
+- `goto()` and `waitForIdle()` no longer wait for `keepalive` requests (analytics), nor for one-shot timers longer than 500 ms (before: 1000 ms). For content a page shows after a longer delay, wait for the element or text.
+- The network log (`memora_network`) also lists scripts and stylesheets answered from the cache.
+
+### Performance
+- Scripts and ES modules are cached per browser context while their `Cache-Control` or `Expires` headers allow it, as stylesheets already were. Opening more pages of a site no longer downloads its scripts again. Responses that vary by cookie are not cached, and request interception, mocks and offline emulation bypass the cache.
+- The published bundles are minified but no longer string-encrypted. Decoding the strings at run time slowed down large pages and startup.
+- Common CSS selectors (tags, classes, ids, attributes, `:not()` and combinators) are matched directly instead of through css-select, for page styles as well as `querySelectorAll`, `matches` and `closest`.
+- The timezone and locale wrappers around `Date` and `Intl` are installed only when emulation sets one.
+
+### Fixed
+- `document.createTextNode(42)` and `textNode.textContent = 42` store text, as in browsers. Snapshots and Markdown failed with `node.data.replace is not a function` on pages that did this.
+- Pages in other encodings than UTF-8 are decoded by their header, byte order mark or `<meta charset>`.
+- `fetch(new Request(url, { method, headers, body }))` in a page sends the method, headers and body of the request.
+- An error in a REST handler answers with an error instead of ending the process.
+
+---
+
 ## [0.5.2] - 2026-12-23
 
 ### Added

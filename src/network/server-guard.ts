@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import net from 'node:net';
 import path from 'node:path';
 import type http from 'node:http';
 
@@ -12,6 +14,44 @@ export function bindAddress(host: string): string {
 export function urlHost(host: string): string {
   const h = host.replace(/^\[|\]$/g, '');
   return h.includes(':') ? `[${h}]` : h;
+}
+
+// Largest request body the servers accept
+export const MAX_BODY_BYTES = 64 * 1024 * 1024;
+export class BodyTooLargeError extends Error {
+  public readonly status = 413;
+  public readonly code = 'ERR_BODY_TOO_LARGE';
+  constructor() { super(`Request body is larger than ${MAX_BODY_BYTES / 1024 / 1024} MB`); }
+}
+
+export function readBody(req: http.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      // The rest is read and dropped, so that the client gets the answer
+      if (size > MAX_BODY_BYTES) { chunks.length = 0; reject(new BodyTooLargeError()); } else chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+export function sameSecret(given: string | undefined | null, secret: string): boolean {
+  if (!given) return false;
+  const digest = (v: string) => crypto.createHash('sha256').update(v).digest();
+  return crypto.timingSafeEqual(digest(given), digest(secret));
+}
+
+// DNS rebinding: a web page can point its own host name at 127.0.0.1, and its requests then look like same-site ones.
+// They carry that name in the Host header. A server on this machine only, without a key, is reached as localhost or by IP
+export function isForeignHost(req: http.IncomingMessage, boundTo: string): boolean {
+  const name = (host: string) => { try { return new URL(`http://${host}`).hostname.replace(/^\[|\]$/g, '').toLowerCase(); } catch { return ''; } };
+  const bound = bindAddress(boundTo);
+  if (!/^(127\.|::1$)/.test(bound) || !req.headers.host) return false;
+  const host = name(req.headers.host);
+  return !(net.isIP(host) || host === 'localhost' || host.endsWith('.localhost'));
 }
 
 // A web page the user has open in their own browser must not be able to drive the daemon

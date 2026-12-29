@@ -3,6 +3,7 @@
 // a replay can find the same element on a fresh page without the model. Typed text becomes a named
 // parameter; password values are never stored (the parameter has no default and must be passed).
 // Files: .orbis/cache/<name>.json (recordings) and .orbis/skills/<name>.ts|json (compiled skills).
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { resolveOutputDir, writeNew } from '../engine/output-paths.js';
@@ -33,6 +34,8 @@ export interface CachedStep {
   // Element fingerprints for the @ids the call used, keyed by argument path ("actionId", "fields.@3")
   targets: Record<string, Fingerprint>;
   url: string;
+  // The step sent something (a form post, an API call other than GET): never repeated on its own
+  sends?: boolean;
 }
 
 export interface CachedRecording {
@@ -42,9 +45,21 @@ export interface CachedRecording {
   startUrl: string;
   params: Record<string, ParamSpec>;
   steps: CachedStep[];
+  // Text the page shows when the task has worked (may hold {{parameters}})
+  expect?: string;
 }
 
-// Tool calls worth replaying (reads and the cache tool itself are not recorded)
+// The last step of an unfinished replay that sent something. It outlives the process: after a crash nobody
+// else knows whether the order went out
+export interface RunMark {
+  step: number;
+  label: string;
+  // sending: the answer never came back, so it may or may not have been carried out
+  state: 'sending' | 'sent';
+  at: string;
+}
+
+// Tool calls worth replaying. Of the reads only those that return data: as the last step they are the task's answer
 const RECORDED: Record<string, (args: any) => boolean> = {
   memora_browse: () => true,
   memora_act: () => true,
@@ -60,6 +75,8 @@ const RECORDED: Record<string, (args: any) => boolean> = {
   memora_storage: (a) => ['set', 'remove', 'clear'].includes(a.action),
   memora_cookies: (a) => a.action === 'set' || a.action === 'clear',
   memora_eval: () => true,
+  memora_extract: () => true,
+  memora_extract_schema: () => true,
   memora_download: () => true,
   // Login helpers record the secret's reference only; the value is resolved again on replay
   memora_vault_fill: (a) => !!(a.ref && a.actionId),
@@ -152,6 +169,33 @@ export function cacheFile(name: string): string {
 
 export function saveRecording(rec: CachedRecording): string {
   return writeNew(cacheFile(rec.name), Buffer.from(JSON.stringify(rec, null, 2)));
+}
+
+// A repaired recording replaces the old one
+export function updateRecording(rec: CachedRecording): void {
+  const file = cacheFile(rec.name);
+  fs.writeFileSync(`${file}.tmp`, JSON.stringify(rec, null, 2));
+  fs.renameSync(`${file}.tmp`, file);
+}
+
+// One mark per recording and parameter values: ordering something else is another task. Secrets are left out
+function markFile(rec: CachedRecording, values: Record<string, string>): string {
+  const open = Object.entries(values).filter(([k]) => !rec.params[k]?.secret).sort(([a], [b]) => (a < b ? -1 : 1));
+  const key = crypto.createHash('sha256').update(JSON.stringify(open)).digest('hex').slice(0, 12);
+  return path.join(resolveOutputDir(undefined, path.join('cache', 'runs')), `${rec.name}.${key}.json`);
+}
+
+export function readRunMark(rec: CachedRecording, values: Record<string, string>): RunMark | null {
+  const file = markFile(rec, values);
+  if (!fs.existsSync(file)) return null;
+  // Half-written: the process ended while marking, so the step may have started
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return { step: 0, label: 'unknown step', state: 'sending', at: 'unknown time' }; }
+}
+
+export function writeRunMark(rec: CachedRecording, values: Record<string, string>, mark: RunMark | null): void {
+  const file = markFile(rec, values);
+  if (mark) fs.writeFileSync(file, JSON.stringify(mark));
+  else fs.rmSync(file, { force: true });
 }
 
 export function loadRecording(name: string): CachedRecording {

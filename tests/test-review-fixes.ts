@@ -18,6 +18,8 @@ import { MemoraPage } from '../src/engine/page.js';
 import { NativeEngineAdapter } from '../src/engine/native-adapter.js';
 import { ChromeEngine, findSystemChrome } from '../src/engine/chrome-engine.js';
 import { isNewerVersion } from '../src/cli/version-check.js';
+import { cleanUrlForLLM } from '../src/distiller/semantic-tree.js';
+import { HumanHandoff } from '../src/challenge/handoff.js';
 
 let passed = 0;
 async function test(name: string, fn: () => void | Promise<void>) {
@@ -41,9 +43,22 @@ const PAGES: Record<string, string> = {
     <input id="noenter" name="t" onkeypress="if (event.key === 'Enter') event.preventDefault()"></form>
     <script>window.submits = 0; document.getElementById('f').addEventListener('submit', function (e) { e.preventDefault(); window.submits++; });</script></body></html>`,
 };
+// A client-rendered app like Memora: a spinner first, each route's code from its own slow file
+PAGES['/app'] = `<!doctype html><html><head><title>App</title></head><body><div id="root"><div role="status"><svg></svg></div></div><script>
+  window.show = (h) => { document.getElementById('root').innerHTML = h; };
+  window.route = (n) => { const s = document.createElement('script'); s.src = '/slow/' + n + '.js'; document.head.appendChild(s); };
+  setTimeout(() => route('login'), 50);</script></body></html>`;
+PAGES['/polling'] = `<!doctype html><html><head><title>Polling</title></head><body><button onclick="this.textContent='Clicked'">Press</button>
+  <script>(function poll() { fetch('/hang').then(poll, () => {}); })();</script></body></html>`;
 let posts = 0;
 const site = createServer((req, res) => {
   const path = (req.url || '/').split('?')[0];
+  if (path === '/hang') return; // a long poll: never answered
+  if (path.startsWith('/slow/')) {
+    const view = path.includes('login') ? '<a href="/forgot" onclick="event.preventDefault(); route(\'forgot\')">Forgot password?</a>' : '<button>Send reset link</button>';
+    setTimeout(() => { res.setHeader('content-type', 'text/javascript'); res.end(`show(${JSON.stringify(view)})`); }, 700);
+    return;
+  }
   if (path === '/post') { posts++; res.end('posted'); return; }
   if (path === '/top') {
     res.setHeader('content-type', 'text/html');
@@ -221,6 +236,24 @@ try {
     }
   });
 
+  console.log('\nLinks and handoff');
+  await test('mailto: and tel: links keep their scheme', () => {
+    assert.equal(cleanUrlForLLM('mailto:support@example.com'), 'mailto:support@example.com');
+    assert.equal(cleanUrlForLLM('tel:+15550100'), 'tel:+15550100');
+    assert.equal(cleanUrlForLLM('https://example.com/a?utm_source=x&b=1'), 'https://example.com/a?b=1');
+    assert.equal(cleanUrlForLLM('/pricing'), '/pricing');
+  });
+  await test('starting a handoff writes nothing to stdout (the MCP stream)', async () => {
+    const written: string[] = [];
+    const write = process.stdout.write;
+    process.stdout.write = ((chunk: any) => { written.push(String(chunk)); return true; }) as any;
+    const window: any = { navigationCount: 0, openForHuman: async () => {}, isClosed: () => false, currentChallenge: async () => null, close: async () => {} };
+    const handoff = new HumanHandoff({}, { available: () => null, engineFactory: () => window });
+    try { await handoff.start('https://example.com/'); } finally { process.stdout.write = write; }
+    await handoff.close();
+    assert.deepEqual(written, []);
+  });
+
   console.log('\nStored secrets and iframes');
   async function frameCase(engine: NativeEngineAdapter | ChromeEngine, label: string) {
     await test(`${label}: a stored secret is not typed into an iframe from another origin`, async () => {
@@ -235,11 +268,30 @@ try {
       await assert.rejects(() => (engine as any).fillSecret(top.actionId, 'S3cret-value', 'https://other.example'), /Refusing to fill/);
     });
   }
+  async function settleCase(engine: NativeEngineAdapter | ChromeEngine, label: string) {
+    const names = async () => JSON.stringify(((await engine.getSemanticSnapshot({ maxActions: Infinity } as any)) as any).actions);
+    await test(`${label}: a page that shows a spinner first is read once its content is there`, async () => {
+      await engine.goto(`${base}/app`);
+      assert.match(await names(), /Forgot password/);
+    });
+    await test(`${label}: after a click the reply shows the new view, not the old one`, async () => {
+      await engine.act('a', 'click');
+      assert.match(await names(), /Send reset link/);
+      assert.doesNotMatch(await names(), /Forgot password/);
+    });
+    await test(`${label}: a page with an open long poll does not hold up a click`, async () => {
+      await engine.goto(`${base}/polling`);
+      const t0 = Date.now();
+      await engine.act('button', 'click');
+      assert.ok(Date.now() - t0 < 1500, `click took ${Date.now() - t0} ms`);
+      assert.match(await names(), /Clicked/);
+    });
+  }
   const native = new NativeEngineAdapter();
-  try { await frameCase(native, 'native'); } finally { await native.close(); }
+  try { await frameCase(native, 'native'); await settleCase(native, 'native'); } finally { await native.close(); }
   if (findSystemChrome()) {
     const chrome = new ChromeEngine({});
-    try { await frameCase(chrome, 'chrome'); } finally { await chrome.close(); }
+    try { await frameCase(chrome, 'chrome'); await settleCase(chrome, 'chrome'); } finally { await chrome.close(); }
   } else {
     console.log('  (Chrome not found: Chrome case skipped)');
   }

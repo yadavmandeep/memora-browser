@@ -12,6 +12,7 @@ import { PromptFirewall, type ConfirmHandler } from '../firewall/firewall.js';
 import { CAPABILITIES, Capability, FirewallPolicyInput, isPreset, loadPolicyFile, resolvePolicy } from '../firewall/policy.js';
 import { verifyAuditLog } from '../firewall/audit.js';
 import { ORBIS_VERSION } from '../version.js';
+import { isSupervised, serveUntilStopped, supervise } from './supervisor.js';
 import { isNewerVersion } from './version-check.js';
 import { buildQAModule } from '../qa/module.js';
 import { buildDeclutterModule } from '../declutter/module.js';
@@ -42,7 +43,11 @@ function addNetworkOptions(cmd: Command): Command {
     .option('--http-header <header>', 'Extra "Name: Value" header for every request (repeatable)', collect, [])
     .option('--user-agent <ua>', 'Override the User-Agent header')
     .option('--http-timeout <ms>', 'Navigation request timeout in milliseconds')
+    .option('--wait-until <mode>', 'Native engine: when a page counts as loaded: "load" (default, all its requests finished), "ready" (faster: does not wait for prefetches and other sites\' scripts), "domcontentloaded" or "commit" (no scripts)')
     .option('--insecure-disable-tls-host-verification', 'Skip TLS certificate verification (self-signed / MITM proxies)')
+    .option('--max-response <mb>', 'Largest response a page may load, in megabytes after decompression (default: 100, 0: no limit)')
+    .option('--no-stylesheets', 'Do not load stylesheets: saves requests, but what only they hide stays in snapshots')
+    .option('--no-service-workers', 'Do not let pages register service workers')
     .option('--allow-file-urls', 'Let pages be opened from file: URLs (and Chrome internal pages): off by default because it lets the agent read local files')
     .option('--obey-robots', 'Fetch robots.txt for every origin and block requests it disallows (RFC 9309)')
     .option('--robots-agent <token>', 'Product token matched against robots.txt User-agent lines (default: MemoraBrowser)')
@@ -125,9 +130,20 @@ function parseNetworkOptions(opts: any): NetworkOptions {
   if (opts.useEnvProxy) network.useEnvProxy = true;
   if (opts.userAgent) network.userAgent = opts.userAgent;
   if (opts.httpTimeout) network.timeoutMs = parseInt(opts.httpTimeout, 10);
+  if (opts.waitUntil !== undefined) {
+    if (!['load', 'ready', 'domcontentloaded', 'commit'].includes(opts.waitUntil)) throw new Error(`Invalid --wait-until "${opts.waitUntil}": use load, ready, domcontentloaded or commit`);
+    network.waitUntil = opts.waitUntil;
+  }
   if (opts.insecureDisableTlsHostVerification) network.insecureTls = true;
   if (opts.obeyRobots) network.obeyRobots = true;
   if (opts.allowFileUrls) network.allowFileUrls = true;
+  if (opts.maxResponse !== undefined) {
+    const mb = Number(opts.maxResponse);
+    if (!(mb >= 0)) throw new Error(`Invalid --max-response "${opts.maxResponse}": expected a number of megabytes >= 0`);
+    network.maxResponseMb = mb;
+  }
+  if (opts.stylesheets === false) network.loadStylesheets = false;
+  if (opts.serviceWorkers === false) network.serviceWorkers = false;
   if (opts.onChallenge !== undefined) {
     if (opts.onChallenge !== 'report' && opts.onChallenge !== 'stop') throw new Error(`Invalid --on-challenge "${opts.onChallenge}": use "report" or "stop"`);
     network.onChallenge = opts.onChallenge;
@@ -179,6 +195,19 @@ function parseNetworkOptions(opts: any): NetworkOptions {
   // Web Bot Auth: every request of every engine is signed once this is set
   applyWebBotAuth(opts, network);
   return network;
+}
+
+function idleSeconds(options: any): number {
+  const sec = Number(options.sessionIdleTimeout);
+  if (!Number.isInteger(sec) || sec < 0) fail(`Invalid --session-idle-timeout "${options.sessionIdleTimeout}": expected a whole number of seconds >= 0`);
+  return sec;
+}
+
+function maxMemory(options: any): number | undefined {
+  if (options.maxMemory === undefined) return undefined;
+  const mb = Number(options.maxMemory);
+  if (!Number.isInteger(mb) || mb < 200) fail(`Invalid --max-memory "${options.maxMemory}": expected a whole number of megabytes >= 200`);
+  return mb;
 }
 
 function describeProxy(network: NetworkOptions): string {
@@ -279,6 +308,13 @@ async function runServer(options: any): Promise<void> {
     process.stderr.write('[Orbis] Firewall domain rules are enforced for this server; action gates and content isolation apply to MCP (--mcp) and the OrbisAgent SDK only.\n');
   }
 
+  if (options.supervise && !options.eval && !isSupervised()) {
+    const mb = maxMemory(options);
+    // Above the limit itself, which gives the server a chance to close idle pages first
+    supervise({ maxHeapMb: mb && Math.round(mb * 1.25) });
+    return;
+  }
+
   const port = parseInt(options.port, 10);
   const host = options.host;
   const stealth = options.stealth !== false;
@@ -288,11 +324,10 @@ async function runServer(options: any): Promise<void> {
     const { WebDriverServer } = await import('../webdriver/server.js');
     let sessionIdleTimeoutMs: number | undefined;
     if (options.sessionIdleTimeout !== undefined) {
-      const sec = Number(options.sessionIdleTimeout);
-      if (!Number.isInteger(sec) || sec < 0) fail(`Invalid --session-idle-timeout "${options.sessionIdleTimeout}": expected a whole number of seconds >= 0`);
-      sessionIdleTimeoutMs = sec * 1000;
+      sessionIdleTimeoutMs = idleSeconds(options) * 1000;
     }
     const server = new WebDriverServer({
+      maxMemoryMb: maxMemory(options),
       port,
       host,
       stealth,
@@ -316,12 +351,7 @@ async function runServer(options: any): Promise<void> {
       maxSessions: options.maxSessions,
       proxy: describeProxy(network),
     }));
-    const shutdown = async () => {
-      await server.stop();
-      process.exit(0);
-    };
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
+    serveUntilStopped(() => server.stop());
     return;
   }
 
@@ -355,6 +385,9 @@ async function runServer(options: any): Promise<void> {
     network,
     maxPages,
     recycleAfter,
+    maxMemoryMb: maxMemory(options),
+    maxSessions: parseInt(options.maxSessions, 10),
+    ...(options.sessionIdleTimeout !== undefined ? { sessionIdleTimeoutMs: idleSeconds(options) * 1000 } : {}),
     lowMemory: options.lowMemory,
     blockMedia: options.blockMedia,
     blockImages: options.blockImages,
@@ -413,15 +446,11 @@ async function runServer(options: any): Promise<void> {
   }));
 
   // Handle graceful shutdown
-  const shutdown = async () => {
+  serveUntilStopped(async () => {
     console.log('\n[Orbis] Shutting down browser server...');
     await server.stop();
     browser.close();
-    process.exit(0);
-  };
-
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  });
 }
 
 function addServerOptions(cmd: Command): Command {
@@ -432,9 +461,11 @@ function addServerOptions(cmd: Command): Command {
     .option('--protocol <protocol>', 'Automation protocol to serve: cdp (Playwright/Puppeteer) or webdriver (Selenium)', 'cdp')
     .option('--engine <engine>', 'Engine backend: native (ultra-fast zero-graphics), chrome (system Chromium), or auto', 'auto')
     .option('--max-pages <number>', 'Maximum concurrent browser tabs/pages (default: 100)')
-    .option('--recycle-after <number>', 'Auto-recycle browser context and trigger GC after N operations (0 disables)')
-    .option('--max-sessions <number>', 'Maximum concurrent WebDriver sessions', '16')
-    .option('--session-idle-timeout <sec>', 'WebDriver: close sessions idle for this many seconds (default: 300, 0 disables)')
+    .option('--recycle-after <number>', 'Give unused memory back after every N page loads and actions (0 disables)')
+    .option('--max-memory <mb>', 'Open no new pages while the process uses more memory than this, and close idle ones')
+    .option('--supervise', 'Run the server in a child process and start it again when it crashes or hangs')
+    .option('--max-sessions <number>', 'Maximum concurrent WebDriver sessions, or HTTP sessions (POST /orbis/sessions)', '16')
+    .option('--session-idle-timeout <sec>', 'Close WebDriver and HTTP sessions idle for this many seconds (default: 300, 0 disables)')
     .option('--no-stealth', 'Disable anti-bot stealth emulation'));
 }
 

@@ -1,12 +1,13 @@
 // Pure helpers for the Chrome engine's agent surface (emulation, downloads, waits, PDF)
 import path from 'node:path';
-import { devices } from 'playwright-core';
 import type { EmulationOptions } from './agent-api.js';
+import { deviceTable } from './native-emulation.js';
 
 // A device name expands into its descriptor fields; fields given explicitly in the same call win
 export function expandDevice(opts: EmulationOptions): EmulationOptions {
   if (!opts.device) return opts;
-  const d = (devices as Record<string, any>)[opts.device]
+  const devices = deviceTable();
+  const d = devices[opts.device]
     ?? Object.entries(devices).find(([name]) => name.toLowerCase() === opts.device!.toLowerCase())?.[1];
   if (!d) {
     const needle = opts.device.toLowerCase().split(/\s+/)[0];

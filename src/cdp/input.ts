@@ -35,7 +35,7 @@ export function pageEvent(page: MemoraPage, ctor: string, type: string, init: Re
 export function fire(page: MemoraPage, target: MemoraElement, ctor: string, type: string, init: Record<string, any> = {}): boolean {
   const event = pageEvent(page, ctor, type, { bubbles: true, cancelable: true, composed: true, ...init });
   try { (event as any).__pwTrustedSynthetic = true; } catch { /* frozen */ }
-  return target.dispatchEvent(event);
+  return target._emit(event);
 }
 
 const BUTTONS: Record<string, number> = { left: 0, middle: 1, right: 2, back: 3, forward: 4 };

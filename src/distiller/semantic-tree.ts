@@ -1,16 +1,17 @@
-import { MemoraDocument, MemoraElement, MemoraNode, getAttr, hasAttr, isElement, textOf } from '../dom/node.js';
+import { MemoraDocument, MemoraElement, MemoraNode, MemoraShadowRoot, getAttr, hasAttr, isElement } from '../dom/node.js';
 import { matchesSelector } from '../dom/selector.js';
+import { isDisplayNone, visibilityOf } from '../dom/style.js';
+import { PIERCE, deepQuery, flatKids, flatParent, flatText, treeRoot } from '../dom/flat-tree.js';
 import { InteractiveElement, SemanticPageSnapshot, SnapshotOptions } from '../types/index.js';
 import { convertToMarkdown } from './markdown.js';
 import type { RefRegistry } from './refs.js';
 
-function isElementHidden(node: MemoraElement): boolean {
-  if (hasAttr(node, 'hidden')) return true;
+// Hidden for the person or a screen reader, with everything inside. `visibility: hidden` is checked per element:
+// a descendant can be visible again
+function hides(node: MemoraElement): boolean {
   if (getAttr(node, 'aria-hidden') === 'true') return true;
-  if (node.localName.toLowerCase() === 'input' && getAttr(node, 'type') === 'hidden') return true;
-  const style = getAttr(node, 'style') || '';
-  if (/display\s*:\s*none/i.test(style) || /visibility\s*:\s*hidden/i.test(style)) return true;
-  return false;
+  if (node.localName === 'input' && getAttr(node, 'type') === 'hidden') return true;
+  return isDisplayNone(node);
 }
 
 export function cleanUrlForLLM(href?: string): string | undefined {
@@ -18,6 +19,8 @@ export function cleanUrlForLLM(href?: string): string | undefined {
   if (href.startsWith('javascript:')) return 'javascript:void(0)';
   try {
     const u = new URL(href, 'https://memora-distill.local');
+    // mailto:, tel:, blob: ... have no origin to rebuild the link from
+    if (!/^https?:$/.test(u.protocol)) return href.length > 120 ? href.slice(0, 117) + '...' : href;
     // If it is an ad redirect wrapper, unwrap the target url if present
     if (u.pathname.includes('/clk') || u.pathname.includes('/sspa/click') || u.pathname.includes('/adclick')) {
       const target = u.searchParams.get('url') || u.searchParams.get('r');
@@ -60,12 +63,12 @@ const DEFAULT_NOISE_SELECTORS = [
 ];
 
 function hasHiddenAncestor(node: MemoraElement): boolean {
-  let cur: MemoraElement | null = node.parentNode;
+  let cur = flatParent(node);
   while (cur && cur.nodeType === 1) {
-    if (isElementHidden(cur)) return true;
-    cur = cur.parentNode;
+    if (hides(cur)) return true;
+    cur = flatParent(cur);
   }
-  return false;
+  return cur === undefined;
 }
 
 function compileExcludeMatcher(excludeSelectors: string[]): (elem: MemoraElement) => boolean {
@@ -146,6 +149,13 @@ const TEST_ATTRS = ['data-testid', 'data-test-id', 'data-qa', 'data-cy'];
 const SIMPLE_ID = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
 const SIMPLE_CLASS = /^[a-zA-Z_-][a-zA-Z0-9_-]*$/;
 const q = (v: string) => v.replace(/"/g, '\\"');
+
+// Selector of an element that may be in a shadow tree: its host's selector, then its own one inside (see deepQuery)
+function pageSelector(node: MemoraElement, indexOf: (root: MemoraElement) => SelectorIndex): string {
+  const root = treeRoot(node) as MemoraElement;
+  const own = generateUniqueSelector(node, root, indexOf(root));
+  return root instanceof MemoraShadowRoot ? pageSelector(root.host, indexOf) + PIERCE + own : own;
+}
 
 export function buildSelectorIndex(root: MemoraDocument | MemoraElement): SelectorIndex {
   const counts = new Map<string, number>();
@@ -281,11 +291,11 @@ export function generateUniqueSelector(node: MemoraElement, root: MemoraDocument
 const BUTTON_LIKE_INPUTS = ['submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'hidden', 'file', 'range', 'color'];
 
 // Text of the <label> for a form control: pre-indexed <label for="id"> map or wrapping <label>
-function buildLabelForMap(doc: MemoraDocument): Map<string, string> {
+function buildLabelForMap(doc: MemoraElement): Map<string, string> {
   const map = new Map<string, string>();
   for (const lbl of doc.querySelectorAll('label')) {
     const f = getAttr(lbl, 'for');
-    if (f && !map.has(f)) map.set(f, textOf(lbl).trim());
+    if (f && !map.has(f)) map.set(f, flatText(lbl).trim());
   }
   return map;
 }
@@ -302,7 +312,7 @@ function labelText(el: MemoraElement, labelMap: Map<string, string>): string {
   while (p && isElement(p)) {
     if (p.localName.toLowerCase() === 'label') {
       // The label's own words, without the text of the control inside it
-      return p._kids.filter((c) => c !== el).map((c) => textOf(c)).join(' ').trim();
+      return p._kids.filter((c) => c !== el).map((c) => flatText(c)).join(' ').trim();
     }
     p = p.parentNode;
   }
@@ -326,7 +336,7 @@ function collectActions(doc: MemoraDocument, options: SnapshotOptions, frame?: s
 
   if (options.focusSelector) {
     try {
-      const focused = doc.querySelector(options.focusSelector);
+      const focused = deepQuery(options.focusSelector, doc);
       if (focused) {
         rootNode = focused;
       }
@@ -336,8 +346,20 @@ function collectActions(doc: MemoraDocument, options: SnapshotOptions, frame?: s
   }
 
   const actions: CollectedAction[] = [];
-  let selectorIndex: SelectorIndex | undefined;
-  let labelMap: Map<string, string> | undefined;
+  // Per tree: the document, and each shadow root with something interactive in it
+  const indexes = new Map<MemoraElement, SelectorIndex>();
+  const indexOf = (root: MemoraElement): SelectorIndex => {
+    let index = indexes.get(root);
+    if (!index) indexes.set(root, (index = buildSelectorIndex(root)));
+    return index;
+  };
+  const labelMaps = new Map<MemoraNode, Map<string, string>>();
+  const labelsOf = (node: MemoraElement): Map<string, string> => {
+    const root = treeRoot(node) as MemoraElement;
+    let map = labelMaps.get(root);
+    if (!map) labelMaps.set(root, (map = buildLabelForMap(root)));
+    return map;
+  };
   const effectiveExclude = [...(options.excludeSelectors || []), ...DEFAULT_NOISE_SELECTORS];
   const isExcluded = compileExcludeMatcher(effectiveExclude);
   const maxDepth = options.maxDepth;
@@ -358,7 +380,7 @@ function collectActions(doc: MemoraDocument, options: SnapshotOptions, frame?: s
       }
 
       // Check visibility filtering (top-down pruning guarantees no hidden ancestor)
-      if (options.filterHidden !== false && isElementHidden(node)) {
+      if (options.filterHidden !== false && hides(node)) {
         return;
       }
 
@@ -373,7 +395,7 @@ function collectActions(doc: MemoraDocument, options: SnapshotOptions, frame?: s
       const hasTabIndex = getAttr(node, 'tabindex') === '0';
       const hasOnClick = hasAttr(node, 'onclick');
 
-      if (isNativeInteractive || isAriaInteractive || hasTabIndex || hasOnClick) {
+      if ((isNativeInteractive || isAriaInteractive || hasTabIndex || hasOnClick) && (options.filterHidden === false || visibilityOf(node) === 'visible')) {
         const isInput = tag === 'input' || tag === 'textarea' || tag === 'select';
         const rawType = (getAttr(node, 'type') || '').toLowerCase();
         // Fields whose value is what the user typed: never their name, and never shown verbatim
@@ -382,10 +404,10 @@ function collectActions(doc: MemoraDocument, options: SnapshotOptions, frame?: s
         // Accessible name: aria-label, then <label>, then placeholder / title; button-like controls may use their value
         let text = (
           getAttr(node, 'aria-label') ||
-          (isInput ? labelText(node, (labelMap ??= buildLabelForMap(doc))) : '') ||
+          (isInput ? labelText(node, labelsOf(node)) : '') ||
           getAttr(node, 'placeholder') ||
           getAttr(node, 'title') ||
-          (isTextField ? '' : getAttr(node, 'value') || textOf(node) || '')
+          (isTextField ? '' : getAttr(node, 'value') || flatText(node) || '')
         ).trim();
 
         text = text.replace(/\s+/g, ' ').slice(0, 80);
@@ -394,7 +416,7 @@ function collectActions(doc: MemoraDocument, options: SnapshotOptions, frame?: s
         const type = getAttr(node, 'type') || (tag === 'textarea' ? 'textarea' : tag === 'select' ? 'select' : undefined);
         const name = getAttr(node, 'name') || undefined;
         // Passwords never leave the page; other typed values are kept for code but hidden from the text maps
-        const value = rawType === 'password' ? undefined : (tag === 'textarea' ? textOf(node) || getAttr(node, 'value') : getAttr(node, 'value')) || undefined;
+        const value = rawType === 'password' ? undefined : (tag === 'textarea' ? node.textContent || getAttr(node, 'value') : getAttr(node, 'value')) || undefined;
         const filled = isTextField && !!(rawType === 'password' ? getAttr(node, 'value') : value);
         const placeholder = getAttr(node, 'placeholder') || undefined;
         const href = getAttr(node, 'href') || undefined;
@@ -406,7 +428,7 @@ function collectActions(doc: MemoraDocument, options: SnapshotOptions, frame?: s
         const selected = hasAttr(node, 'selected') || getAttr(node, 'aria-selected') === 'true';
 
         // Collision-free unique selector
-        const selector = generateUniqueSelector(node, doc, (selectorIndex ??= buildSelectorIndex(doc)));
+        const selector = pageSelector(node, indexOf);
 
         actions.push({
           node,
@@ -434,7 +456,7 @@ function collectActions(doc: MemoraDocument, options: SnapshotOptions, frame?: s
         });
       }
 
-      for (const child of node._kids) {
+      for (const child of flatKids(node)) {
         walk(child, depth + 1);
       }
     }
@@ -565,7 +587,7 @@ export function extractFramedSnapshot(
 
 function safeQuery(doc: MemoraDocument, selector: string): boolean {
   try {
-    return !!doc.querySelector(selector);
+    return !!deepQuery(selector, doc);
   } catch {
     return false;
   }

@@ -21,7 +21,7 @@ Today, knowledge workers, software engineers, and product teams use browsers as 
    * **Enterprise Security Browsers (Island, Talon):** Built as restrictive security cages that lock down developer freedom, causing high friction and developer resentment.
 
 ### The Memora Browser Thesis
-Memora Browser leverages our existing **Memora Browser Engine (MBE / Orbis)**—which is already 11x lighter and 11x faster than headless Chromium with semantic AXTree distillation and universal action IDs—to build:
+Memora Browser leverages our existing **Memora Browser Engine (MBE / Orbis)**—which is already 7X faster and uses 12X less memory than Chrome in our local benchmarks, with semantic AXTree distillation and universal action IDs—to build:
 > **The world's first Autonomous Work Browser that unifies navigation, organizational memory, and agentic execution into a single, viral desktop application.**
 
 ---
@@ -272,7 +272,7 @@ gantt
 
 | Feature | Legacy Chrome / Edge | Arc Browser | Enterprise Security Browsers | **Memora Browser** |
 | :--- | :---: | :---: | :---: | :---: |
-| **Rendering Engine** | Heavy Pixel Renderer | Heavy Pixel Renderer | Heavy Virtualized Container | **Dual-Engine (Chromium + 11x Lighter MBE)** |
+| **Rendering Engine** | Heavy Pixel Renderer | Heavy Pixel Renderer | Heavy Virtualized Container | **Dual-Engine (Chromium + MBE, 12X less memory than Chrome in our local benchmarks)** |
 | **Tab Organization** | Flat URL lists | Aesthetic vertical tabs | Restricted admin tabs | **Intent-Based Project Memory Trees** |
 | **Autonomous Action** | None (Extensions only) | Passive sidebar AI chat | None | **Universal Action IDs (`[@1]`, `[@2]`) & Form Filler** |
 | **Instant State Cloning**| None (Full reload) | None | None | **Sub-5ms `page.fork()` Tab Cloning** |

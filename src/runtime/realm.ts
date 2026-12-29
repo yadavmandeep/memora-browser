@@ -14,6 +14,8 @@ import {
 // shared: only the objects it is looked up on belong to the page. This keeps pages from interfering with each other; it is not
 // a security boundary (see README, "Security").
 
+import type { PageHost } from './page-host.js';
+
 type Descriptors = Record<PropertyKey, PropertyDescriptor>;
 type Ctor = new (...args: any[]) => any;
 
@@ -36,7 +38,15 @@ export interface PageRealmOptions {
   // Page-realm promise for a host one
   promise: (host: Promise<any>) => Promise<any>;
   // Counts async work as pending page work
-  track: <T>(work: Promise<T>) => Promise<T>;
+  // source: the response, request or blob being read
+  track: <T>(work: Promise<T>, source?: object) => Promise<T>;
+  // See ObjectRealm
+  run: <T>(fn: () => T) => T | undefined;
+  // The same, throwing errors
+  enter: <T>(fn: () => T) => T | undefined;
+  report: (err: unknown) => void;
+  // Services of the page for engine classes exposed to it (workers, IndexedDB...)
+  host: PageHost;
 }
 
 const member = (fn: Function, name: PropertyKey, value: (this: any, ...args: any[]) => any): any =>
@@ -64,6 +74,8 @@ function apiDescriptors(proto: object): Descriptors {
   if (out) return out;
   out = collect(proto);
   const text = out.text?.value as Function | undefined;
+  // Node's classes call listeners on their own; the engine's do so under the page's time limit already
+  const foreign = !API_NAMES.has(proto.constructor);
   for (const key of Reflect.ownKeys(out)) {
     out[key] = mapFunctions(out[key], key, (fn) => {
       if (typeof key === 'string' && BODY_METHODS.has(key) && typeof out![key].value === 'function') {
@@ -71,10 +83,12 @@ function apiDescriptors(proto: object): Descriptors {
           const realm = this?.[REALM] as PageRealm | undefined;
           if (!realm) return fn.apply(this, args);
           // The page's own JSON.parse: objects and arrays of the page, not of the host
-          return realm.body(key === 'json' && text ? text.call(this).then(realm.parse) : fn.apply(this, args));
+          return realm.body(key === 'json' && text ? text.call(this).then((t: string) => realm.parse(t)) : fn.apply(this, args), this);
         });
       }
       return member(fn, key, function (...args) {
+        const realm = this?.[REALM] as PageRealm | undefined;
+        if (realm && foreign) for (let i = 0; i < args.length; i++) if (typeof args[i] === 'function') args[i] = realm.callback(args[i]);
         const v = fn.apply(this, args);
         return v !== null && typeof v === 'object' ? this?.[REALM]?.adopt(v) ?? v : v;
       });
@@ -148,6 +162,11 @@ const API_NAMES = new Map<Function, { name: string; illegal?: boolean }>([
   [CustomElementRegistry, { name: 'CustomElementRegistry', illegal: true }],
 ]);
 
+const STREAMS = new Set<Function>([ReadableStream, WritableStream, TransformStream]);
+
+// Names a Web API class for expose()
+export function nameApiClass(Class: Function, name: string, illegal = false): void { API_NAMES.set(Class, { name, illegal }); }
+
 const KIND_OF = new Map<Function, NodeKind>([
   [MemoraTextNode, 'text'], [MemoraCommentNode, 'comment'], [MemoraDocument, 'document'], [MemoraFragment, 'fragment'], [MemoraShadowRoot, 'shadow'],
 ]);
@@ -176,6 +195,25 @@ export class PageRealm implements ObjectRealm {
   // Host prototype -> this page's
   private readonly protos = new Map<object, object>();
   private options?: PageRealmOptions;
+
+  // Script and stylesheet elements made by page code, waiting to be inserted
+  public readonly unstarted = new Set<MemoraElement>();
+  // Some element of the page has a shadow root
+  public hasShadow = false;
+  // Loads or runs such an element (engine/document-loader.ts)
+  public onStart?: (el: MemoraElement) => void;
+  public startConnected(): void {
+    if (!this.onStart) return;
+    for (const el of [...this.unstarted]) {
+      const ready = el.localName === 'script' ? el._attrs?.has('src') || el._kids.length : el._attrs?.has('href');
+      if (!ready || !this.unstarted.has(el) || !el.isConnected) continue;
+      this.unstarted.delete(el);
+      this.onStart(el);
+    }
+  }
+  public run<T>(fn: () => T): T | undefined { return this.options ? this.options.run(fn) : fn(); }
+  public report(err: unknown): void { if (this.options) this.options.report(err); else console.error(err); }
+  public get host(): PageHost { return this.options!.host; }
 
   constructor() {
     const List: any = function (...args: any[]) { return Reflect.construct(Array, args, List); };
@@ -313,9 +351,23 @@ export class PageRealm implements ObjectRealm {
     return this.adopt(value);
   }
 
+  // A page function handed to a host object that may call it later, outside of any call into the page. The same function
+  // gives the same wrapper: removeEventListener() must find it
+  private readonly callbacks = new WeakMap<Function, Function>();
+  public callback(fn: Function): Function {
+    let own = this.callbacks.get(fn);
+    if (!own) {
+      const { options } = this;
+      own = function (this: any, ...args: any[]) { return options!.enter(() => fn.apply(this, args)); };
+      this.callbacks.set(fn, own);
+      this.callbacks.set(own, own);
+    }
+    return own;
+  }
+
   // Result of response.json() / blob.text() ...: async work of the page
-  public body(work: Promise<any>): Promise<any> {
-    return this.options!.promise(this.options!.track(work));
+  public body(work: Promise<any>, source: object): Promise<any> {
+    return this.options!.promise(this.options!.track(work, source));
   }
 
   private apiProto(hostProto: object): object {
@@ -342,6 +394,10 @@ export class PageRealm implements ObjectRealm {
     const C: any = function (this: any, ...args: any[]) {
       if (!new.target) throw new TypeError(`Class constructor ${name} cannot be invoked without 'new'`);
       if (illegal) throw new TypeError(`Failed to construct '${name}': Illegal constructor`);
+      // Node knows no document to resolve a relative URL against
+      if ((Host as any) === Request && args.length && !(args[0] instanceof Request)) args[0] = new URL(String(args[0]), realm.host.url()).href;
+      // Sources, sinks and transformers of streams
+      if (STREAMS.has(Host) && args[0] !== null && typeof args[0] === 'object') args[0] = realm.callbackObject(args[0]);
       return Reflect.construct(Host, args, new.target);
     };
     Object.setPrototypeOf(C, Host);
@@ -359,6 +415,15 @@ export class PageRealm implements ObjectRealm {
     Object.defineProperty(proto, 'constructor', { value: C, writable: true, configurable: true, enumerable: false });
     this.classes.set(Host, C);
     return C;
+  }
+
+  private callbackObject(source: any): object {
+    const out: any = {};
+    for (const key in source) {
+      const fn = source[key];
+      out[key] = typeof fn === 'function' ? this.callback((...args: any[]) => fn.apply(source, args)) : fn;
+    }
+    return out;
   }
 
   // Page-side stand-ins for host objects of one class that are shared or not page objects: same members, called on the target

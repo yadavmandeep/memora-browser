@@ -131,16 +131,19 @@ export interface CDPConnection {
   // Run when the connection closes (console subscriptions, ...)
   cleanups: Array<() => void>;
   consoleSubscribed: Set<string>;
+  // Data the client reads in parts (IO.read)
+  streams: Map<string, Buffer>;
 }
 export const BROWSER_SESSION = '__browser__';
 export function newConnection(): CDPConnection {
-  return { ownedPages: new Set(), sessions: new Map(), cleanups: [], consoleSubscribed: new Set() };
+  return { ownedPages: new Set(), sessions: new Map(), cleanups: [], consoleSubscribed: new Set(), streams: new Map() };
 }
 
 export class CDPDispatcher {
   private browser: MemoraBrowser;
   private states: WeakMap<MemoraPage, PageState> = new WeakMap();
   private contextIdCounter = 0;
+  private streamCounter = 0;
   private browserContexts: Set<string> = new Set();
   private pageContexts: Map<string, string> = new Map(); // pageId -> browserContextId
 
@@ -646,7 +649,28 @@ export class CDPDispatcher {
           }
           return { data: placeholder };
         }
+        if (action === 'printToPDF') {
+          // Printed by the installed Chrome/Edge, like screenshots. A blank PDF would pass for a real one: fail instead
+          const { landscape, printBackground, scale, paperWidth = 8.5, paperHeight = 11, marginTop = 0.4, marginRight = 0.4, marginBottom = 0.4, marginLeft = 0.4, pageRanges, transferMode } = params;
+          const { printPage } = await import('../engine/native-pdf.js');
+          const pdf = await printPage(page, { landscape, printBackground, scale, pageRanges, paper: { width: paperWidth, height: paperHeight }, margin: { top: marginTop, right: marginRight, bottom: marginBottom, left: marginLeft } });
+          if (!pdf) throw new Error('Printing needs an installed Google Chrome or Microsoft Edge (and ORBIS_SCREENSHOTS not set to 0)');
+          if (transferMode !== 'ReturnAsStream') return { data: pdf.toString('base64') };
+          const stream = `pdf-${++this.streamCounter}`;
+          conn.streams.set(stream, pdf);
+          return { data: '', stream };
+        }
         return {};
+      }
+
+      case 'IO': {
+        if (action === 'close') { conn.streams.delete(params.handle); return {}; }
+        if (action !== 'read') return {};
+        const data = conn.streams.get(params.handle);
+        if (!data) throw new Error('Invalid stream handle');
+        const part = data.subarray(0, Math.min(Number(params.size) || 1 << 20, 1 << 20));
+        conn.streams.set(params.handle, data.subarray(part.length));
+        return { base64Encoded: true, data: part.toString('base64'), eof: part.length === data.length };
       }
 
       // 3. Runtime Domain
@@ -707,7 +731,7 @@ export class CDPDispatcher {
           const { expression, returnByValue = false, awaitPromise = false } = params;
           try {
             let value = page.sandbox.evaluateRaw(String(expression));
-            if (awaitPromise && value && typeof value.then === 'function') value = await value;
+            if (awaitPromise) value = await page.sandbox.settled(value);
             return { result: registry.toRemoteObject(value, returnByValue) };
           } catch (err: any) {
             return { result: { type: 'undefined' }, exceptionDetails: exceptionDetails(err, registry) };
@@ -724,8 +748,8 @@ export class CDPDispatcher {
           try {
             const fn = page.sandbox.evaluateRaw(`(${functionDeclaration})`);
             if (typeof fn !== 'function') throw new TypeError('functionDeclaration is not a function');
-            let value = fn.apply(thisArg, args);
-            if (awaitPromise && value && typeof value.then === 'function') value = await value;
+            let value = page.sandbox.runTimed(() => fn.apply(thisArg, args), 30000);
+            if (awaitPromise) value = await page.sandbox.settled(value);
             return { result: registry.toRemoteObject(value, returnByValue) };
           } catch (err: any) {
             return { result: { type: 'undefined' }, exceptionDetails: exceptionDetails(err, registry) };

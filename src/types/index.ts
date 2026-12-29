@@ -177,6 +177,8 @@ export interface NetworkOptions {
   headers?: Record<string, string>;
   userAgent?: string;
   timeoutMs?: number;
+  // Native engine: what navigations wait for unless page.goto() says otherwise (default 'load', see NavigateOptions)
+  waitUntil?: 'load' | 'ready' | 'domcontentloaded' | 'commit';
   // Skip TLS certificate verification (self-signed staging certs, MITM proxies)
   insecureTls?: boolean;
   // Check every request against the target origin's robots.txt (RFC 9309) and block disallowed ones
@@ -200,6 +202,12 @@ export interface NetworkOptions {
   blockMedia?: boolean;
   blockImages?: boolean;
   stripMode?: 'none' | 'invisible' | 'all';
+  // Native engine: largest response body in megabytes, after decompression (default 100, 0: no limit)
+  maxResponseMb?: number;
+  // Native engine: load the page's stylesheets, to know what they hide (default true)
+  loadStylesheets?: boolean;
+  // Native engine: let pages register service workers (default true)
+  serviceWorkers?: boolean;
   // Let top-level navigations open local and browser-internal URLs (file:, chrome:, view-source:...).
   // Off by default: an agent reading local files is a data leak (--allow-file-urls)
   allowFileUrls?: boolean;
@@ -229,6 +237,11 @@ export interface BrowserOptions {
   stripMode?: 'none' | 'invisible' | 'all';
   maxPages?: number;
   recycleAfter?: number;
+  // No new pages while the process uses more memory than this; idle ones are closed
+  maxMemoryMb?: number;
+  // HTTP sessions (POST /orbis/sessions): how many, and how long one may be unused (0: forever)
+  maxSessions?: number;
+  sessionIdleTimeoutMs?: number;
   idleTimeoutSec?: number;
 }
 

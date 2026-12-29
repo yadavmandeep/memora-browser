@@ -587,7 +587,7 @@ flowchart TD
 
 **Orbis's Unique Moat:**
 1. **95% token reduction** — no competitor does semantic distillation this well
-2. **15ms cold start / 18MB RAM** — 10x lighter than Chromium-based competitors
+2. **7X faster and 12X less memory than Chrome in our local benchmarks** (0.5.3)
 3. **Native MCP** — competitors need Stagehand or custom adapters
 4. **Speculative branching** — `page.fork()` is unique in the market
 5. **Dual engine** — graceful fallback to Chrome when needed

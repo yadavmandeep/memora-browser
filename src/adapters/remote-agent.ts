@@ -7,6 +7,8 @@ export interface RemoteAgentOptions {
   apiKey?: string;
   // Page (tab) id on the daemon; default: the daemon's default page
   pageId?: string;
+  // HTTP session on the daemon (see openSession): its own page, cookies and storage
+  sessionId?: string;
   // Milliseconds to wait for each call; longer than the daemon's own 20 s navigation timeout
   timeoutMs?: number;
 }
@@ -26,6 +28,9 @@ export class RemoteOrbisError extends Error {
 export class RemoteOrbisAgent {
   public readonly endpoint: string;
   public pageId?: string;
+  public sessionId?: string;
+  // Whether this client opened the session, and so ends it
+  private ownsSession = false;
   private readonly apiKey?: string;
   private readonly timeoutMs: number;
 
@@ -33,12 +38,14 @@ export class RemoteOrbisAgent {
     this.endpoint = new URL(endpoint).origin;
     this.apiKey = options.apiKey || process.env.ORBIS_API_KEY || process.env.MEMORA_API_KEY;
     this.pageId = options.pageId;
+    this.sessionId = options.sessionId;
     this.timeoutMs = options.timeoutMs ?? 60000;
   }
 
   private headers(json: boolean): Record<string, string> {
     const h: Record<string, string> = {};
     if (json) h['content-type'] = 'application/json';
+    if (this.sessionId) h['x-orbis-session'] = this.sessionId;
     if (this.apiKey) {
       h['x-api-key'] = this.apiKey;
       h['authorization'] = `Bearer ${this.apiKey}`;
@@ -46,7 +53,7 @@ export class RemoteOrbisAgent {
     return h;
   }
 
-  private async call(method: 'GET' | 'POST', path: string, query: Record<string, string | undefined> = {}, body?: any, raw = false): Promise<any> {
+  private async call(method: 'GET' | 'POST' | 'DELETE', path: string, query: Record<string, string | undefined> = {}, body?: any, raw = false): Promise<any> {
     const u = new URL(path, this.endpoint);
     for (const [k, v] of Object.entries({ ...query, id: query.id ?? this.pageId })) if (v !== undefined) u.searchParams.set(k, v);
     const res = await fetch(u, {
@@ -66,6 +73,25 @@ export class RemoteOrbisAgent {
     if (data.code === 'ERR_CHALLENGE_DETECTED' && data.challenge) throw new ChallengeDetectedError(data.challenge, data.cooldownSec ?? 0);
     if (data.code === 'ERR_CHALLENGE_COOLDOWN' && data.challenge) throw new ChallengeCooldownError(data.host || '', data.remainingSec ?? 0, data.challenge);
     throw new RemoteOrbisError(msg, res.status, data.code, data);
+  }
+
+  /**
+   * Gives this client its own page, cookies and storage on the daemon, apart from other clients. close() ends it, and so
+   * does the daemon after some idle time (--session-idle-timeout): later calls then fail with ERR_UNKNOWN_SESSION.
+   */
+  public async openSession(): Promise<string> {
+    if (this.ownsSession) return this.sessionId!;
+    let r: any;
+    try {
+      r = await this.call('POST', '/orbis/sessions');
+    } catch (err) {
+      if (err instanceof RemoteOrbisError && err.status === 404 && !err.code) throw new RemoteOrbisError('This daemon has no sessions: they need a version after 0.5.2', 404);
+      throw err;
+    }
+    this.sessionId = r.sessionId;
+    this.pageId = undefined;
+    this.ownsSession = true;
+    return r.sessionId;
   }
 
   private snapshotQuery(options: SnapshotOptions = {}): Record<string, string | undefined> {
@@ -120,6 +146,15 @@ export class RemoteOrbisAgent {
     return this.endpoint;
   }
 
-  /** Ends this client. The daemon and its pages keep running. */
-  public async close(): Promise<void> {}
+  /** Ends this client and the session it opened. The daemon and its other pages keep running. */
+  public async close(): Promise<void> {
+    if (!this.ownsSession) return;
+    this.ownsSession = false;
+    const id = this.sessionId!;
+    await this.call('DELETE', `/orbis/sessions/${id}`).catch((err) => {
+      // Already closed by the daemon
+      if (!(err instanceof RemoteOrbisError && err.status === 404)) throw err;
+    });
+    this.sessionId = undefined;
+  }
 }

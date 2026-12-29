@@ -2,7 +2,6 @@ import { execSync } from 'child_process';
 import * as esbuild from 'esbuild';
 import fs from 'fs';
 import path from 'path';
-import JavaScriptObfuscator from 'javascript-obfuscator';
 
 // package.json is the single source of the version: copy it into src/version.ts and the Python package
 execSync('node scripts/sync-version.mjs', { stdio: 'inherit' });
@@ -72,31 +71,5 @@ async function minifyAllJs(dir) {
 }
 await minifyAllJs('dist');
 
-// 5. Military-grade string encryption & variable obfuscation on core entry bundles
-console.log('🔒 [Build] Step 4: Applying military-grade string encryption & hexadecimal obfuscation...');
-function deepObfuscate(filePath) {
-  const normalized = path.resolve(filePath);
-  if (!fs.existsSync(normalized)) {
-    throw new Error(`Cannot obfuscate missing file: ${normalized}`);
-  }
-  const code = fs.readFileSync(normalized, 'utf8');
-  const obfuscated = JavaScriptObfuscator.obfuscate(code, {
-    compact: true,
-    controlFlowFlattening: false,
-    deadCodeInjection: false,
-    stringArray: true,
-    stringArrayEncoding: ['base64'],
-    stringArrayThreshold: 0.8,
-    rotateStringArray: true,
-    splitStrings: true,
-    splitStringsChunkLength: 10,
-    identifierNamesGenerator: 'hexadecimal'
-  });
-  fs.mkdirSync(path.dirname(normalized), { recursive: true });
-  fs.writeFileSync(normalized, obfuscated.getObfuscatedCode(), 'utf8');
-}
-
-deepObfuscate(path.join('dist', 'cli', 'index.js'));
-deepObfuscate(path.join('dist', 'index.js'));
-
-console.log('✅ [Build] Production build complete. 100% encrypted, obfuscated, and protected from reverse engineering.');
+// The bundles are minified, not obfuscated: decoding encrypted strings at run time made large pages about 30% slower
+console.log('✅ [Build] Production build complete.');

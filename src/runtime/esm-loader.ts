@@ -6,6 +6,7 @@ import { build, transformSync, type BuildOptions, type Plugin } from 'esbuild';
 import type { MemoraDocument } from '../dom/node.js';
 import type { NetworkFetcher } from '../network/fetcher.js';
 import type { V8Sandbox } from './v8-sandbox.js';
+import { inlineText } from '../network/local-urls.js';
 
 // ES modules for page scripts, with the semantics of a browser's module map: one graph per document, every
 // module fetched and evaluated once however many scripts import it, static imports loaded before anything
@@ -217,7 +218,8 @@ export class ModuleGraph {
     let record = this.records.get(url);
     if (!record) {
       record = (async () => {
-        const resp = await this.options.fetcher.fetchResource(url, { timeoutMs, referer, accept: '*/*' });
+        const own = await inlineText(url);
+        const resp = own !== null ? { status: 200, body: own, url } : await this.options.fetcher.fetchResource(url, { timeoutMs, referer, accept: '*/*' });
         if (resp.status < 200 || resp.status >= 300) throw new Error(`Failed to fetch module ${url}: HTTP ${resp.status}`);
         try {
           return await this.createRecord(resp.body, resp.url || url);
@@ -260,7 +262,7 @@ export class ModuleGraph {
   }
 
   private networkUrl(url: string, spec: string): string {
-    if (!/^https?:/i.test(url)) throw new TypeError(`Unsupported module URL "${spec}"`);
+    if (!/^(https?|blob|data):/i.test(url)) throw new TypeError(`Unsupported module URL "${spec}"`);
     return url;
   }
 
@@ -326,7 +328,7 @@ export class ModuleGraph {
     const noRequire = () => { throw new ReferenceError('require is not defined'); };
     const resolve = (spec: any) => this.resolve(String(spec), record.url);
     const fn = sandbox.compileFunction(record.compiled.code, MODULE_PARAMS, record.url);
-    const result = fn.call(undefined, record.module, link, load, noRequire, resolve);
+    const result = sandbox.enter(() => fn.call(undefined, record.module, link, load, noRequire, resolve));
     return record.compiled.isAsync ? result : undefined;
   }
 

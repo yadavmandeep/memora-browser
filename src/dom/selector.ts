@@ -1,5 +1,6 @@
 import * as CSSselect from 'css-select';
 import type { Options } from 'css-select';
+import { fastSelector } from './fast-selector.js';
 import { MemoraNode, MemoraElement, setSelectorEngine, getAttr, hasAttr, isTag, textOf } from './node.js';
 
 export type Adapter<Node, ElementNode extends Node> = NonNullable<Options<Node, ElementNode>['adapter']>;
@@ -103,6 +104,8 @@ export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
 };
 
 export function selectOne(selector: string, root: MemoraNode): MemoraElement | null {
+  const fast = fastSelector(selector);
+  if (fast) return memoraAdapter.findOne(fast, root._kids);
   try {
     return CSSselect.selectOne(selector, root._kids, { adapter: memoraAdapter }) ?? null;
   } catch (err) {
@@ -111,6 +114,8 @@ export function selectOne(selector: string, root: MemoraNode): MemoraElement | n
 }
 
 export function selectAll(selector: string, root: MemoraNode): MemoraElement[] {
+  const fast = fastSelector(selector);
+  if (fast) return memoraAdapter.findAll(fast, root._kids);
   try {
     return CSSselect.selectAll(selector, root._kids, { adapter: memoraAdapter });
   } catch (err) {
@@ -121,6 +126,8 @@ export function selectAll(selector: string, root: MemoraNode): MemoraElement[] {
 // Compiled selectors, reused: matches()/closest() run the same few selectors on many elements
 const compiled = new Map<string, (el: MemoraElement) => boolean>();
 export function matchesSelector(elem: MemoraElement, selector: string): boolean {
+  const fast = fastSelector(selector);
+  if (fast) return fast(elem);
   let test = compiled.get(selector);
   if (!test) {
     try {

@@ -1,7 +1,7 @@
 import vm from 'node:vm';
-import { MemoraNode, MemoraElement, MemoraDocument, MemoraTextNode, MemoraCommentNode, MemoraFragment, MemoraShadowRoot, MemoraTokenList, getAttr, hasAttr, insertNode, make, removeAttr, removeNode, setAttr } from '../dom/node.js';
+import { installCommonGlobals } from '../runtime/common-globals.js';
+import { MemoraNode, MemoraElement, MemoraDocument, MemoraTextNode, MemoraCommentNode, MemoraFragment, MemoraShadowRoot, MemoraTokenList, REALM, getAttr, hasAttr, insertNode, make, removeAttr, removeNode, setAttr } from '../dom/node.js';
 import { NODE_FILTER, NodeIterator, TreeWalker, type NodeFilterLike } from '../dom/traversal.js';
-import { PagePerformance } from '../runtime/page-performance.js';
 import { HTML_CLASSES, defineLazy } from '../runtime/realm.js';
 import { installDomMembers } from '../dom/members.js';
 import { parseHTML } from '../dom/parser.js';
@@ -9,6 +9,12 @@ import { CustomElementRegistry } from '../dom/custom-elements.js';
 import type { MemoraPage } from '../engine/page.js';
 import { documentBox, contentSize, viewportOf } from '../dom/layout.js';
 import { domVersion } from '../dom/node.js';
+import { PageStyleSheet, declaredDisplay, isDisplayNone, sheetElements, sheetOf, visibilityOf } from '../dom/style.js';
+import { flatParent } from '../dom/flat-tree.js';
+import { nameApiClass } from '../runtime/realm.js';
+import { sameOriginPages, windowOf } from '../engine/frame-windows.js';
+
+nameApiClass(PageStyleSheet, 'CSSStyleSheet');
 
 // Browser surface that CDP automation clients (Playwright's injected script in particular)
 // expect from a page, layered on top of Memora's DOM without touching the engine:
@@ -82,7 +88,7 @@ export function elementsFromPoint(doc: MemoraDocument, x: number, y: number): Me
 }
 
 // ---------------------------------------------------------------------------------------------
-// Computed style (heuristic: inline style + hidden attribute + UA defaults)
+// Computed style: display and visibility from the page's CSS (dom/style.ts), the rest from inline styles and defaults
 // ---------------------------------------------------------------------------------------------
 const HIDDEN_TAGS = new Set(['head', 'script', 'style', 'title', 'meta', 'link', 'template', 'noscript', 'base', 'datalist', 'param']);
 const INLINE_TAGS = new Set(['a', 'span', 'b', 'i', 'em', 'strong', 'small', 'code', 'label', 'abbr', 'cite', 'q', 'sub', 'sup', 'u', 's', 'mark', 'time', 'kbd', 'var', 'img', 'br']);
@@ -122,15 +128,8 @@ function defaultDisplay(el: MemoraElement): string {
 
 export function computedStyle(el: MemoraElement): Record<string, any> {
   const inline = parseInlineStyle(getAttr(el, 'style'));
-  let display = inline['display'] || (hasAttr(el, 'hidden') ? 'none' : defaultDisplay(el));
-  let visibility = inline['visibility'] || '';
-  if (!visibility) {
-    visibility = 'visible';
-    for (let p = el.parentNode; p && p.nodeType === 1; p = p.parentNode) {
-      const v = parseInlineStyle(getAttr(p, 'style'))['visibility'];
-      if (v) { visibility = v; break; }
-    }
-  }
+  let display = declaredDisplay(el) ?? defaultDisplay(el);
+  const visibility = visibilityOf(el);
   if (display === 'contents' && !el.parentNode) display = 'block';
   const style: Record<string, any> = {
     display,
@@ -162,10 +161,10 @@ export function computedStyle(el: MemoraElement): Record<string, any> {
 }
 
 function isRendered(el: MemoraElement): boolean {
-  for (let cur: MemoraElement | null = el; cur && cur.nodeType === 1; cur = cur.parentNode) {
-    if (computedStyle(cur).display === 'none') return false;
-  }
-  return true;
+  // undefined: a child of a shadow host that no slot shows
+  let cur: MemoraElement | null | undefined = el;
+  for (; cur && cur.nodeType === 1; cur = flatParent(cur)) if ((declaredDisplay(cur) ?? defaultDisplay(cur)) === 'none') return false;
+  return cur !== undefined;
 }
 
 export function isElementRendered(el: MemoraElement): boolean {
@@ -180,7 +179,6 @@ const framePages: WeakMap<MemoraElement, MemoraPage> = new WeakMap();
 export function registerFramePage(el: MemoraElement, page: MemoraPage): void {
   framePages.set(el, page);
 }
-const sameOrigin = (a: string, b: string) => { try { return new URL(a).origin === new URL(b).origin; } catch { return false; } };
 
 // HTMLCollection-like array with named access (collection.name / namedItem / item)
 function namedCollection(items: MemoraElement[]): MemoraElement[] {
@@ -261,6 +259,9 @@ export function installPrototypeCompat(): void {
         const copy = this instanceof MemoraFragment ? make(this, MemoraFragment) : make(this, MemoraElement, this.localName);
         copy._creatorDocument = this.ownerDocument ?? undefined;
         for (const [k, v] of this.attributeMap) copy.attributeMap.set(k, v);
+        // The copy of a script that has not run yet runs when it is inserted
+        const unstarted = this[REALM]?.unstarted;
+        if (unstarted?.has(this)) unstarted.add(copy);
         if (deep) for (const c of this._kids) insertNode(copy, (c as any).cloneNode(true));
         if (deep && this.localName === 'template') insertNode(copy.content, this.content.cloneNode(true));
         return copy;
@@ -268,7 +269,7 @@ export function installPrototypeCompat(): void {
       return this;
     },
   });
-  define(textProto, 'nodeValue', { get(this: MemoraTextNode) { return this.data; }, set(this: MemoraTextNode, v: string) { this.data = String(v); } });
+  define(textProto, 'nodeValue', { get(this: MemoraTextNode) { return this.data; }, set(this: MemoraTextNode, v: string | null) { this.data = v === null ? '' : String(v); } });
 
   // ---- focus tracking
   const originalFocus = elProto.focus;
@@ -282,12 +283,12 @@ export function installPrototypeCompat(): void {
         doc.__memoraActive = this;
         // Browser order: blur, focusout (old element), focus, focusin (new element)
         if (prev && prev !== this && prev.isConnected) {
-          prev.dispatchEvent({ type: 'blur', target: prev, bubbles: false, relatedTarget: this });
-          prev.dispatchEvent({ type: 'focusout', target: prev, bubbles: true, relatedTarget: this });
+          prev._emit({ type: 'blur', target: prev, bubbles: false, relatedTarget: this });
+          prev._emit({ type: 'focusout', target: prev, bubbles: true, relatedTarget: this });
         }
       }
       const out = originalFocus.apply(this, args);
-      this.dispatchEvent({ type: 'focusin', target: this, bubbles: true });
+      this._emit({ type: 'focusin', target: this, bubbles: true });
       return out;
     };
     const originalDispatch = elProto.dispatchEvent;
@@ -303,8 +304,8 @@ export function installPrototypeCompat(): void {
       const doc = this.ownerDocument as any;
       if (doc && doc.__memoraActive === this) {
         doc.__memoraActive = undefined;
-        this.dispatchEvent({ type: 'blur', target: this, bubbles: false });
-        this.dispatchEvent({ type: 'focusout', target: this, bubbles: true });
+        this._emit({ type: 'blur', target: this, bubbles: false });
+        this._emit({ type: 'focusout', target: this, bubbles: true });
       }
     },
   });
@@ -401,7 +402,7 @@ export function installPrototypeCompat(): void {
     get(this: MemoraElement) {
       const child = framePages.get(this);
       const parent = this.ownerDocument ? pageOfDocument.get(this.ownerDocument) : undefined;
-      if (!child || !parent || !(sameOrigin(child.url, parent.url) || /^about:/.test(child.url))) return null;
+      if (!child || !parent || !sameOriginPages(child, parent)) return null;
       return child.document;
     },
   });
@@ -409,8 +410,7 @@ export function installPrototypeCompat(): void {
     get(this: MemoraElement) {
       const child = framePages.get(this);
       const parent = this.ownerDocument ? pageOfDocument.get(this.ownerDocument) : undefined;
-      if (!child || !parent || !(sameOrigin(child.url, parent.url) || /^about:/.test(child.url))) return null;
-      return child.sandbox.evaluateRaw('globalThis');
+      return child && parent ? windowOf(child, parent) : null;
     },
   });
   define(elProto, 'labels', {
@@ -565,7 +565,7 @@ export function installPrototypeCompat(): void {
     if (l === (el.__scrollLeft || 0) && t === (el.__scrollTop || 0)) return;
     el.__scrollLeft = l;
     el.__scrollTop = t;
-    el.dispatchEvent({ type: 'scroll', target: el, bubbles: false });
+    el._emit({ type: 'scroll', target: el, bubbles: false });
   };
   define(elProto, 'scrollTop', { get(this: any) { return this.__scrollTop || 0; }, set(this: any, v: any) { setScroll(this, this.__scrollLeft || 0, Number(v)); } });
   define(elProto, 'scrollLeft', { get(this: any) { return this.__scrollLeft || 0; }, set(this: any, v: any) { setScroll(this, Number(v), this.__scrollTop || 0); } });
@@ -607,6 +607,9 @@ export function installPrototypeCompat(): void {
     get(this: MemoraElement) { return isElementRendered(this) ? this.textContent : ''; },
     set(this: MemoraElement, v: string) { this.textContent = v; },
   });
+  define(elProto, 'sheet', {
+    get(this: MemoraElement) { return sheetOf(this, (el, css, href) => make(el, PageStyleSheet as any, null, el, css, href) as PageStyleSheet); },
+  });
   define(elProto, 'dataset', {
     get(this: MemoraElement) {
       const el = this;
@@ -642,6 +645,7 @@ export function installPrototypeCompat(): void {
   // The parser drops the DOCTYPE token; HTML documents are served in standards mode almost always
   define(docProto, 'doctype', { get(this: MemoraDocument) { return { nodeType: 10, name: 'html', nodeName: 'html', publicId: '', systemId: '', ownerDocument: this }; } });
 
+  define(docProto, 'styleSheets', { get(this: MemoraDocument) { return sheetElements(this).map((el: any) => el.sheet).filter(Boolean); } });
   define(docProto, 'visibilityState', { get() { return 'visible'; } });
   define(docProto, 'elementsFromPoint', { value(this: MemoraDocument, x: number, y: number) { return elementsFromPoint(this, x, y); } });
   define(docProto, 'elementFromPoint', { value(this: MemoraDocument, x: number, y: number) { return elementsFromPoint(this, x, y)[0] ?? null; } });
@@ -693,30 +697,11 @@ const installedGlobals: WeakSet<object> = new WeakSet();
 
 const GLOBAL_THIS = new vm.Script('globalThis');
 const NEW_PROMISE = new vm.Script('(executor) => new Promise(executor)');
-// Event classes and observers: created inside the page realm, compiled once
+// UI event classes and observers: created inside the page realm, compiled once
 const PAGE_EVENTS = new vm.Script(`(() => {
     const g = globalThis;
+    const { Event } = g;
     const def = (name, cls) => { if (!(name in g)) g[name] = cls; };
-    class Event {
-      constructor(type, init = {}) {
-        this.type = String(type);
-        this.bubbles = !!init.bubbles;
-        this.cancelable = !!init.cancelable;
-        this.composed = !!init.composed;
-        this.defaultPrevented = false;
-        this.isTrusted = false;
-        this.timeStamp = (g.performance ? g.performance.now() : Date.now());
-        this.currentTarget = null;
-        this.eventPhase = 0;
-      }
-      preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
-      stopPropagation() { this.__stopped = true; }
-      stopImmediatePropagation() { this.__stopped = true; this.__immediateStopped = true; }
-      composedPath() { const p = []; for (let n = this.target; n; n = n.parentNode) p.push(n); p.push(g); return p; }
-      get returnValue() { return !this.defaultPrevented; }
-    }
-    Event.NONE = 0; Event.CAPTURING_PHASE = 1; Event.AT_TARGET = 2; Event.BUBBLING_PHASE = 3;
-    class CustomEvent extends Event { constructor(t, i = {}) { super(t, i); this.detail = i.detail === undefined ? null : i.detail; } }
     class UIEvent extends Event { constructor(t, i = {}) { super(t, i); this.detail = i.detail || 0; this.view = i.view || null; } }
     class FocusEvent extends UIEvent { constructor(t, i = {}) { super(t, i); this.relatedTarget = i.relatedTarget || null; } }
     class MouseEvent extends UIEvent {
@@ -747,15 +732,11 @@ const PAGE_EVENTS = new vm.Script(`(() => {
     class InputEvent extends UIEvent { constructor(t, i = {}) { super(t, i); this.data = i.data === undefined ? null : i.data; this.inputType = i.inputType || ''; this.isComposing = !!i.isComposing; } }
     class CompositionEvent extends UIEvent { constructor(t, i = {}) { super(t, i); this.data = i.data || ''; } }
     class SubmitEvent extends Event { constructor(t, i = {}) { super(t, i); this.submitter = i.submitter || null; } }
-    def('Event', Event); def('CustomEvent', CustomEvent); def('UIEvent', UIEvent); def('FocusEvent', FocusEvent);
+    class PopStateEvent extends Event { constructor(t, i = {}) { super(t, i); this.state = i.state === undefined ? null : i.state; } }
+    class HashChangeEvent extends Event { constructor(t, i = {}) { super(t, i); this.oldURL = i.oldURL || ''; this.newURL = i.newURL || ''; } }
+    def('PopStateEvent', PopStateEvent); def('HashChangeEvent', HashChangeEvent); def('UIEvent', UIEvent); def('FocusEvent', FocusEvent);
     def('MouseEvent', MouseEvent); def('PointerEvent', PointerEvent); def('WheelEvent', WheelEvent); def('DragEvent', DragEvent);
     def('KeyboardEvent', KeyboardEvent); def('InputEvent', InputEvent); def('CompositionEvent', CompositionEvent); def('SubmitEvent', SubmitEvent);
-    def('EventTarget', class EventTarget {
-      constructor() { this.__l = new Map(); }
-      addEventListener(t, f) { if (!this.__l.has(t)) this.__l.set(t, new Set()); this.__l.get(t).add(f); }
-      removeEventListener(t, f) { this.__l.get(t)?.delete(f); }
-      dispatchEvent(e) { for (const f of [...(this.__l.get(e.type) || [])]) { typeof f === 'function' ? f.call(this, e) : f.handleEvent(e); } return !e.defaultPrevented; }
-    });
     // IntersectionObserver against the estimated layout: an initial entry per target, then one whenever a
     // target crosses a threshold. Re-checked on window scroll and whenever the DOM changed (polled).
     const ioObservers = new Set();
@@ -835,7 +816,7 @@ const PAGE_EVENTS = new vm.Script(`(() => {
     });
     def('ResizeObserver', class ResizeObserver { observe() {} unobserve() {} disconnect() {} });
     def('CSS', { escape: (s) => String(s).replace(/([\\0-\\x1f\\x7f]|^-?\\d)|^-$|[^\\x80-\\uFFFF\\w-]/g, (m, c) => c ? '\\\\' + m.charCodeAt(0).toString(16) + ' ' : '\\\\' + m), supports: () => false });
-  })()`, { filename: 'orbis-events.js' });
+  })()`, { filename: 'orbis-page-events.js' });
 
 export function installSandboxCompat(page: MemoraPage): void {
   installPrototypeCompat();
@@ -936,24 +917,9 @@ export function installSandboxCompat(page: MemoraPage): void {
       }
     };
   }
-  // CSSOM classes: tools patch their prototypes (Playwright's trace snapshotter). A constructed sheet keeps its rules
-  // as text; computed style does not apply stylesheets (it reads inline styles and UA defaults)
+  // CSSOM classes: tools patch their prototypes (Playwright's trace snapshotter)
   klass('StyleSheet', () => false);
-  g.CSSStyleSheet ??= class CSSStyleSheet {
-    public cssRules: Array<{ cssText: string }> = [];
-    public disabled = false;
-    insertRule(rule: string, index = 0): number {
-      if (index < 0 || index > this.cssRules.length) throw new DOMException(`Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (${index}) is larger than the maximum index (${this.cssRules.length}).`, 'IndexSizeError');
-      this.cssRules.splice(index, 0, { cssText: String(rule) });
-      return index;
-    }
-    deleteRule(index: number): void {
-      if (!(index in this.cssRules)) throw new DOMException("Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided is out of range.", 'IndexSizeError');
-      this.cssRules.splice(index, 1);
-    }
-    replaceSync(css: string): void { this.cssRules = String(css).trim() ? [{ cssText: String(css) }] : []; }
-    replace(css: string): Promise<CSSStyleSheet> { this.replaceSync(css); return Promise.resolve(this as any); }
-  };
+  g.CSSStyleSheet ??= realm.expose(PageStyleSheet);
   klass('CSSRule', () => false);
   klass('CSSGroupingRule', () => false);
   defineLazy(win, lazyClasses);
@@ -967,6 +933,7 @@ export function installSandboxCompat(page: MemoraPage): void {
   }
 
   // Events are created inside the page realm so page code sees ordinary objects
+  installCommonGlobals(page.sandbox);
   page.sandbox.runEngineScript(PAGE_EVENTS);
 
   // Element factories and parsing
@@ -996,7 +963,7 @@ export function installSandboxCompat(page: MemoraPage): void {
   const sandbox = page.sandbox;
   const guarded = (cb: (arg: any) => void, arg: () => any) => () => {
     if (sandbox.isDisposed) return;
-    try { cb(arg()); } catch (err) { sandbox.reportError('Uncaught', err); }
+    sandbox.guard(() => cb(arg()));
   };
   const rafTimers = new Map<number, ReturnType<typeof setTimeout>>();
   const globals: Record<string, any> = {
@@ -1009,10 +976,6 @@ export function installSandboxCompat(page: MemoraPage): void {
     cancelAnimationFrame: (id: number) => { clearTimeout(rafTimers.get(id)); rafTimers.delete(id); },
     requestIdleCallback: (cb: (d: any) => void) => setTimeout(guarded(cb, () => ({ didTimeout: false, timeRemaining: () => 50 })), 1),
     cancelIdleCallback: (id: any) => clearTimeout(id),
-    structuredClone: (v: any, options?: any) => realm.adoptDeep(structuredClone(v, options)),
-    atob: (s: string) => Buffer.from(String(s), 'base64').toString('latin1'),
-    btoa: (s: string) => Buffer.from(String(s), 'latin1').toString('base64'),
-    reportError: (err: unknown) => page.sandbox.reportError('Uncaught', err),
     name: '',
     innerWidth: VIEWPORT.width,
     innerHeight: VIEWPORT.height,
@@ -1036,18 +999,8 @@ export function installSandboxCompat(page: MemoraPage): void {
     opener: null,
     closed: false,
     origin: (() => { try { return new URL(page.url).origin; } catch { return 'null'; } })(),
-    isSecureContext: true,
   };
-  const lazy: Record<string, () => any> = {};
-  for (const Host of [TextEncoder, TextDecoder, DOMException, ReadableStream, WritableStream, TransformStream, TextDecoderStream, TextEncoderStream]) {
-    if (!(Host.name in g)) lazy[Host.name] = () => realm.expose(Host as any);
-  }
-  lazy.DOMTokenList = () => realm.expose(MemoraTokenList);
-  let perf: ReturnType<typeof realm.facade> | undefined;
-  const performanceFacade = () => (perf ??= realm.facade('Performance', new PagePerformance()));
-  lazy.performance = () => performanceFacade().objects[0];
-  lazy.Performance = () => performanceFacade().Class;
-  defineLazy(win, lazy);
+  defineLazy(win, { DOMTokenList: () => realm.expose(MemoraTokenList) });
   Object.setPrototypeOf(globals.visualViewport, realm.objectProto);
   for (const [k, v] of Object.entries(globals)) {
     if (!(k in win)) win[k] = v;

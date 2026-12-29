@@ -1,9 +1,18 @@
 import { selectAll } from '../dom/selector.js';
 import crypto from 'node:crypto';
-import { MemoraDocument, MemoraElement, MemoraNode, getAttr, hasAttr, removeAttr, setAttr } from '../dom/node.js';
+import { MemoraDocument, MemoraElement, MemoraNode, domVersion, getAttr, hasAttr, removeAttr, setAttr } from '../dom/node.js';
 import { parseHTML } from '../dom/parser.js';
-import { V8Sandbox, MemoraStorage, PageScript, collectRunnableScripts, scriptKind } from '../runtime/v8-sandbox.js';
-import { ModuleGraph, parseImportMap, type ModuleRecord } from '../runtime/esm-loader.js';
+import { V8Sandbox, MemoraStorage, collectRunnableScripts } from '../runtime/v8-sandbox.js';
+import { createWorkerSandbox } from '../runtime/worker-scope.js';
+import { copyDatabases } from '../runtime/indexed-db.js';
+import type { WorkerKind } from '../runtime/page-host.js';
+import { counters } from './metrics.js';
+import { registrableDomain } from './engine-fallback.js';
+import { describeView } from './ready-view.js';
+import { DocumentLoader } from './document-loader.js';
+import { mediaChanged, visibilityOf } from '../dom/style.js';
+import { displayName, encodeForm } from '../network/charset.js';
+import { withShadowRoots } from '../dom/node.js';
 import { PageRealm } from '../runtime/realm.js';
 import { installPrototypeCompat, installSandboxCompat } from '../cdp/dom-compat.js';
 import { NetworkFetcher, type FetchResponse } from '../network/fetcher.js';
@@ -40,9 +49,10 @@ import { collectFormData } from '../dom/form-data.js';
 import { buildDomSnapshot, linkedStylesheetUrls, type SnapshotStylesheet } from '../recorder/snapshot.js';
 import type { FlightDomSnapshot } from '../recorder/types.js';
 import type { EmulationState } from './agent-api.js';
-import { acceptLanguageFor, envFromEmulation, type SandboxEnv, type ScreenSize } from './native-emulation.js';
+import { acceptLanguageFor, baselineEnv, envFromEmulation, evaluateMediaQuery, type SandboxEnv, type ScreenSize } from './native-emulation.js';
 import { fire } from '../cdp/input.js';
-import { registerFramePage } from '../cdp/dom-compat.js';
+import { installFrameWindows } from './frame-windows.js';
+import { isElementRendered, registerFramePage } from '../cdp/dom-compat.js';
 
 
 // An init script containing this marker also runs on pages without scripts of their own (the JS
@@ -62,8 +72,11 @@ export interface NavigateOptions {
   //   'commit'           — parse the HTML only; scripts never run (server-rendered pages, docs, RAG)
   //   'domcontentloaded' — inline, blocking, defer and module scripts ran; async scripts keep loading in the background
   //   'load' (default)   — async scripts ran too, then the page settled (settleTimeoutMs)
+  //   'ready'            — like 'load', but settling does not wait for prefetches and for requests and timers of other
+  //                        sites' scripts once the page shows content that stopped changing
   // Script downloads are bounded by the navigation timeout only.
-  waitUntil?: 'load' | 'domcontentloaded' | 'commit';
+  // Default: network.waitUntil, else 'load'
+  waitUntil?: 'load' | 'ready' | 'domcontentloaded' | 'commit';
   // The raw response of the first request (status, headers, undecoded body text), e.g. to read a 402 offer
   onResponse?: (resp: FetchResponse) => void;
 }
@@ -102,6 +115,9 @@ export type PagePopupHandler = (url: string, opts: { foreground: boolean; opener
 
 const MAX_SCRIPT_REDIRECTS = 5;
 const DEFAULT_SETTLE_TIMEOUT_MS = 5000;
+// waitUntil 'ready': how long the page has to stay the same, and how long its frames get to exchange messages
+const READY_QUIET_MS = 100;
+const READY_FRAMES_MS = 200;
 
 export class MemoraPage {
   public readonly id: string;
@@ -109,6 +125,8 @@ export class MemoraPage {
   public document: MemoraDocument;
   // JS context for the current document, created on first use (see the sandbox getter)
   private _sandbox: V8Sandbox | null = null;
+  // The current navigation waits for 'ready': its sandbox tells the page's own work from other sites'
+  private readyMode = false;
   public fetcher: NetworkFetcher;
   public lastStatus: number = 200;
   public lastHeaders: Record<string, string> = {};
@@ -191,8 +209,10 @@ export class MemoraPage {
   public get sandbox(): V8Sandbox {
     if (!this._sandbox) {
       this._sandbox = this.createSandbox();
+      this.loader.attach();
       // DOM members and Web API classes page scripts expect (style, dataset, remove(), Event, Node, ...)
       installSandboxCompat(this);
+      installFrameWindows(this);
       // The context is created right before the document's first script runs, so these come first
       for (const src of this.initScripts) {
         try { this._sandbox.evaluateRaw(src, 5000); } catch (e: any) { this._sandbox.log('error', [`init script failed: ${e?.message || e}`]); }
@@ -224,6 +244,7 @@ export class MemoraPage {
       ? { userAgent: state.userAgent, acceptLanguage: acceptLanguageFor(state.locale), offline: state.offline, extraHTTPHeaders }
       : { extraHTTPHeaders });
     this._sandbox?.setEnv(this.sandboxEnv() ?? this._sandbox.getEnv());
+    mediaChanged(this.document);
   }
 
   public getExtraHTTPHeaders(): Record<string, string> {
@@ -240,6 +261,21 @@ export class MemoraPage {
     return parseHTML(html, this.initScripts.length || /<script/i.test(html) ? new PageRealm() : undefined);
   }
 
+  private plainEnv?: SandboxEnv;
+  private loader!: DocumentLoader;
+  private get loaderPage() {
+    return (this._loaderPage ??= {
+      fetcher: this.fetcher,
+      url: () => this.url,
+      baseUrl: () => this.baseUrlFor(this.document),
+      sandbox: () => this.sandbox,
+      hasSandbox: () => !!this._sandbox,
+      isCurrent: (doc: MemoraDocument) => this.document === doc,
+      stylesheets: this.network.loadStylesheets !== false && this.network.stripMode !== 'invisible' && this.network.stripMode !== 'all',
+    });
+  }
+  private _loaderPage?: ConstructorParameters<typeof DocumentLoader>[1];
+
   // Installs a new document with a fresh (lazy) JS context, like a browser navigation
   private adoptDocument(doc: MemoraDocument): MemoraDocument {
     this.document = doc;
@@ -249,6 +285,8 @@ export class MemoraPage {
     this._sandbox?.dispose();
     this._sandbox = null;
     this.closeFrames();
+    this.loader = new DocumentLoader(doc, this.loaderPage);
+    doc._matchMedia = query => evaluateMediaQuery(query, this._sandbox?.getEnv() ?? this.sandboxEnv() ?? (this.plainEnv ??= baselineEnv(this.network.userAgent)));
     doc.locationAccessor = () => this.url;
     // document.cookie: the context's jar, as seen from the page's current URL (http(s) only)
     doc.cookieAccessor = {
@@ -268,156 +306,29 @@ export class MemoraPage {
 
   // Parses the HTML and runs its inline scripts synchronously (setContent / restoreState);
   // the JS context is only created if there are any
-  private loadDocument(html: string): void {
+  private loadDocument(html: string, from?: DocumentLoader): void {
     const doc = this.adoptDocument(this.parsePage(html));
+    if (from) this.loader.reuse(from);
     const scripts = collectRunnableScripts(doc);
     if (scripts.length) this.sandbox.executeScriptElements(scripts);
     this.ensureInitContext();
+    if (this.document === doc) {
+      this.loader.finishSync();
+      this.loader.syncStylesheets();
+    }
   }
 
-  // Navigation load: parses the HTML, then runs every classic <script> like a browser parser
-  // does. External scripts are fetched in parallel (through this page's fetcher: proxy,
-  // cookies, --obey-robots) but executed in document order, interleaved with inline ones;
-  // defer and module scripts run after them and async scripts last; data blocks (JSON, templates...) never execute.
-  // Script-less pages never create a JS context.
+  // Navigation load: parses the HTML, then runs its scripts and loads its stylesheets (see document-loader.ts).
+  // Pages without scripts never create a JS context
   private async loadDocumentWithScripts(
     html: string,
     deadline: number,
-    waitUntil: 'load' | 'domcontentloaded' | 'commit' = 'load'
+    waitUntil: NonNullable<NavigateOptions['waitUntil']> = 'load',
+    charset?: string
   ): Promise<void> {
     const doc = this.adoptDocument(this.parsePage(html));
-    if (waitUntil === 'commit') return;
-    const elements = selectAll('script', doc);
-    if (!elements.length) return;
-
-    const remaining = () => Math.max(1, deadline - Date.now());
-    type Entry = { element: MemoraElement; code?: string; src?: string; load?: Promise<string | null>; module?: Promise<ModuleRecord | null> };
-    const inOrder: Entry[] = [];
-    const deferred: Entry[] = [];
-    const asynced: Entry[] = [];
-    const warnings: string[] = [];
-    const baseUrl = this.baseUrlFor(doc);
-    const modules = new ModuleGraph({
-      fetcher: this.fetcher,
-      baseUrl,
-      importMap: parseImportMap(doc, baseUrl),
-      pageUrl: this.url,
-      sandbox: () => this.sandbox,
-    });
-    // A module graph that fails to load is a page error; the other scripts still run
-    const moduleEntry = (element: MemoraElement, name: string, load: Promise<ModuleRecord>) => {
-      const module = load.catch((err: any) => {
-        if (this.document === doc) this.sandbox.log('error', [`Failed to load ${name}: ${err?.message || err}`]);
-        return null;
-      });
-      (hasAttr(element, 'async') ? asynced : deferred).push({ element, module });
-    };
-
-    for (const element of elements) {
-      const kind = scriptKind(element);
-      if (kind === 'data' || kind === 'nomodule') continue;
-      if (kind === 'module') {
-        const srcAttr = getAttr(element, 'src');
-        if (srcAttr === null) {
-          const code = element.textContent;
-          if (code && code.trim()) {
-            moduleEntry(element, 'inline module script', modules.loadInline(code, remaining()));
-          }
-          continue;
-        }
-
-        let src: string;
-        try {
-          src = new URL(srcAttr.trim(), baseUrl).toString();
-        } catch {
-          warnings.push(`Module script with invalid src skipped: ${srcAttr}`);
-          continue;
-        }
-        if (!/^https?:/.test(src)) {
-          warnings.push(`Module script with unsupported URL scheme skipped: ${src}`);
-          continue;
-        }
-
-        moduleEntry(element, `module script ${src}`, modules.load(src, remaining()));
-        continue;
-      }
-      const srcAttr = getAttr(element, 'src');
-      if (srcAttr === null) {
-        // async/defer have no effect on inline classic scripts
-        const code = element.textContent;
-        if (code && code.trim()) inOrder.push({ element, code });
-        continue;
-      }
-      let src: string;
-      try {
-        src = new URL(srcAttr.trim(), baseUrl).toString();
-      } catch {
-        warnings.push(`Script with invalid src skipped: ${srcAttr}`);
-        continue;
-      }
-      if (!/^https?:/.test(src)) {
-        warnings.push(`Script with unsupported URL scheme skipped: ${src}`);
-        continue;
-      }
-      const entry: Entry = { element, src };
-      if (hasAttr(element, 'async')) asynced.push(entry);
-      else if (hasAttr(element, 'defer')) deferred.push(entry);
-      else inOrder.push(entry);
-    }
-
-    const all = [...inOrder, ...deferred, ...asynced];
-    if (!all.length && !warnings.length) return;
-    const sandbox = this.sandbox;
-    for (const w of warnings) sandbox.log('warn', [w]);
-    if (!all.length) return;
-
-    // Start every download at once; a failure (network, HTTP error, robots.txt) only drops that script
-    for (const e of all) {
-      if (!e.src) continue;
-      const src = e.src;
-      e.load = this.fetcher.fetchResource(src, {
-        timeoutMs: remaining(),
-        referer: this.url,
-        accept: '*/*',
-      }).then(
-        resp => {
-          if (resp.status >= 200 && resp.status < 300) return resp.body;
-          sandbox.log('error', [`Failed to load script ${src}: HTTP ${resp.status}`]);
-          return null;
-        },
-        err => {
-          sandbox.log('error', [`Failed to load script ${src}: ${err?.message || err}`]);
-          return null;
-        },
-      );
-    }
-
-    // Execute in document order. After each script its microtasks run before the next one starts, with
-    // document.currentScript still set (HTML Standard, "clean up after running script")
-    const run = async (entries: Entry[]) => {
-      for (const e of entries) {
-        const record = e.module ? await e.module : null;
-        const code = e.module ? null : e.code ?? await e.load!;
-        if (this.document !== doc || sandbox.isDisposed) return; // navigated away meanwhile
-        if (record) this.runModule(modules, record);
-        else if (code !== null && code.trim()) await sandbox.runScriptElement({ code, element: e.element, filename: e.src });
-      }
-    };
-    await run([...inOrder, ...deferred]);
-    const rest = run(asynced);
-    if (waitUntil === 'load') await rest;
-    else rest.catch((err: any) => sandbox.reportError('Uncaught', err));
-  }
-
-  private runModule(modules: ModuleGraph, record: ModuleRecord): void {
-    const sandbox = this.sandbox;
-    try {
-      const pending = sandbox.runTimed(() => modules.evaluate(record));
-      // Top-level await: the page goes on, like a browser; settle waits for the work it started
-      pending?.catch((err: any) => sandbox.reportError('Uncaught (in promise)', err));
-    } catch (err) {
-      sandbox.reportError('Uncaught', err);
-    }
+    if (charset && charset !== 'utf-8') doc._charset = displayName(charset);
+    if (waitUntil !== 'commit') await this.loader.run(deadline, waitUntil === 'domcontentloaded' ? waitUntil : 'load');
   }
 
   // <base href> aware document base URL
@@ -434,8 +345,33 @@ export class MemoraPage {
   // long timeouts are ignored). Resolves true when idle, false when timeoutMs elapsed first.
   // Pages that never created a JS context are idle immediately.
   public async waitForIdle(timeoutMs: number = this.settleTimeoutMs): Promise<boolean> {
-    if (!this._sandbox) return true;
-    return this._sandbox.waitForIdle(timeoutMs);
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const idle = !this._sandbox || await this._sandbox.waitForIdle(Math.max(0, deadline - Date.now()));
+      // Stylesheets page code added to the markup meanwhile
+      if (!this.loader.syncStylesheets() && !this.loader.stylesheetsPending) return idle;
+      if (Date.now() >= deadline) return false;
+      await this.loader.stylesheetsLoaded(deadline - Date.now());
+      if (this.loader.stylesheetsPending) return false;
+    }
+  }
+
+  // waitForIdle() for waitUntil 'ready' (see NavigateOptions)
+  private async waitForReady(timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    let version = -1;
+    let view: string | null = null;
+    while (this._sandbox) {
+      await this._sandbox.waitForReady(deadline - Date.now(), READY_QUIET_MS, () => {
+        // Scripts may have added stylesheets, which decide what is visible
+        this.loader.syncStylesheets();
+        if (version !== domVersion()) { version = domVersion(); view = describeView(this.document); }
+        return view;
+      });
+      if (!this.loader.stylesheetsPending || Date.now() >= deadline) return;
+      await this.loader.stylesheetsLoaded(deadline - Date.now());
+      if (this.loader.stylesheetsPending) return;
+    }
   }
 
   // In-flight fetch()/XHR requests of the page's scripts (networkidle)
@@ -492,11 +428,57 @@ export class MemoraPage {
       // Page fetch()/XHR goes through the same proxy, cookies and headers as navigations
       fetch: (input: any, init?: any) => this.fetcher.pageFetch(input, init, this.url),
       webSocket: (url: string, protocols: string[]) => this.fetcher.openWebSocket(url, protocols, this.url),
+      storageKey: this.fetcher.cookieJar,
+      serviceWorkers: this.network.serviceWorkers,
+      thirdParty: this.readyMode ? (u: string) => { const site = registrableDomain(this.url); return !!site && registrableDomain(u) !== site; } : undefined,
+      createWorker: (url, _name, kind, creator) => this.createWorker(url, kind, creator),
     });
   }
 
+  private createWorker(url: string, kind: WorkerKind, creator: V8Sandbox): V8Sandbox {
+    // Shared and service workers may outlive this page
+    const own = kind !== 'worker';
+    const fetcher = own ? new NetworkFetcher(this.network, this.pool, this.fetcher.cookieJar) : this.fetcher;
+    if (own) {
+      fetcher.monitor = this.fetcher.monitor;
+      fetcher.interceptor = this.fetcher.interceptor;
+      fetcher.setEmulation({ ...this.fetcher.getEmulation() });
+    }
+    const inline = !/^https?:/i.test(url);
+    const worker: V8Sandbox = createWorkerSandbox(url, kind, this.stealth, {
+      userAgent: this.network.userAgent,
+      env: creator.getEnv(),
+      origin: inline ? creator.realm.host.origin : undefined,
+      onConsole: (type, args) => creator.log(type as any, args),
+      fetch: (input: any, init?: any) => fetcher.pageFetch(input, init, inline ? undefined : url),
+      webSocket: (u: string, protocols: string[]) => fetcher.openWebSocket(u, protocols, url),
+      storageKey: this.fetcher.cookieJar,
+      moduleFetcher: fetcher,
+      serviceWorkers: this.network.serviceWorkers,
+      createWorker: (u, _name, k, from) => this.createWorker(u, k, from),
+    });
+    if (own) worker.realm.host.own({ dispose: () => fetcher.abortInFlight() });
+    // Whoever waits for the page waits for its workers too, but not for a service worker filling its cache
+    if (kind === 'service') return worker;
+    const busy = () => worker.busy;
+    creator.otherWork.push(busy);
+    worker.onIdleChange = () => creator.notify();
+    worker.realm.host.own({ dispose: () => { creator.otherWork = creator.otherWork.filter(f => f !== busy); } });
+    return worker;
+  }
+
+  // A page load or an action: the tab is in use, and it counts towards BrowserOptions.recycleAfter
+  private operation(): void {
+    const { browser, id } = this.topPage;
+    browser?.touchPage(id);
+    browser?.recordOperation();
+  }
+
   public goto(url: string, timeoutOrOpts: number | NavigateOptions = {}): Promise<{ status: number; url: string }> {
+    counters.navigations++;
+    this.operation();
     const run = this.navigate(url, timeoutOrOpts);
+    run.catch(() => { counters.navigationsFailed++; });
     const tracked: Promise<unknown> = run.finally(() => {
       if (this.currentNavigation === tracked) this.currentNavigation = null;
     });
@@ -521,6 +503,8 @@ export class MemoraPage {
       return { status: 200, url: this.url };
     }
     const settleMs = opts.settleTimeoutMs ?? this.settleTimeoutMs;
+    const waitUntil = opts.waitUntil || this.network.waitUntil || 'load';
+    this.readyMode = waitUntil === 'ready';
 
     for (let i = 0; i <= MAX_SCRIPT_REDIRECTS; i++) {
       const deadline = Date.now() + timeoutMs;
@@ -561,15 +545,14 @@ export class MemoraPage {
 
       // Parse HTML into high-speed DOM, then run its scripts (inline + external; SPAs /
       // client-side hydration) in a fresh V8 context
-      const waitUntil = opts.waitUntil || 'load';
-      await this.loadDocumentWithScripts(resp.body, deadline, waitUntil);
+      await this.loadDocumentWithScripts(resp.body, deadline, waitUntil, resp.charset);
       if (waitUntil !== 'commit') this.ensureInitContext();
 
       // Settle: let the fetch()/promise/timer work the scripts started finish before "load",
       // bounded by the settle timeout and never past the navigation timeout
-      if (waitUntil === 'load' && this._sandbox && settleMs > 0) {
+      if ((waitUntil === 'load' || waitUntil === 'ready') && this._sandbox && settleMs > 0) {
         const budget = Math.min(settleMs, deadline - Date.now());
-        if (budget > 0) await this._sandbox.waitForIdle(budget);
+        if (budget > 0) await (waitUntil === 'ready' ? this.waitForReady(budget) : this.waitForIdle(budget));
       }
 
       // Scripts that assign window.location (or submit a form) trigger a follow-up navigation
@@ -582,8 +565,11 @@ export class MemoraPage {
 
     // Iframes load with the page (bounded by what is left of the navigation timeout); a slow one keeps
     // loading in the background and shows up in later snapshots
-    const frames = this.loadFrames(timeoutMs, opts.waitUntil);
+    const frames = this.loadFrames(timeoutMs, waitUntil);
     await Promise.race([frames, new Promise((r) => setTimeout(r, Math.max(0, Math.min(timeoutMs, 10000))).unref?.())]);
+    if (this.frameRecords.size && this._sandbox && settleMs > 0 && (waitUntil === 'load' || waitUntil === 'ready')) {
+      await this.settleFrames(Math.min(settleMs, waitUntil === 'ready' ? READY_FRAMES_MS : 2000));
+    }
 
     return { status: this.lastStatus, url: this.url };
   }
@@ -594,7 +580,7 @@ export class MemoraPage {
   private frameRecords = new Map<MemoraElement, FrameRecord>();
   private nextFrameId = 1;
 
-  private get topPage(): MemoraPage {
+  public get topPage(): MemoraPage {
     let p: MemoraPage = this;
     while (p.parentFrame) p = p.parentFrame;
     return p;
@@ -661,10 +647,51 @@ export class MemoraPage {
     if (srcdoc !== null) {
       child.setContent(srcdoc, 'about:srcdoc');
       await child.loadFrames(timeoutMs);
+      this.frameLoaded(rec.element);
       return;
     }
     if (rec.src === 'about:blank') return;
     await child.goto(rec.src, { ...(timeoutMs === undefined ? {} : { timeoutMs }), waitUntil });
+    this.frameLoaded(rec.element);
+  }
+
+  // The page an iframe element shows, once it has loaded; null for other elements
+  public async framePage(el: MemoraElement, timeoutMs?: number): Promise<MemoraPage | null> {
+    this.loadFrames(timeoutMs).catch(() => {});
+    const rec = this.frameRecords.get(el);
+    await rec?.loading;
+    return rec?.page ?? null;
+  }
+
+  // Whether scripts have run, or can listen, in the current document
+  public get hasSandbox(): boolean { return !!this._sandbox; }
+
+  // framePage() without waiting
+  public loadedFrame(el: MemoraElement): MemoraPage | null { return this.frameRecords.get(el)?.page ?? null; }
+  public elementOfFrame(frame: MemoraPage): MemoraElement | null {
+    for (const rec of this.frameRecords.values()) if (rec.page === frame) return rec.element;
+    return null;
+  }
+
+  // Whether this is a frame its parent still shows
+  public get isLiveFrame(): boolean { return this.parentFrame?.elementOfFrame(this)?.isConnected ?? false; }
+
+  // Page and frames exchange messages once both have loaded: lets that finish
+  private async settleFrames(budgetMs: number): Promise<void> {
+    const end = Date.now() + budgetMs;
+    const busy = () => [this, ...[...this.frameRecords.values()].flatMap(r => (r.page ? [r.page] : []))].filter(p => p._sandbox?.busy);
+    for (let round = 0; round < 10 && Date.now() < end; round++) {
+      // One turn, in which posted messages arrive
+      await new Promise<void>(r => setImmediate(r));
+      const working = busy();
+      if (!working.length && round) return;
+      await Promise.all(working.map(p => p.waitForIdle(end - Date.now())));
+    }
+  }
+
+  // <iframe onload>, for pages that run scripts
+  private frameLoaded(el: MemoraElement): void {
+    if (this._sandbox && el.ownerDocument === this.document) el._emit({ type: 'load', target: el, bubbles: false });
   }
 
   private closeFrames(): void {
@@ -754,6 +781,7 @@ export class MemoraPage {
   public async activate(target: string | MemoraElement, init?: ClickInit): Promise<boolean> {
     const elem = typeof target === 'string' ? this.resolveElement(target) : target;
     if (!elem) throw new Error(`Element "${target}" not found`);
+    this.operation();
 
     const prevChecked = hasAttr(elem, 'checked');
     const type = (getAttr(elem, 'type') || '').toLowerCase();
@@ -769,8 +797,8 @@ export class MemoraPage {
       return false;
     }
     if (isCheckable) {
-      elem.dispatchEvent({ type: 'input', target: elem, bubbles: true });
-      elem.dispatchEvent({ type: 'change', target: elem, bubbles: true });
+      elem._emit({ type: 'input', target: elem, bubbles: true });
+      elem._emit({ type: 'change', target: elem, bubbles: true });
     }
 
     if (elem.localName === 'option') {
@@ -838,8 +866,8 @@ export class MemoraPage {
       setAttr(option, 'selected', '');
     }
     if (select) {
-      select.dispatchEvent({ type: 'input', target: select, bubbles: true });
-      select.dispatchEvent({ type: 'change', target: select, bubbles: true });
+      select._emit({ type: 'input', target: select, bubbles: true });
+      select._emit({ type: 'change', target: select, bubbles: true });
     }
   }
 
@@ -886,7 +914,7 @@ export class MemoraPage {
       stopPropagation() {},
     };
     event.target = form;
-    form.dispatchEvent(event);
+    form._emit(event);
     return !event.defaultPrevented;
   }
 
@@ -894,11 +922,8 @@ export class MemoraPage {
   private async formSubmission(form: MemoraElement, submitter?: MemoraElement | null): Promise<{ url: string; init: NavigateOptions } | null> {
     const sub = submitter ?? undefined;
     const entries = collectFormData(form, this.document, sub);
-    const params = new URLSearchParams();
-    for (const [name, value] of entries) {
-      // Non-multipart submissions send a file's name only, as browsers do
-      params.append(name, typeof value === 'string' ? value : value.name);
-    }
+    // Non-multipart submissions send a file's name only, as browsers do
+    const encoded = () => encodeForm(entries.map(([name, value]) => [name, typeof value === 'string' ? value : value.name]), getAttr(form, 'accept-charset') || this.document._charset);
 
     const method = ((sub?.getAttribute('formmethod') || getAttr(form, 'method') || 'get')).toUpperCase();
     const actionAttr = sub?.getAttribute('formaction') || getAttr(form, 'action') || this.url;
@@ -917,9 +942,9 @@ export class MemoraPage {
       return { url: action.toString(), init: { method: 'POST', body, headers: { 'Content-Type': contentType, 'Origin': origin, 'Referer': this.url } } };
     }
     if (method === 'POST') {
-      return { url: action.toString(), init: { method: 'POST', body: params.toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Origin': origin, 'Referer': this.url } } };
+      return { url: action.toString(), init: { method: 'POST', body: encoded(), headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Origin': origin, 'Referer': this.url } } };
     }
-    action.search = params.toString();
+    action.search = encoded();
     return { url: action.toString(), init: {} };
   }
 
@@ -1074,7 +1099,7 @@ export class MemoraPage {
   // are fetched through this page's fetcher (same proxy, cookies, firewall rules), at most 8,
   // 3 s each; failures are skipped and their <link> stays (a <base href> lets it load later).
   public async captureDomSnapshot(options: { maxBytes?: number } = {}): Promise<FlightDomSnapshot> {
-    const html = this.content();
+    const html = withShadowRoots(() => this.content());
     const url = this.url;
     const stylesheets: SnapshotStylesheet[] = [];
     if (/^https?:/i.test(url)) {
@@ -1130,11 +1155,12 @@ export class MemoraPage {
       throw new Error('Non-multiple file input can only accept single file');
     }
     elem.files = list;
-    elem.dispatchEvent({ type: 'input', target: elem, bubbles: true, composed: true });
-    elem.dispatchEvent({ type: 'change', target: elem, bubbles: true });
+    elem._emit({ type: 'input', target: elem, bubbles: true, composed: true });
+    elem._emit({ type: 'change', target: elem, bubbles: true });
   }
 
   public type(target: string, text: string): boolean {
+    this.operation();
     const elem = this.resolveElement(target);
     if (!elem) return false;
 
@@ -1144,13 +1170,13 @@ export class MemoraPage {
     }
 
     elem.value = text;
-    elem.dispatchEvent({
+    elem._emit({
       type: 'input',
       target: elem,
       bubbles: true,
       cancelable: false
     });
-    elem.dispatchEvent({
+    elem._emit({
       type: 'change',
       target: elem,
       bubbles: true,
@@ -1308,8 +1334,8 @@ export class MemoraPage {
       if (elem.localName === 'input' && (type === 'checkbox' || type === 'radio')) {
         const shouldCheck = val === 'true' || val === '1' || val === 'yes' || val === 'checked' || val === 'on';
         this.setChecked(elem, shouldCheck);
-        elem.dispatchEvent({ type: 'input', target: elem, bubbles: true });
-        elem.dispatchEvent({ type: 'change', target: elem, bubbles: true });
+        elem._emit({ type: 'input', target: elem, bubbles: true });
+        elem._emit({ type: 'change', target: elem, bubbles: true });
       } else if (elem.localName === 'select') {
         const option = elem.querySelector(`option[value="${val}"]`) ||
           elem.querySelectorAll('option').find(o => o.textContent.trim() === val);
@@ -1317,12 +1343,12 @@ export class MemoraPage {
           this.selectOption(option);
         } else {
           elem.value = val;
-          elem.dispatchEvent({ type: 'change', target: elem, bubbles: true });
+          elem._emit({ type: 'change', target: elem, bubbles: true });
         }
       } else if (getAttr(elem, 'contenteditable') === 'true' || getAttr(elem, 'contenteditable') === '') {
         elem.textContent = val;
-        elem.dispatchEvent({ type: 'input', target: elem, bubbles: true });
-        elem.dispatchEvent({ type: 'change', target: elem, bubbles: true });
+        elem._emit({ type: 'input', target: elem, bubbles: true });
+        elem._emit({ type: 'change', target: elem, bubbles: true });
       } else {
         this.type(target, val);
       }
@@ -1409,10 +1435,7 @@ export class MemoraPage {
       const el = this.resolveElement(selector);
       if (el) {
         if (state === 'attached') return el;
-        const isHidden = hasAttr(el, 'hidden') ||
-          getAttr(el, 'aria-hidden') === 'true' ||
-          /display\s*:\s*none/i.test(getAttr(el, 'style') || '');
-        if (!isHidden) return el;
+        if (getAttr(el, 'aria-hidden') !== 'true' && isElementRendered(el) && visibilityOf(el) === 'visible') return el;
       }
       await new Promise(r => setTimeout(r, 50));
     }
@@ -1470,7 +1493,7 @@ export class MemoraPage {
   public dumpState(): PageState {
     return {
       url: this.url,
-      html: this.document.outerHTML,
+      html: withShadowRoots(() => this.document.outerHTML),
       cookies: this.fetcher.dumpCookies(this.url),
       cookieList: this.fetcher.cookieJar.list(),
       localStorage: this._sandbox ? this._sandbox.localStorage.dump() : {},
@@ -1478,8 +1501,9 @@ export class MemoraPage {
     };
   }
 
-  public restoreState(state: PageState): void {
-    this.setContent(state.html, state.url);
+  public restoreState(state: PageState, from?: MemoraPage): void {
+    this.url = state.url;
+    this.loadDocument(state.html, from?.loader);
     if (Array.isArray(state.cookieList)) this.fetcher.cookieJar.restore(state.cookieList);
     else this.fetcher.restoreCookies(state.cookies, /^https?:/.test(state.url || '') ? state.url : undefined);
     this.sandbox.localStorage.restore(state.localStorage);
@@ -1493,7 +1517,8 @@ export class MemoraPage {
     cloned.onDialog = this.onDialog;
     cloned.onPopup = this.onPopup;
     const state = this.dumpState();
-    cloned.restoreState(state);
+    copyDatabases(this.fetcher.cookieJar, cloned.fetcher.cookieJar);
+    cloned.restoreState(state, this);
 
     if (this.browser) {
       cloned.browser = this.browser;

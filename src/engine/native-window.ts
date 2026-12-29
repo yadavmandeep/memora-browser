@@ -24,8 +24,8 @@ export interface WindowBridge {
 }
 
 export interface WindowControl {
-  // Intl/Date state: null leaves the realm's defaults alone
-  st: { tz: string | null; locale: string | null };
+  // Default timezone and locale of Date and Intl: null leaves the realm's own
+  zone(tz: string | null, locale: string | null): void;
   installAfterStealth(): void;
   mediaChanged(): void;
   geoChanged(): void;
@@ -75,7 +75,7 @@ const WINDOW_SCRIPT = new vm.Script(`(function installOrbisWindow(h, nav) {
     const doc = g.document;
     const ev = mkEvent('scroll', { bubbles: true });
     if (doc && typeof doc.dispatchEvent === 'function') doc.dispatchEvent(ev);
-    fireWindow(ev);
+    else fireWindow(ev);
   };
   const args = (a, b, rel) => {
     if (a !== null && typeof a === 'object') return [Number(a.left ?? (rel ? 0 : sx)), Number(a.top ?? (rel ? 0 : sy))];
@@ -166,11 +166,14 @@ const WINDOW_SCRIPT = new vm.Script(`(function installOrbisWindow(h, nav) {
   };
 
   // ── Intl / Date: default locale and timezone ──────────────────────────────────────────────────
+  // Installed when a page first gets one: most never do, and it is a large part of the setup
   const OD = Date;
+  const ODTF = Intl.DateTimeFormat;
+  let zoned = false;
+  const installZone = () => {
   const P = OD.prototype;
   const orig = {};
   for (const k of Object.getOwnPropertyNames(P)) if (typeof P[k] === 'function') orig[k] = P[k];
-  const ODTF = Intl.DateTimeFormat;
   const getTime = (d) => orig.getTime.call(d);
 
   const fmts = new Map();
@@ -322,7 +325,8 @@ const WINDOW_SCRIPT = new vm.Script(`(function installOrbisWindow(h, nav) {
   DateShim.now = OD.now;
   DateShim.UTC = OD.UTC;
   DateShim.parse = function parse(s) { return parseLocal(String(s)); };
-  g.Date = DateShim;
+  // A page may have put its own clock there by now
+  if (g.Date === OD) g.Date = DateShim;
 
   // Intl constructors: the emulated locale (and zone for DateTimeFormat) when the caller gives none
   for (const name of ['DateTimeFormat', 'NumberFormat', 'Collator', 'PluralRules', 'RelativeTimeFormat', 'ListFormat', 'DisplayNames', 'Segmenter', 'DurationFormat']) {
@@ -350,9 +354,16 @@ const WINDOW_SCRIPT = new vm.Script(`(function installOrbisWindow(h, nav) {
   protoLocale(String.prototype, 'toLocaleLowerCase');
   const lc = String.prototype.localeCompare;
   Object.defineProperty(String.prototype, 'localeCompare', { value: function localeCompare(that, locales, options) { return lc.call(this, that, loc(locales), options); }, writable: true, configurable: true });
+  };
 
   return {
-    st,
+    zone(tz, locale) {
+      st.tz = tz;
+      st.locale = locale;
+      if (zoned || (!tz && !locale)) return;
+      zoned = true;
+      installZone();
+    },
     installAfterStealth() {
       navLive('languages', () => Object.freeze([...h.env().languages]));
       const screenObj = {};

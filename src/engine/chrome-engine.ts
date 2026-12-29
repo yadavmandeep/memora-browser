@@ -6,7 +6,7 @@ import type { StoredCookie } from '../network/cookie-jar.js';
 import { PIIMasker } from '../firewall/pii/index.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { chromium, type Browser, type BrowserContext, type Page, type Frame, type Response, type CDPSession, type Download, type Locator, type Route } from 'playwright-core';
+import type { Browser, BrowserContext, Page, Frame, Response, CDPSession, Download, Locator, Route } from 'playwright-core';
 import { parseHTML } from '../dom/parser.js';
 import { extractSemanticSnapshot, extractFramedSnapshot, type SnapshotPart } from '../distiller/semantic-tree.js';
 import { RefRegistry } from '../distiller/refs.js';
@@ -95,6 +95,8 @@ export class ChromeEngine implements EngineAgentAPI {
   private refRegistries = new WeakMap<Page, RefRegistry>();
   // Network log and mocks (memora_network): entries per Playwright request, mock route state
   public readonly netlog = new NetworkMonitor();
+  // Scripts and API calls in flight per tab, with their start time (settlePage)
+  private runningRequests = new WeakMap<Page, Map<unknown, number>>();
   private requestEntries = new WeakMap<object, NetworkEntry>();
   private mockedRequests = new WeakSet<object>();
   private mockRouteOn: BrowserContext | null = null;
@@ -384,6 +386,8 @@ export class ChromeEngine implements EngineAgentAPI {
   }
 
   private async start(): Promise<void> {
+    // Loaded here, not at the top: it is most of what the MCP server would read from disk at start
+    const { chromium } = await import('playwright-core');
     if (this.mode === 'cdp') {
       this.browser = await chromium.connectOverCDP(this.cdpUrl!);
       this.context = this.browser.contexts()[0] ?? await this.browser.newContext(this.contextOptions());
@@ -718,6 +722,44 @@ export class ChromeEngine implements EngineAgentAPI {
     }
   }
 
+  // Client-rendered pages draw after the document loaded: a lazy route shows a spinner first, then its
+  // content. Waits until an app shell shows text or controls, then until the scripts and API calls started
+  // since `since` are done and the DOM is quiet. Bounded: a page that polls or animates is read as it is.
+  // `loaded`: a new document; after an action a page with nothing under way is not held up.
+  private async settlePage(page: Page, since: number, loaded = false): Promise<void> {
+    await page.waitForFunction(() => {
+      if (!document.querySelector('#root, #app, #__next, #__nuxt')) return true; // not an app shell
+      const body = document.body;
+      return !!body && (!!body.innerText.trim() || !!body.querySelector('a[href], button, input, select, textarea, canvas, img, video, iframe'));
+    }, undefined, { timeout: 5000 }).catch(() => {});
+    const deadline = Date.now() + 1500;
+    const busy = () => [...(this.runningRequests.get(page)?.values() ?? [])].some((at) => at >= since);
+    if (!loaded && !busy()) return;
+    while (!page.isClosed() && Date.now() < deadline) {
+      if (busy()) {
+        await new Promise((r) => setTimeout(r, 25));
+        continue;
+      }
+      const left = deadline - Date.now();
+      // (no named functions in here: they would call a helper of the build that the page does not have)
+      const quiet = page.evaluate(async (maxMs) => {
+        let observer: MutationObserver | undefined;
+        await new Promise<void>((resolve) => {
+          let timer = setTimeout(resolve, 100);
+          observer = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(resolve, 100); });
+          observer.observe(document, { childList: true, characterData: true, subtree: true });
+          setTimeout(resolve, maxMs);
+        });
+        observer?.disconnect();
+      }, left).then(() => true, () => false); // false: the page moved on to another document
+      let giveUp: NodeJS.Timeout | undefined;
+      const answered = await Promise.race([quiet, new Promise<boolean>((r) => { giveUp = setTimeout(() => r(true), left + 200); })]);
+      clearTimeout(giveUp);
+      if (answered && !busy()) return;
+      if (!answered) await page.waitForLoadState('domcontentloaded', { timeout: Math.max(1, deadline - Date.now()) }).catch(() => {});
+    }
+  }
+
   // After net::ERR_* Chrome commits chrome-error://chromewebdata/ a moment after goto() rejected; that
   // commit would interrupt the agent's next navigation, so wait for it (bounded) before reporting the error
   private async settleErrorPage(page: Page, err: unknown): Promise<void> {
@@ -739,6 +781,7 @@ export class ChromeEngine implements EngineAgentAPI {
     this.firewallBlock = null;
     this.documentViews.delete(page);
     let resp: Response | null;
+    const started = Date.now();
     this.navigatingPages.add(page);
     try {
       resp = await this.gotoOnce(page, url, this.network.timeoutMs ?? timeoutMs);
@@ -776,17 +819,7 @@ export class ChromeEngine implements EngineAgentAPI {
       }
     }
 
-    // If an empty SPA root container (#root or #app) exists, wait for React/Vue hydration
-    try {
-      await page.waitForFunction(() => {
-        const root = document.querySelector('#root, #app');
-        if (!root) return true; // not an SPA shell, proceed immediately
-        return root.children.length > 0; // wait until children mount
-      }, { timeout: 2500 });
-    } catch {
-      // Graceful fallback
-    }
-
+    await this.settlePage(page, started, true);
     await this.detectOn(page, resp);
     const status = resp ? resp.status() : 200;
     if (this.recorder?.active) {
@@ -1060,7 +1093,12 @@ export class ChromeEngine implements EngineAgentAPI {
       }
       return (['stylesheet', 'image', 'font', 'media', 'script', 'fetch', 'xhr', 'websocket'].includes(t) ? t : 'other') as ResourceType;
     };
+    const running = new Map<unknown, number>();
+    this.runningRequests.set(page, running);
+    page.on('requestfinished', (req) => { running.delete(req); });
+    page.on('requestfailed', (req) => { running.delete(req); });
     page.on('request', (req) => {
+      if (['script', 'fetch', 'xhr'].includes(req.resourceType())) running.set(req, Date.now());
       const body = req.postData();
       const entry = this.netlog.start({ method: req.method(), url: req.url(), resourceType: kind(req), headers: req.headers(), ...(body !== null ? { body } : {}) });
       this.requestEntries.set(req, entry);
@@ -1244,6 +1282,7 @@ export class ChromeEngine implements EngineAgentAPI {
     }
 
     const page = await this.ensurePage();
+    const started = Date.now();
     const filled: string[] = [];
     const skipped: string[] = [];
 
@@ -1306,6 +1345,7 @@ export class ChromeEngine implements EngineAgentAPI {
       }
     }
 
+    await this.settlePage(page, started);
     // A field's change handler may post the form; give it the same window act() gives
     if (this.submitGuard) {
       await page.waitForTimeout(300);
@@ -1463,8 +1503,10 @@ export class ChromeEngine implements EngineAgentAPI {
     if (target.startsWith('@v')) {
       const visualTarget = this.visionTargetMap.get(target);
       if (visualTarget) {
+        const started = Date.now();
         await this.actAtPoint(page, target, visualTarget.center, type, text, opts);
         await page.waitForTimeout(600);
+        await this.settlePage(page, started);
         return {
           success: true,
           url: page.url(),
@@ -1504,6 +1546,7 @@ export class ChromeEngine implements EngineAgentAPI {
 
   private async runAct(page: Page, target: string, selector: string, type: ActionType, text: string | undefined, opts: ActOptions, traced: string | undefined, secret: boolean): Promise<ActResult> {
     this.submitBlock = null;
+    const started = Date.now();
     try {
       await this.performAct(page, target, selector, type, text, opts, secret);
     } catch (err: any) {
@@ -1522,6 +1565,7 @@ export class ChromeEngine implements EngineAgentAPI {
 
     // Give time for any navigation or state transition
     await page.waitForTimeout(600);
+    await this.settlePage(page, started);
     // A change/input handler that submitted the form during this action, stopped by the firewall
     await this.settleSubmitChecks();
 
@@ -1881,6 +1925,7 @@ export class ChromeEngine implements EngineAgentAPI {
     this.cooldown.assertClear(page.url());
     this.firewallBlock = null;
     let resp: Response | null;
+    const started = Date.now();
     try {
       resp = await page.reload({ waitUntil: 'load' });
     } catch (e) {
@@ -1889,6 +1934,7 @@ export class ChromeEngine implements EngineAgentAPI {
       throw e;
     }
     await page.waitForTimeout(500);
+    await this.settlePage(page, started, true);
     await this.detectOn(page, resp);
     return { status: resp ? resp.status() : 200, url: page.url() };
   }
@@ -2021,6 +2067,7 @@ export class ChromeEngine implements EngineAgentAPI {
     this.firewallBlock = null;
     let resp: Response | null;
     const opts = { waitUntil: 'domcontentloaded' as const, timeout: this.network.timeoutMs ?? 20000 };
+    const started = Date.now();
     try {
       resp = delta < 0 ? await page.goBack(opts) : await page.goForward(opts);
     } catch (e) {
@@ -2028,6 +2075,7 @@ export class ChromeEngine implements EngineAgentAPI {
       this.throwIfFirewallBlocked();
       throw e;
     }
+    await this.settlePage(page, started, true);
     if (resp) await this.detectOn(page, resp);
     return { url: page.url(), moved: true };
   }

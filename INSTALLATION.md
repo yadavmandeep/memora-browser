@@ -2,7 +2,7 @@
 ### *The Web, Working for You. Built for Autonomous Intelligence.*
 > **Product Portal:** [orbis.memora.company](https://orbis.memora.company) • **Company:** [memora.company](https://memora.company)  
 > **Core Engine:** Memora Browser Engine (MBE) (`memora-orbis`)  
-> *In our tests: 7x faster and 7x less memory than headless Chrome, 46–52% fewer tokens than raw HTML*
+> *7X faster and 12X less memory than Chrome in our local benchmarks, 46–52% fewer tokens than raw HTML*
 
 ---
 
@@ -60,7 +60,7 @@ Orbis acts as a high-speed **Model Context Protocol (MCP)** server over stdio. Y
    - **Name:** `orbis`
    - **Type:** `command`
    - **Command:** `npx -y @memoracompany/memora-orbis --mcp`
-4. Click **Save**. Composer and Chat can now browse documentation, search live sites, and interact with web applications at 10x lower token cost.
+4. Click **Save**. Composer and Chat can now browse documentation, search live sites, and interact with web applications with fewer tokens than raw HTML.
 
 ### C. Google Antigravity / Windsurf
 Add to your project's `.mcp.json` or global config:

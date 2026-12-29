@@ -19,6 +19,8 @@ export interface PageWebSocketHost {
   open(url: string, protocols: string[]): InnerWebSocket;
   // Page URL relative URLs resolve against
   baseUrl(): string;
+  // Runs page listeners under the page's time limit
+  run(fn: () => void): void;
   // A page listener threw
   reportError(err: unknown): void;
   // Socket lifecycle, so the page can close every socket on unload
@@ -134,7 +136,9 @@ export function createPageWebSocketClass(host: PageWebSocketHost): PageWebSocket
       this.onopen = this.onmessage = this.onerror = this.onclose = null;
     }
 
-    private fire(type: string, src: any): void {
+    private fire(type: string, src: any): void { host.run(() => this.deliver(type, src)); }
+
+    private deliver(type: string, src: any): void {
       const ev = {
         type,
         target: this,

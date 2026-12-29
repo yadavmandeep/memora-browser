@@ -52,7 +52,18 @@ def _raise_http_error(err: urllib.error.HTTPError) -> None:
         raise ChallengeCooldownError(err, body) from None
     if code == "ERR_FIREWALL_BLOCKED":
         raise FirewallBlockedError(err, body) from None
+    if code == "ERR_UNKNOWN_SESSION":
+        raise SessionClosedError(err, body) from None
     raise err
+
+
+class SessionClosedError(urllib.error.HTTPError):
+    """The agent's session on the daemon was closed, or unused for too long (HTTP 404). Its page and
+    cookies are gone: connect again with ``isolated=True``."""
+
+    def __init__(self, err: urllib.error.HTTPError, body: Dict[str, Any]):
+        super().__init__(err.url, err.code, body.get("error", err.msg), err.hdrs, None)
+        self.body = body
 
 
 class OrbisSnapshot:
@@ -85,15 +96,22 @@ class OrbisAgent:
     LangChain, CrewAI, AutoGen, and independent LLM agents.
     """
 
-    def __init__(self, base_url: str = "http://localhost:9222", api_key: Optional[str] = None, timeout: float = 60):
+    def __init__(self, base_url: str = "http://localhost:9222", api_key: Optional[str] = None, timeout: float = 60, session_id: Optional[str] = None):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key or os.environ.get("ORBIS_API_KEY") or os.environ.get("MEMORA_API_KEY")
         # Seconds to wait for the daemon; longer than its own 20 s navigation timeout
         self.timeout = timeout
+        # HTTP session on the daemon: its own page, cookies and storage. None: the daemon's default page
+        self.session_id = session_id
+        self._owns_session = False
 
     @classmethod
-    def connect(cls, base_url: str = "http://localhost:9222", api_key: Optional[str] = None, timeout: float = 60) -> "OrbisAgent":
-        """Connect to a running Orbis Browser daemon."""
+    def connect(cls, base_url: str = "http://localhost:9222", api_key: Optional[str] = None, timeout: float = 60, isolated: bool = False) -> "OrbisAgent":
+        """Connect to a running Orbis Browser daemon.
+
+        ``isolated=True`` gives this agent its own page, cookies and storage (needs a daemon newer
+        than 0.5.2). End it with ``close()``, or use the agent in a ``with`` block.
+        """
         agent = cls(base_url, api_key=api_key, timeout=timeout)
         # Verify connectivity
         headers = {}
@@ -104,10 +122,54 @@ class OrbisAgent:
         with urllib.request.urlopen(req, timeout=agent.timeout) as res:
             if res.status != 200:
                 raise ConnectionError(f"Orbis Browser did not respond on {base_url} (HTTP {res.status})")
+        if isolated:
+            agent.open_session()
         return agent
+
+    def open_session(self) -> str:
+        """Give this agent its own page, cookies and storage on the daemon. Returns the session ID.
+
+        The daemon also ends the session after some idle time (``--session-idle-timeout``, 5 minutes
+        by default). Later calls then raise SessionClosedError.
+        """
+        if self._owns_session and self.session_id:
+            return self.session_id
+        try:
+            data = self._post("/orbis/sessions", {})
+        except SessionClosedError:
+            raise
+        except urllib.error.HTTPError as err:
+            if err.code == 404:
+                raise RuntimeError("This Orbis daemon has no sessions: they need a version after 0.5.2") from None
+            raise
+        self.session_id = data["sessionId"]
+        self._owns_session = True
+        return data["sessionId"]
+
+    def close(self) -> None:
+        """End the session this agent opened. Without one there is nothing to end."""
+        if not self._owns_session:
+            return
+        self._owns_session = False
+        req = urllib.request.Request(f"{self.base_url}/orbis/sessions/{self.session_id}", headers=self._make_headers(), method="DELETE")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout):
+                pass
+        except urllib.error.HTTPError as err:
+            if err.code != 404:  # 404: the daemon has closed it already
+                raise
+        self.session_id = None
+
+    def __enter__(self) -> "OrbisAgent":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
 
     def _make_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         headers = extra or {}
+        if self.session_id:
+            headers["X-Orbis-Session"] = self.session_id
         if self.api_key:
             headers["x-api-key"] = self.api_key
             headers["Authorization"] = f"Bearer {self.api_key}"

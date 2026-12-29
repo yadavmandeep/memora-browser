@@ -1,5 +1,7 @@
-import { REALM, make, MemoraCommentNode, MemoraDocument, MemoraElement, MemoraNode, MemoraShadowRoot, MemoraTextNode, getAttr, hasAttr, insertNode, removeAttr, removeNode, setAttr, tokenList } from './node.js';
+import { REALM, make, MemoraCommentNode, MemoraDocument, MemoraElement, MemoraNode, MemoraShadowRoot, MemoraTextNode, getAttr, hasAttr, insertNode, insertNodes, removeAttr, removeNode, replaceAll, replaceNode, setAttr, tokenList } from './node.js';
 import { parseHTML } from './parser.js';
+import { assignedNodes, assignedSlot } from './flat-tree.js';
+import { bumpStyleSheetVersion } from './node.js';
 
 // Standard DOM members page scripts and frameworks use, added to Memora's node prototypes. Only members with
 // real behaviour belong here: an API Orbis cannot provide stays undefined so that pages detect it is missing.
@@ -28,33 +30,28 @@ export function installDomMembers(define: Define): void {
     const prev = siblingOutside(this.previousSibling, nodes, 'previousSibling');
     const ref = prev ? prev.nextSibling : parent.firstChild;
     const at = siblingOutside(ref, nodes, 'nextSibling');
-    for (const n of nodes) insertNode(parent, n, at);
+    insertNodes(parent, nodes, at);
   });
   method(node, 'after', function (this: MemoraNode, ...items) {
     const parent = this.parentNode;
     if (!parent) return;
     const nodes = items.map(toNode(this));
     const at = siblingOutside(this.nextSibling, nodes, 'nextSibling');
-    for (const n of nodes) insertNode(parent, n, at);
+    insertNodes(parent, nodes, at);
   });
   method(node, 'remove', function (this: MemoraNode) { removeNode(this.parentNode, this); });
   method(node, 'replaceWith', function (this: MemoraNode, ...items) {
     const parent = this.parentNode;
     if (!parent) return;
-    const nodes = items.map(toNode(this));
-    const at = siblingOutside(this.nextSibling, nodes, 'nextSibling');
-    if (!nodes.includes(this)) removeNode(parent, this);
-    for (const n of nodes) insertNode(parent, n, at);
+    replaceNode(parent, this, items.map(toNode(this)));
   });
   method(node, 'replaceChild', function (this: MemoraNode, next: MemoraNode, old: MemoraNode) {
     if (old?.parentNode !== (this as any)) throw new DOMException("Failed to execute 'replaceChild' on 'Node': The node to be replaced is not a child of this node.", 'NotFoundError');
-    (old as any).replaceWith(next);
+    if (next !== old) replaceNode(this, old, [next]);
     return old;
   });
   method(el, 'replaceChildren', function (this: MemoraElement, ...items) {
-    const nodes = items.map(toNode(this));
-    for (const c of [...this._kids]) removeNode(this, c);
-    for (const n of nodes) insertNode(this, n);
+    replaceAll(this, items.map(toNode(this)));
   });
   method(node, 'normalize', function (this: MemoraNode) {
     for (const c of [...this._kids]) {
@@ -104,17 +101,10 @@ export function installDomMembers(define: Define): void {
     return wanted.length ? this.querySelectorAll('[class]').filter(e => wanted.every(c => e.classList.contains(c))) : [];
   });
 
-  // ---- Slots: children of the shadow host, by slot name
-  const assigned = (slot: MemoraElement): MemoraNode[] => {
-    const root = slot.getRootNode();
-    if (slot.localName !== 'slot' || !(root instanceof MemoraShadowRoot)) return [];
-    const name = getAttr(slot, 'name') ?? '';
-    // the first slot of a name takes its nodes
-    if (root.querySelectorAll('slot').find(s => (getAttr(s, 'name') ?? '') === name) !== slot) return [];
-    return root.host._kids.filter(n => (n instanceof MemoraElement ? (getAttr(n, 'slot') ?? '') === name : n.nodeType === 3 && name === ''));
-  };
+  // ---- Slots
+  define(node, 'assignedSlot', { get(this: MemoraNode) { return assignedSlot(this) ?? null; } });
   method(el, 'assignedNodes', function (this: MemoraElement, options?: { flatten?: boolean }) {
-    const nodes = assigned(this);
+    const nodes = assignedNodes(this);
     return nodes.length || !options?.flatten ? nodes : [...this._kids];
   });
   method(el, 'assignedElements', function (this: any, options?: { flatten?: boolean }) { return this.assignedNodes(options).filter((n: MemoraNode) => n.nodeType === 1); });
@@ -148,7 +138,11 @@ export function installDomMembers(define: Define): void {
   nullable('role', 'role');
   for (const n of ['Label', 'Expanded', 'Hidden', 'Selected', 'Checked', 'Disabled', 'Current', 'Live', 'Pressed']) nullable(`aria${n}`, `aria-${n.toLowerCase()}`);
   flag('defer', 'defer', ['script']);
-  flag('async', 'async', ['script']);
+  // A script made by createElement is async unless the page says `async = false` (then such scripts run in order)
+  define(el, 'async', {
+    get(this: MemoraElement) { return this.localName === 'script' ? hasAttr(this, 'async') || (!!this[REALM]?.unstarted.has(this) && !(this as any)._inOrder) : undefined; },
+    set(this: MemoraElement, v: any) { if (v) setAttr(this, 'async', ''); else { removeAttr(this, 'async'); Object.defineProperty(this, '_inOrder', { value: true, configurable: true }); } },
+  });
   flag('noModule', 'nomodule', ['script']);
   flag('inert');
   flag('open', 'open', ['details', 'dialog']);
@@ -175,9 +169,21 @@ export function installDomMembers(define: Define): void {
     set(this: MemoraElement, v: any) { setAttr(this, 'contenteditable', String(v)); },
   });
 
+  // ---- Constructed stylesheets of a document or shadow root
+  for (const proto of [doc, MemoraShadowRoot.prototype]) {
+    define(proto, 'adoptedStyleSheets', {
+      get(this: any) {
+        // Arrays are changed in place too (push)
+        return (this._adopted ??= new Proxy([] as any[], { set(list, key, value) { (list as any)[key] = value; bumpStyleSheetVersion(); return true; } }));
+      },
+      set(this: any, sheets: Iterable<any>) { const list = this.adoptedStyleSheets; list.length = 0; list.push(...sheets); },
+    });
+  }
+
   // ---- Document
   define(doc, 'documentURI', { get(this: MemoraDocument) { return this.URL; } });
-  for (const [name, value] of [['characterSet', 'UTF-8'], ['charset', 'UTF-8'], ['contentType', 'text/html'], ['compatMode', 'CSS1Compat']]) define(doc, name, { get() { return value; } });
+  for (const [name, value] of [['contentType', 'text/html'], ['compatMode', 'CSS1Compat']]) define(doc, name, { get() { return value; } });
+  for (const name of ['characterSet', 'charset', 'inputEncoding']) define(doc, name, { get(this: MemoraDocument) { return this._charset ?? 'UTF-8'; } });
   define(doc, 'domain', { get(this: MemoraDocument) { try { return new URL(this.URL).hostname; } catch { return ''; } } });
   define(doc, 'referrer', { value: '', writable: true });
   for (const [name, selector] of [['images', 'img'], ['scripts', 'script'], ['links', 'a[href], area[href]']]) {

@@ -6,7 +6,7 @@ It does not draw pixels, so it starts fast and uses little memory. Playwright, P
 
 [![npm version](https://img.shields.io/npm/v/@memoracompany/memora-orbis.svg?color=blue)](https://www.npmjs.com/package/@memoracompany/memora-orbis)
 [![PyPI](https://img.shields.io/pypi/v/memora-orbis.svg?color=brightgreen)](https://pypi.org/project/memora-orbis/)
-[![Changelog](https://img.shields.io/badge/changelog-v0.5.2-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/changelog-v0.5.3-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
 [![MCP](https://img.shields.io/badge/MCP-47%20tools-teal.svg)](#use-it-from-an-mcp-client)
 [![License](https://img.shields.io/badge/license-Commercial%20%26%20Community%20Evaluation-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/LICENSE.md)
 
@@ -24,19 +24,21 @@ It does not draw pixels, so it starts fast and uses little memory. Playwright, P
 
 ## Benchmarks
 
+**7X faster and 12X less memory than Chrome in our local benchmarks.**
+
 | | Orbis | Chrome | Edge |
 | :--- | ---: | ---: | ---: |
-| Load: MDN article | **232 ms** | 250 ms | 252 ms |
-| Load: Wikipedia article | **616 ms** | 794 ms | 892 ms |
-| Load: Hacker News | **1,125 ms** | 1,373 ms | 1,272 ms |
-| Load: GitHub repository | 831 ms | **640 ms** | 718 ms |
-| Load: memora.company/orbis | **307 ms** | 412 ms | 404 ms |
-| Load: example.com | **80 ms** | 97 ms | 89 ms |
-| Cold start to first local page | **48 ms** | 529 ms | 752 ms |
-| 100 local pages, one tab | **353 ms** | 2,472 ms | 3,051 ms |
-| Memory, 10 tabs open | **144 MB** | 1,069 MB | 1,030 MB |
+| Load: MDN article | **254 ms** | 286 ms | 272 ms |
+| Load: Wikipedia article | **617 ms** | 1,013 ms | 976 ms |
+| Load: Hacker News | **1,057 ms** | 1,354 ms | 1,342 ms |
+| Load: GitHub repository | 900 ms | 765 ms | **730 ms** |
+| Load: memora.company/orbis | **342 ms** | 482 ms | 485 ms |
+| Load: example.com | **70 ms** | 108 ms | 101 ms |
+| Cold start to first local page | **60 ms** | 645 ms | 626 ms |
+| 100 local pages, one tab | **442 ms** | 3,425 ms | 4,399 ms |
+| Memory, 10 tabs open | **87 MB** | 1,067 MB | 1,021 MB |
 
-Orbis 0.5.2 was faster on 5 of the 6 live sites. JavaScript was on and every page finished with 0 script errors. Orbis does not load images or draw the page, which Chrome and Edge do, so part of the difference is work it skips. "Load" is the page's load event. By default `goto()` also waits for requests the page starts afterwards, which takes 1.5 to 2 more seconds on MDN, GitHub and memora.company.
+The first line compares loading 100 local pages and the memory of 10 open tabs. On live sites the network takes most of the time, so the difference is smaller: Orbis 0.5.3 was faster on 5 of the 6. JavaScript was on. One page, memora.company/orbis, logged 1 script error in Orbis; the others had none. Orbis does not load images or draw the page, which Chrome and Edge do, so part of the difference is work it skips. "Load" is the page's load event. By default `goto()` also waits for requests the page starts afterwards, which takes 0.5 to 1.5 more seconds on MDN, Wikipedia, GitHub and memora.company.
 
 One Windows 11 laptop, December 2026, median of 3 runs. Network times change from day to day. Cold start is a single run: for Chrome and Edge it includes launching the browser, for Orbis it does not include starting Node.js or importing the package.
 
@@ -121,6 +123,14 @@ orbis --port 9222
 Stealth is on by default. Pass `--no-stealth` to turn it off.
 
 ## What's new in 0.5
+
+**0.5.3** uses less memory and runs more of what pages need. The Python API only got additions.
+
+- Common CSS selectors are matched directly, and scripts a site allows to be cached are downloaded once per browser context.
+- Pages find `MutationObserver`, `Worker`, `EventSource`, `indexedDB` and service workers. Snapshots include shadow DOM and leave out what a stylesheet hides.
+- `waitUntil: 'ready'` returns without waiting for prefetches and other sites' scripts.
+- `memora_cache` replay goes on after a stop and does not send a form twice.
+- Several agents can share one server, each with its own page and cookies.
 
 **0.5.2** loads real pages faster and closer to how a browser does. Tools, commands and the Python API did not change.
 
@@ -561,7 +571,7 @@ Everything here is covered in more depth in the guides. Read them on [memora.com
 | [Use-case cookbook](https://github.com/memora-company/memora-orbis/blob/main/docs/use-cases.md) | copy a full recipe: research agent, RAG ingestion, price monitoring and more |
 | [Limitations and known issues](https://github.com/memora-company/memora-orbis/blob/main/docs/limitations.md) | check whether your site will work |
 | [Troubleshooting and FAQ](https://github.com/memora-company/memora-orbis/blob/main/docs/troubleshooting.md) | fix a common error |
-| [Upgrading](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md) | move between versions, including 0.4.0 to 0.5.0 and 0.5.x to 0.5.2 |
+| [Upgrading](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md) | move between versions, including 0.4.0 to 0.5.0 and 0.5.x to 0.5.3 |
 
 ## Examples
 

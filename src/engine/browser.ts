@@ -4,6 +4,7 @@ import { MemoraPage, OrbisPage } from './page.js';
 import { BrowserOptions } from '../types/index.js';
 import { DispatcherPool } from '../network/proxy.js';
 import { OrbisContext, ContextOptions } from './context.js';
+import { MemoryLimit, collectGarbage, counters } from './metrics.js';
 
 export interface NewPageOptions {
   context?: OrbisContext | string;
@@ -27,6 +28,8 @@ export class OrbisBrowser {
   public readonly recycleAfter: number = 0;
   private operationCount: number = 0;
   private lastActiveTimes: Map<string, number> = new Map();
+  // --max-memory
+  public memoryLimit?: MemoryLimit;
   private vault: SessionVault | null = null;
   private blackboard: AgentBlackboard = new AgentBlackboard();
 
@@ -48,6 +51,10 @@ export class OrbisBrowser {
     this.maxConcurrentPages = this.options.maxPages || 100;
     this.recycleAfter = this.options.recycleAfter || 0;
     this.pool = new DispatcherPool(this.options.network!);
+    if (this.options.maxMemoryMb) {
+      this.memoryLimit = new MemoryLimit(this.options.maxMemoryMb, () => [this]);
+      this.memoryLimit.start();
+    }
   }
 
   /**
@@ -97,6 +104,8 @@ export class OrbisBrowser {
       throw new Error(`Max concurrent pages limit (${this.maxConcurrentPages}) reached. Close inactive tabs before creating more.`);
     }
 
+    this.memoryLimit?.assertRoom();
+
     let targetContext: OrbisContext;
     if (options?.isolated) {
       targetContext = this.newContext();
@@ -133,13 +142,13 @@ export class OrbisBrowser {
   }
 
   public get defaultPage(): OrbisPage {
-    if (this.pages.size === 0) {
-      return this.newPage();
-    }
-    return this.pages.values().next().value!;
+    // Pages of HTTP sessions belong to whoever opened the session
+    for (const page of this.pages.values()) if (!page.context?.options.session) return page;
+    return this.newPage();
   }
 
   public _registerPage(page: OrbisPage): void {
+    counters.pagesOpened++;
     this.pages.set(page.id, page);
     this.lastActiveTimes.set(page.id, Date.now());
   }
@@ -184,13 +193,23 @@ export class OrbisBrowser {
     return pruned;
   }
 
+  // Closes the page unused for the longest time, if that is more than maxIdleMs. The default page stays
+  public closeIdlestPage(maxIdleMs: number): boolean {
+    const defaultId = this.pages.keys().next().value;
+    const [id, last] = [...this.lastActiveTimes].filter(([p]) => p !== defaultId).sort((a, b) => a[1] - b[1])[0] ?? [];
+    if (!id || Date.now() - last! <= maxIdleMs) return false;
+    return this.closePage(id);
+  }
+
   /**
-   * Record an operation towards the auto-recycle threshold.
+   * Counts a page load or action. Every `recycleAfter` of them, unused memory is given back. Pages stay open:
+   * a client may be thinking about its next step.
    */
   public recordOperation(): void {
     this.operationCount++;
     if (this.recycleAfter > 0 && this.operationCount >= this.recycleAfter) {
-      this.recycle();
+      this.operationCount = 0;
+      collectGarbage();
     }
   }
 
@@ -200,9 +219,7 @@ export class OrbisBrowser {
   public recycle(): void {
     this.pruneIdlePages(30000);
     this.operationCount = 0;
-    if (typeof (global as any).gc === 'function') {
-      try { (global as any).gc(); } catch {}
-    }
+    collectGarbage();
   }
 
   /**
@@ -242,6 +259,7 @@ export class OrbisBrowser {
   }
 
   public close(): void {
+    this.memoryLimit?.stop();
     for (const context of Array.from(this.contexts.values())) {
       context.close();
     }

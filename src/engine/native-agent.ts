@@ -1,4 +1,6 @@
 import { getAttr, hasAttr } from '../dom/node.js';
+import { visibilityOf } from '../dom/style.js';
+import { flatKids } from '../dom/flat-tree.js';
 // Waits, downloads and PDF output for NativeEngineAdapter (EngineAgentAPI on the native engine)
 import path from 'node:path';
 import type { MemoraElement } from '../dom/node.js';
@@ -14,20 +16,15 @@ const POLL_MS = 50;
 // ── wait ───────────────────────────────────────────────────────────────────────────────────────
 
 function isVisible(el: MemoraElement): boolean {
-  if (!isElementRendered(el)) return false;
-  for (let cur: MemoraElement | null = el; cur && cur.nodeType === 1; cur = cur.parentNode) {
-    const style = computedStyle(cur);
-    if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
-  }
-  return true;
+  return isElementRendered(el) && visibilityOf(el) === 'visible';
 }
 
 // Text a person sees: rendered text nodes (no <script>/<style>/hidden subtrees)
 export function visibleText(page: MemoraPage): string {
   const out: string[] = [];
   const walk = (node: any) => {
-    for (const child of node.childNodes || []) {
-      if (child.nodeType === 3) out.push(child.data);
+    for (const child of flatKids(node) as any[]) {
+      if (child.nodeType === 3) { if (visibilityOf(node.nodeType === 1 ? node : child.parentNode) === 'visible') out.push(child.data); }
       else if (child.nodeType === 1 && computedStyle(child).display !== 'none') walk(child);
     }
   };
@@ -66,7 +63,7 @@ function truthy(page: MemoraPage, expr: string): { ok: boolean; error?: string }
   try {
     const v = page.sandbox.evaluateRaw(expr, 5000);
     if (v !== null && (typeof v === 'object' || typeof v === 'function') && typeof v.then === 'function') {
-      return Promise.resolve(v).then(r => ({ ok: !!r }), e => ({ ok: false, error: String(e?.message || e) }));
+      return page.sandbox.settled(v).then(r => ({ ok: !!r }), e => ({ ok: false, error: String(e?.message || e) }));
     }
     return { ok: !!v };
   } catch (e: any) {
@@ -288,16 +285,8 @@ export async function pdf(page: MemoraPage, opts: PdfOptions = {}): Promise<PdfR
   }
   // Native has no layout/paint engine: the page's HTML+CSS snapshot is printed by the installed
   // Chrome/Edge (as screenshots are), JavaScript off
-  const snapshot = await page.captureDomSnapshot();
-  const { renderSnapshotPdf } = await import('./native-pdf.js');
-  const bytes = await renderSnapshotPdf(snapshot.html, {
-    format: opts.format,
-    landscape: opts.landscape,
-    printBackground: opts.printBackground,
-    scale: opts.scale,
-    viewport: page.emulation?.viewport ?? { width: 1280, height: 720 },
-    allowRequest: (u) => page.fetcher.isAllowedSubresource(u),
-  });
+  const { printPage } = await import('./native-pdf.js');
+  const bytes = await printPage(page, { format: opts.format, landscape: opts.landscape, printBackground: opts.printBackground, scale: opts.scale });
   if (!bytes) {
     throw new Error('Print to PDF is not available on the native engine without Google Chrome or Microsoft Edge installed (Orbis has no paint engine of its own; ORBIS_SCREENSHOTS=0 also disables it). Use the chrome engine (--engine chrome) for PDFs of HTML pages.');
   }

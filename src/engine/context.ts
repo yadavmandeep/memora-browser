@@ -8,6 +8,8 @@ export interface ContextOptions {
   id?: string;
   stealth?: boolean;
   network?: NetworkOptions;
+  // Context of an HTTP session (cdp/server.ts)
+  session?: boolean;
 }
 
 /**

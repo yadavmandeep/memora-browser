@@ -8,7 +8,9 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { localSchemeOf, assertNavigableUrl } from './local-urls.js';
 import { mimeTypeFor } from '../engine/files.js';
-import { NetworkMonitor } from './network-log.js';
+import { BEACON, NetworkMonitor } from './network-log.js';
+import { resourceCacheOf } from './resource-cache.js';
+import { decodeHtml, decodeText } from './charset.js';
 import { stripPriceHeaders } from '../auth/web-bot-auth.js';
 
 export interface FetchResponse {
@@ -19,8 +21,10 @@ export interface FetchResponse {
   body: string;
   contentType: string;
   // Exact response bytes for non-HTML responses (PDF, Office files, images, ZIP, CSV...).
-  // `body` is a UTF-8 decode, which corrupts binary data; document extraction reads these bytes.
+  // `body` is decoded text, which corrupts binary data; document extraction reads these bytes.
   rawBody?: Uint8Array;
+  // Encoding an HTML body was read with (standard name, "utf-8")
+  charset?: string;
 }
 
 function headersObject(h: { forEach(cb: (v: string, k: string) => void): void }): Record<string, string> {
@@ -58,6 +62,10 @@ export interface RequestOptions {
   timeoutMs?: number;
   // Subresource request (script, ...): fetch-style headers instead of navigation headers
   resource?: boolean;
+  // Kind of subresource reported to interceptors and the network log (default Script)
+  type?: 'Script' | 'Stylesheet';
+  // Encoding of a subresource whose response declares none
+  charset?: string;
   // Keep the exact response bytes (rawBody) whatever the Content-Type (downloads)
   raw?: boolean;
   // Iframe document: firewall domain rules treat it like a subresource (block list only), as Chrome does
@@ -76,6 +84,7 @@ export interface FetcherEmulation {
 export const OFFLINE_ERROR = 'net::ERR_INTERNET_DISCONNECTED';
 
 const MAX_REDIRECTS = 20;
+const DEFAULT_MAX_RESPONSE_MB = 100;
 
 // Request interception (CDP Fetch domain, Playwright route()). Off unless a CDP client enables it.
 export interface InterceptedRequest {
@@ -83,7 +92,7 @@ export interface InterceptedRequest {
   method: string;
   headers: Record<string, string>;
   body?: string;
-  resourceType: 'Document' | 'Script' | 'Fetch';
+  resourceType: 'Document' | 'Script' | 'Stylesheet' | 'Fetch';
   // Set by the interceptor: the id the client knows this request by
   networkId?: string;
 }
@@ -124,6 +133,8 @@ export class NetworkFetcher {
   public setEmulation(emulation: FetcherEmulation): void {
     this.emulation = { ...emulation };
   }
+
+  public getEmulation(): FetcherEmulation { return this.emulation; }
 
   public get offline(): boolean {
     return !!this.emulation.offline;
@@ -202,6 +213,31 @@ export class NetworkFetcher {
     return this.request(url, { method: 'GET', timeoutMs });
   }
 
+  // The response, ending with an error once its body is larger than allowed. A small compressed body can unpack to
+  // gigabytes, so what counts is the unpacked size
+  private limited(resp: any, url: string): any {
+    const max = (this.options.maxResponseMb ?? DEFAULT_MAX_RESPONSE_MB) * 1024 * 1024;
+    // An event stream has no end, and its reader keeps only the last event
+    if (!max || !resp.body || /^\s*text\/event-stream/i.test(resp.headers.get('content-type') ?? '')) return resp;
+    const tooLarge = () => Object.assign(new Error(`Response is larger than ${max / 1024 / 1024} MB (--max-response): ${url}`), { code: 'ERR_RESPONSE_TOO_LARGE' });
+    const length = Number(resp.headers.get('content-length') ?? NaN);
+    if (length > max) {
+      resp.body.cancel().catch(() => {});
+      throw tooLarge();
+    }
+    if (length <= max && !resp.headers.get('content-encoding')) return resp;
+    let size = 0;
+    const body = resp.body.pipeThrough(new TransformStream({
+      transform(chunk: Uint8Array, controller) {
+        size += chunk.byteLength;
+        if (size > max) controller.error(tooLarge()); else controller.enqueue(chunk);
+      },
+    }));
+    const out = new resp.constructor(body, { status: resp.status, statusText: resp.statusText, headers: resp.headers });
+    for (const key of ['url', 'redirected', 'type']) Object.defineProperty(out, key, { value: resp[key], configurable: true });
+    return out;
+  }
+
   // Top-level navigation request. Redirects are followed manually so cookies set on
   // 3xx hops (typical login flows) are captured.
   public async request(url: string, opts: RequestOptions = {}): Promise<FetchResponse> {
@@ -245,7 +281,7 @@ export class NetworkFetcher {
         if (this.interceptor && hop === 0) {
           // CDP postData is a string: bytes as latin1 keep offsets 1:1
           const postData = body === undefined || typeof body === 'string' ? body : Buffer.from(body).toString('latin1');
-          intercepted = { url: currentUrl, method, headers: { ...headers }, body: postData, resourceType: opts.resource ? 'Script' : 'Document' };
+          intercepted = { url: currentUrl, method, headers: { ...headers }, body: postData, resourceType: opts.resource ? opts.type ?? 'Script' : 'Document' };
           const d = await this.interceptor.intercept(intercepted);
           if (d.action === 'fail') throw new Error(`net::ERR_${d.reason.replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase()}`);
           if (d.action === 'fulfill') {
@@ -266,7 +302,7 @@ export class NetworkFetcher {
 
         // Agent network log / mocks (memora_network)
         const logged = this.monitor?.start({
-          method, url: currentUrl, resourceType: opts.resource ? 'script' : opts.subframe ? 'subdocument' : 'document', headers,
+          method, url: currentUrl, resourceType: opts.resource ? (opts.type === 'Stylesheet' ? 'stylesheet' : 'script') : opts.subframe ? 'subdocument' : 'document', headers,
           ...(body !== undefined && method !== 'GET' && method !== 'HEAD' ? { body: typeof body === 'string' ? body : Buffer.from(body).toString('latin1') } : {}),
         });
         const mock = this.monitor?.findMock(currentUrl, method);
@@ -324,19 +360,20 @@ export class NetworkFetcher {
         if (intercepted) this.interceptor?.responded?.(intercepted, { url: currentUrl, status: resp.status, headers: respHeaders });
 
         const contentType = respHeaders['content-type'] || 'text/html';
-        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const bytes = new Uint8Array(await this.limited(resp, currentUrl).arrayBuffer());
         if (logged) this.monitor!.finish(logged, { status: resp.status, statusText: resp.statusText, headers: respHeaders, body: bytes });
-        // Same decode as resp.text(): UTF-8 with a leading BOM dropped
-        const start = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
-        if (resp.status === 402) this.report402(currentUrl, respHeaders, Buffer.from(bytes.buffer, bytes.byteOffset + start, bytes.byteLength - start).toString('utf8'));
+        const html = !opts.resource && isHtmlType(contentType) ? decodeHtml(bytes, contentType) : null;
+        const text = html?.text ?? decodeText(bytes, contentType, opts.charset);
+        if (resp.status === 402) this.report402(currentUrl, respHeaders, text);
         const keepRaw = opts.raw || (!opts.resource && (!isHtmlType(contentType) || hasBinaryMagic(bytes)));
         return {
           url: currentUrl,
           status: resp.status,
           statusText: resp.statusText,
           headers: respHeaders,
-          body: Buffer.from(bytes.buffer, bytes.byteOffset + start, bytes.byteLength - start).toString('utf8'),
+          body: text,
           contentType,
+          ...(html ? { charset: html.charset } : {}),
           ...(keepRaw ? { rawBody: bytes } : {}),
         };
       }
@@ -371,20 +408,40 @@ export class NetworkFetcher {
     const file = fileURLToPath(url);
     const bytes = new Uint8Array(await readFile(file));
     const contentType = mimeTypeFor(file);
+    const html = isHtmlType(contentType) ? decodeHtml(bytes) : null;
     return {
       url, status: 200, statusText: 'OK', headers: { 'content-type': contentType }, contentType,
-      body: Buffer.from(bytes).toString('utf8'),
+      body: html?.text ?? decodeText(bytes),
+      ...(html ? { charset: html.charset } : {}),
       ...(isHtmlType(contentType) ? {} : { rawBody: bytes }),
     };
   }
 
   // Subresource fetch for page-loaded resources such as <script src>: same proxy, cookies,
-  // headers and --obey-robots checks (on every redirect hop) as request()
-  public async fetchResource(url: string, opts: { timeoutMs?: number; referer?: string; accept?: string } = {}): Promise<FetchResponse> {
+  // headers and --obey-robots checks (on every redirect hop) as request(). Answered from the context's cache
+  // while the response headers allow it
+  public async fetchResource(url: string, opts: { timeoutMs?: number; referer?: string; accept?: string; type?: 'Script' | 'Stylesheet'; charset?: string } = {}): Promise<FetchResponse> {
     const headers: Record<string, string> = {};
     if (opts.accept) headers['Accept'] = opts.accept;
     if (opts.referer && /^https?:/.test(opts.referer)) headers['Referer'] = opts.referer;
-    return this.request(url, { method: 'GET', headers, timeoutMs: opts.timeoutMs, resource: true });
+    const load = () => this.request(url, { method: 'GET', headers, timeoutMs: opts.timeoutMs, resource: true, type: opts.type, charset: opts.charset });
+    // Interception and mocks answer every request; offline, every request fails
+    if (!/^https?:/i.test(url) || this.interceptor || this.monitor?.hasMocks || this.emulation.offline) return load();
+
+    const cache = resourceCacheOf(this.cookieJar);
+    const sent = this.baseHeaders(false, url);
+    // Everything the decoded text depends on; the kind keeps a blocked stylesheet apart from a script
+    const key = JSON.stringify([url, opts.type ?? '', opts.accept ?? '', opts.charset ?? '', sent['User-Agent'], sent['Accept-Language'] ?? '', sent['Authorization'] ?? '']);
+    const cached = cache.get(key);
+    if (cached) {
+      this.pool.domains?.assertAllowed(url, { navigation: false });
+      const logged = this.monitor?.start({ method: 'GET', url, resourceType: opts.type === 'Stylesheet' ? 'stylesheet' : 'script', headers: { ...sent, ...headers } });
+      if (logged) this.monitor!.finish(logged, { status: cached.status, statusText: cached.statusText, headers: cached.headers, body: cached.body });
+      return cached;
+    }
+    const response = await load();
+    cache.store(key, url, response);
+    return response;
   }
 
   // Firewall domain rules for a subresource fetched outside this fetcher (screenshot renderer)
@@ -421,6 +478,12 @@ export class NetworkFetcher {
   public async pageFetch(input: any, init: any = {}, baseUrl?: string): Promise<any> {
     const rawUrl = typeof input === 'string' || input instanceof URL ? String(input) : input?.url;
     const target = baseUrl ? new URL(rawUrl, baseUrl).toString() : rawUrl;
+    // fetch(new Request(...)): what init does not override comes from the request
+    if (input instanceof Request) {
+      const own: any = { method: input.method, headers: input.headers, redirect: input.redirect };
+      if (input.body && init?.body === undefined) own.body = new Uint8Array(await input.arrayBuffer());
+      init = { ...own, ...Object.fromEntries(Object.entries(init ?? {}).filter(([, v]) => v !== undefined)) };
+    }
     // Offline: what a browser's fetch() rejects with
     if (this.emulation.offline) throw new TypeError('Failed to fetch', { cause: new Error(`${OFFLINE_ERROR} at ${target}`) });
     this.pool.domains?.assertAllowed(target, { navigation: false });
@@ -468,7 +531,7 @@ export class NetworkFetcher {
     const method = String(fetchInit.method || 'GET').toUpperCase();
     const reqBody = fetchInit.body;
     const logged = this.monitor?.start({
-      method, url: fetchUrl, resourceType: 'fetch', headers: typeof fetchInit.headers?.forEach === 'function' ? Object.fromEntries(fetchInit.headers.entries()) : fetchInit.headers,
+      method, url: fetchUrl, resourceType: init?.[BEACON] ? 'other' : 'fetch', headers: typeof fetchInit.headers?.forEach === 'function' ? Object.fromEntries(fetchInit.headers.entries()) : fetchInit.headers,
       ...(typeof reqBody === 'string' ? { body: reqBody } : reqBody instanceof Uint8Array ? { body: Buffer.from(reqBody).toString('latin1') } : {}),
     });
     const mock = this.monitor?.findMock(fetchUrl, method);
@@ -499,11 +562,12 @@ export class NetworkFetcher {
       if (logged) this.monitor!.fail(logged, String(e?.cause?.message || e?.message || e));
       throw e;
     }
+    resp = this.limited(resp, fetchUrl);
     if (logged) {
       const headers = headersObject(resp.headers);
       this.monitor!.finish(logged, { status: resp.status, statusText: resp.statusText, headers, size: Number(headers['content-length'] ?? -1) });
-      // A copy of the body for the log / HAR; the page reads the original
-      try {
+      // A copy of the body for the log / HAR; the page reads the original. An event stream has no end to wait for
+      if (!/^\s*text\/event-stream/i.test(headers['content-type'] ?? '')) try {
         resp.clone().arrayBuffer().then((b: ArrayBuffer) => { logged.body = new Uint8Array(b); logged.size = b.byteLength; }, () => {});
       } catch { /* body already used */ }
     }

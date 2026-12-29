@@ -6,7 +6,7 @@ This package lets you drive Orbis from Python. It is small, it has no dependenci
 
 [![PyPI](https://img.shields.io/pypi/v/memora-orbis.svg?color=brightgreen)](https://pypi.org/project/memora-orbis/)
 [![npm version](https://img.shields.io/npm/v/@memoracompany/memora-orbis.svg?color=blue)](https://www.npmjs.com/package/@memoracompany/memora-orbis)
-[![Changelog](https://img.shields.io/badge/changelog-v0.5.2-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/changelog-v0.5.3-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
 
 - Website: [memora.company/orbis](https://memora.company/orbis)
 - Documentation: [memora.company/orbis/docs](https://memora.company/orbis/docs)
@@ -18,19 +18,21 @@ This package lets you drive Orbis from Python. It is small, it has no dependenci
 
 ## Benchmarks
 
+**7X faster and 12X less memory than Chrome in our local benchmarks.**
+
 | | Orbis | Chrome | Edge |
 | :--- | ---: | ---: | ---: |
-| Load: MDN article | **232 ms** | 250 ms | 252 ms |
-| Load: Wikipedia article | **616 ms** | 794 ms | 892 ms |
-| Load: Hacker News | **1,125 ms** | 1,373 ms | 1,272 ms |
-| Load: GitHub repository | 831 ms | **640 ms** | 718 ms |
-| Load: memora.company/orbis | **307 ms** | 412 ms | 404 ms |
-| Load: example.com | **80 ms** | 97 ms | 89 ms |
-| Cold start to first local page | **48 ms** | 529 ms | 752 ms |
-| 100 local pages, one tab | **353 ms** | 2,472 ms | 3,051 ms |
-| Memory, 10 tabs open | **144 MB** | 1,069 MB | 1,030 MB |
+| Load: MDN article | **254 ms** | 286 ms | 272 ms |
+| Load: Wikipedia article | **617 ms** | 1,013 ms | 976 ms |
+| Load: Hacker News | **1,057 ms** | 1,354 ms | 1,342 ms |
+| Load: GitHub repository | 900 ms | 765 ms | **730 ms** |
+| Load: memora.company/orbis | **342 ms** | 482 ms | 485 ms |
+| Load: example.com | **70 ms** | 108 ms | 101 ms |
+| Cold start to first local page | **60 ms** | 645 ms | 626 ms |
+| 100 local pages, one tab | **442 ms** | 3,425 ms | 4,399 ms |
+| Memory, 10 tabs open | **87 MB** | 1,067 MB | 1,021 MB |
 
-The numbers are for the Orbis server that this package talks to. Orbis 0.5.2 was faster on 5 of the 6 live sites. JavaScript was on and every page finished with 0 script errors. Orbis does not load images or draw the page, which Chrome and Edge do, so part of the difference is work it skips. "Load" is the page's load event. By default `goto()` also waits for requests the page starts afterwards, which takes 1.5 to 2 more seconds on MDN, GitHub and memora.company.
+The numbers are for the Orbis server that this package talks to. The first line compares loading 100 local pages and the memory of 10 open tabs. On live sites the network takes most of the time, so the difference is smaller: Orbis 0.5.3 was faster on 5 of the 6. JavaScript was on. One page, memora.company/orbis, logged 1 script error in Orbis; the others had none. Orbis does not load images or draw the page, which Chrome and Edge do, so part of the difference is work it skips. "Load" is the page's load event. By default `goto()` also waits for requests the page starts afterwards, which takes 0.5 to 1.5 more seconds on MDN, Wikipedia, GitHub and memora.company.
 
 One Windows 11 laptop, December 2026, median of 3 runs. Network times change from day to day. Cold start is a single run: for Chrome and Edge it includes launching the browser, for Orbis it does not include starting Node.js or importing the package.
 
@@ -209,13 +211,19 @@ Each `contextId` is its own browser session. The full tool list is in the [MCP s
 
 ## What's new in 0.5
 
-The Python API did not change, so upgrading is one line:
+Existing Python code keeps working, so upgrading is one line:
 
 ```bash
 pip install --upgrade memora-orbis
 ```
 
-Upgrade the server to 0.5.2 at the same time. The news is on the server side.
+Upgrade the server to 0.5.3 at the same time. Most of the news is on the server side.
+
+0.5.3:
+
+- `OrbisAgent.connect(isolated=True)` gives an agent its own page, cookies and storage on a shared server.
+- The server uses less memory, and pages find `MutationObserver`, `Worker`, `EventSource` and `indexedDB`.
+- Snapshots include shadow DOM and leave out what a stylesheet hides.
 
 0.5.2:
 

@@ -5,6 +5,8 @@ import { urlMatcher } from '../engine/chrome-helpers.js';
 import { ORBIS_VERSION } from '../version.js';
 import { SecretSet } from './secrets.js';
 
+// Marks what navigator.sendBeacon() sends (analytics) in a request's init; logged as "other", like Chrome's "ping"
+export const BEACON = Symbol('beacon');
 export type ResourceType = 'document' | 'subdocument' | 'script' | 'stylesheet' | 'image' | 'font' | 'media' | 'fetch' | 'xhr' | 'websocket' | 'other';
 
 export interface NetworkTiming {

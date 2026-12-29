@@ -3,7 +3,9 @@
 // of a fixed average glyph width and line height, inline-style px sizes, display:none and flex rows are
 // honoured. Scripts get believable geometry (scrollHeight, offsetTop, getBoundingClientRect,
 // IntersectionObserver), which is what infinite scroll and lazy loading check.
-import { MemoraDocument, MemoraElement, MemoraNode, MemoraTextNode, domVersion, setGeometryProvider, getAttr, hasAttr, isElement, isText } from './node.js';
+import { MemoraDocument, MemoraElement, MemoraNode, domVersion, setGeometryProvider, getAttr, isElement, isText } from './node.js';
+import { declaredDisplay } from './style.js';
+import { flatKids } from './flat-tree.js';
 
 export interface Box { x: number; y: number; width: number; height: number }
 export interface DocumentLayout {
@@ -50,8 +52,10 @@ function px(v: string | undefined, base: number): number | null {
 }
 
 function displayOf(el: MemoraElement, st: Record<string, string>): string {
-  if (st.display) return st.display.toLowerCase();
-  if (hasAttr(el, 'hidden')) return 'none';
+  const css = declaredDisplay(el);
+  // Of a stylesheet's display values only `none` changes this layout: the widths flex and grid items get from it are unknown
+  if (css === 'none') return 'none';
+  if (st.display && css) return css;
   const tag = el.localName;
   if (HIDDEN_TAGS.has(tag)) return 'none';
   if (tag === 'input' && (getAttr(el, 'type') || '').toLowerCase() === 'hidden') return 'none';
@@ -143,11 +147,11 @@ function computeLayout(doc: MemoraDocument, viewport: { width: number; height: n
         return;
       }
       const before = r.chars + Math.ceil(r.extraW / CHAR_W);
-      for (const c of node._kids) addInline(c, r, d + 1);
+      for (const c of flatKids(node)) addInline(c, r, d + 1);
       r.inlines.push({ el: node, start, len: Math.max(1, r.chars + Math.ceil(r.extraW / CHAR_W) - before) });
     };
 
-    for (const child of el._kids) {
+    for (const child of flatKids(el)) {
       if (isText(child)) {
         if (!child.data.trim() && !run) continue;
         run ??= { chars: 0, extraW: 0, lineH, inlines: [] };

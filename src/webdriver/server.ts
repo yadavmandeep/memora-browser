@@ -4,13 +4,18 @@ import crypto from 'node:crypto';
 import * as CSSselect from 'css-select';
 import { MemoraBrowser } from '../engine/browser.js';
 import { MemoraPage } from '../engine/page.js';
-import { MemoraDocument, MemoraElement, MemoraNode, MemoraTextNode } from '../dom/node.js';
+import { MemoraDocument, MemoraElement, MemoraNode, MemoraShadowRoot, MemoraTextNode } from '../dom/node.js';
+import { flatKids, flatParent } from '../dom/flat-tree.js';
+import { selectAll } from '../dom/selector.js';
 import { memoraAdapter } from '../dom/selector.js';
 import { evaluateXPath, XPathError } from '../dom/xpath.js';
 import { NetworkOptions } from '../types/index.js';
 import { redactProxyUrl } from '../network/proxy.js';
 import { ORBIS_VERSION } from '../version.js';
-import { bindAddress, isCrossSiteBrowserRequest } from '../network/server-guard.js';
+import { MemoryLimit, health, renderMetrics, startMetrics } from '../engine/metrics.js';
+import { printPage } from '../engine/native-pdf.js';
+import { isDisplayNone, visibilityOf } from '../dom/style.js';
+import { BodyTooLargeError, bindAddress, isCrossSiteBrowserRequest, isForeignHost, readBody, sameSecret } from '../network/server-guard.js';
 
 // W3C WebDriver Classic (https://www.w3.org/TR/webdriver2/) on top of the native Memora engine,
 // so Selenium / WebdriverIO / Nightwatch suites run without chromedriver.
@@ -31,6 +36,8 @@ export interface WebDriverServerOptions {
   // When set, every request must carry this key (x-api-key, Bearer, Basic password or ?apiKey=).
   // Defaults to ORBIS_API_KEY / MEMORA_API_KEY.
   apiKey?: string;
+  // No new sessions while the process uses more memory than this
+  maxMemoryMb?: number;
 }
 
 class WebDriverError extends Error {
@@ -45,9 +52,10 @@ const err = {
   noSuchElement: (m: string) => new WebDriverError('no such element', m, 404),
   noSuchFrame: (m: string) => new WebDriverError('no such frame', m, 404),
   noSuchWindow: (m: string) => new WebDriverError('no such window', m, 404),
-  noSuchAlert: () => new WebDriverError('no such alert', 'No alert is open (alerts are not supported yet)', 404),
+  noSuchAlert: () => new WebDriverError('no such alert', 'No alert is open', 404),
   noSuchCookie: (m: string) => new WebDriverError('no such cookie', m, 404),
-  noSuchShadowRoot: () => new WebDriverError('no such shadow root', 'Shadow DOM is not supported yet', 404),
+  noSuchShadowRoot: () => new WebDriverError('no such shadow root', 'The element has no shadow root', 404),
+  detachedShadowRoot: () => new WebDriverError('detached shadow root', 'The shadow root is no longer attached to the DOM', 404),
   invalidSession: (m: string) => new WebDriverError('invalid session id', m, 404),
   stale: (m: string) => new WebDriverError('stale element reference', m, 404),
   notInteractable: (m: string) => new WebDriverError('element not interactable', m, 400),
@@ -96,28 +104,29 @@ function isAttached(el: MemoraElement, doc: MemoraDocument): boolean {
   let cur: MemoraElement | null = el;
   while (cur) {
     if (cur === doc) return true;
-    cur = cur.parentNode;
+    cur = cur instanceof MemoraShadowRoot ? cur.host : cur.parentNode;
   }
   return false;
 }
 
-// Without layout we only know what markup and inline styles say; stylesheet rules are not applied
+// What markup, inline styles and the page's stylesheets hide; there is no layout
 export function isDisplayed(el: MemoraElement): boolean {
   if (el.localName === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'hidden') return false;
-  let cur: MemoraElement | null = el;
+  let cur: MemoraElement | null | undefined = el;
   while (cur && cur.nodeType === 1) {
     if (NON_RENDERED.has(cur.localName)) return false;
     if (cur.hasAttribute('hidden')) return false;
-    if (inlineStyle(cur, 'display') === 'none') return false;
-    if (cur === el && ['hidden', 'collapse'].includes(inlineStyle(cur, 'visibility') || '')) return false;
+    if (isDisplayNone(cur)) return false;
+    if (cur === el && ['hidden', 'collapse'].includes(visibilityOf(cur))) return false;
     if (cur === el && inlineStyle(cur, 'opacity') === '0') return false;
     if (cur.localName === 'details' && cur !== el && !cur.hasAttribute('open')) {
       const summary = el.localName === 'summary' || closestTag(el, 'summary');
       if (!summary) return false;
     }
-    cur = cur.parentNode;
+    cur = flatParent(cur);
   }
-  return true;
+  // Undefined: a child of a shadow host that no slot shows
+  return cur !== undefined;
 }
 
 function closestTag(el: MemoraElement, tag: string): MemoraElement | null {
@@ -144,7 +153,7 @@ export function visibleText(el: MemoraElement): string {
     const block = BLOCK_TAGS.has(n.localName);
     if (block) out.push('\n');
     if (n.localName === 'td' || n.localName === 'th') out.push(' ');
-    for (const c of n.childNodes) walk(c);
+    for (const c of flatKids(n)) walk(c);
     if (block) out.push('\n');
   };
   walk(el);
@@ -196,16 +205,33 @@ function isTextEditable(el: MemoraElement): boolean {
   return !['checkbox', 'radio', 'submit', 'button', 'reset', 'image', 'hidden', 'file'].includes(type);
 }
 
+const ACTS = /^\/(element\/[^/]+\/(click|clear|value)|actions|execute\/(sync|async))$/;
+
 interface Timeouts {
   implicit: number;
   pageLoad: number;
   script: number | null;
 }
 
+// A dialog a page opened. Page scripts cannot be paused, so it was answered at once; the client reads and closes it later
+interface Dialog { page: MemoraPage; type: 'alert' | 'confirm' | 'prompt'; message: string; accepted: boolean; text?: string; typed?: string }
+interface DialogAnswer { accept: boolean; promptText?: string }
+
+function dialogAnswer(value: any): DialogAnswer {
+  if (!value || typeof value !== 'object' || typeof value.accept !== 'boolean' || (value.promptText !== undefined && typeof value.promptText !== 'string')) {
+    throw err.invalidArgument('"orbis:dialogAnswer" needs "accept" (boolean) and optionally "promptText" (string)');
+  }
+  return { accept: value.accept, ...(value.promptText !== undefined ? { promptText: value.promptText } : {}) };
+}
+
 class Session {
   public readonly id = crypto.randomUUID();
   public readonly browser: MemoraBrowser;
+  // The tab, and the frame of it that commands go to
   public current: MemoraPage;
+  public frame: MemoraPage | null = null;
+  public dialogAnswer: DialogAnswer = { accept: true };
+  public dialogs: Dialog[] = [];
   public timeouts: Timeouts = { implicit: 0, pageLoad: 300000, script: 30000 };
   public activeElement: MemoraElement | null = null;
   public lastUsed = Date.now();
@@ -222,12 +248,58 @@ class Session {
   public openWindow(): MemoraPage {
     const page = this.browser.newPage();
     page.setContent('<html><head></head><body></body></html>', 'about:blank');
+    page.onDialog = (type, message, defaultValue) => {
+      const { accept, promptText } = this.dialogAnswer;
+      const text = type === 'prompt' && accept ? promptText ?? defaultValue ?? '' : undefined;
+      this.dialogs.push({ page, type, message, accepted: accept, text });
+      return { accept, promptText: text };
+    };
     return page;
   }
 
-  public page(): MemoraPage {
+  public tab(): MemoraPage {
     if (!this.browser.getPage(this.current.id)) throw err.noSuchWindow('The current window has been closed');
     return this.current;
+  }
+
+  public page(): MemoraPage {
+    const tab = this.tab();
+    if (!this.frame) return tab;
+    if (!this.isOpen(this.frame)) throw err.noSuchWindow('The current frame is gone: switch to the default content');
+    return this.frame;
+  }
+
+  private isOpen(page: MemoraPage): boolean {
+    let p = page;
+    while (p.parentFrame) {
+      if (!p.isLiveFrame) return false;
+      p = p.parentFrame;
+    }
+    return !!this.browser.getPage(p.id);
+  }
+
+  public switchTo(tab: MemoraPage, frame: MemoraPage | null = null): void {
+    this.current = tab;
+    this.frame = frame;
+    this.activeElement = null;
+  }
+
+  public dialog(): Dialog {
+    const tab = this.tab();
+    const d = this.dialogs.find(x => x.page === tab);
+    if (!d) throw err.noSuchAlert();
+    return d;
+  }
+
+  // The page saw its answer when the dialog opened. A client that wants another one is told, not misled
+  public closeDialog(accept: boolean): void {
+    const d = this.dialog();
+    this.dialogs.splice(this.dialogs.indexOf(d), 1);
+    if (d.type === 'alert') return;
+    const typed = d.typed ?? d.text;
+    if (accept === d.accepted && (!accept || typed === d.text)) return;
+    const was = d.accepted ? (d.type === 'prompt' ? `accepted with ${JSON.stringify(d.text)}` : 'accepted') : 'dismissed';
+    throw err.unsupported(`The page already got its answer: this ${d.type} was ${was}. Set the answer before the dialog opens, with the capability "orbis:dialogAnswer" or POST /session/{id}/orbis/dialog-answer, for example {"accept": ${accept}${accept && d.type === 'prompt' ? `, "promptText": ${JSON.stringify(typed)}` : ''}}`);
   }
 
   public ref(el: MemoraElement, page: MemoraPage = this.page()): Record<string, string> {
@@ -237,7 +309,7 @@ class Session {
       this.ids.set(el, id);
       this.elements.set(id, { el, page });
     }
-    return { [ELEMENT_KEY]: id };
+    return { [el instanceof MemoraShadowRoot ? SHADOW_KEY : ELEMENT_KEY]: id };
   }
 
   public element(id: string): MemoraElement {
@@ -255,6 +327,12 @@ class Session {
     return entry.el;
   }
 
+  public shadowRoot(id: string): MemoraElement {
+    const known = this.elements.get(id);
+    if (known ? !(known.el instanceof MemoraShadowRoot) : !this.staleIds.has(id)) throw err.noSuchShadowRoot();
+    try { return this.element(id); } catch (e: any) { throw e.code === 'stale element reference' ? err.detachedShadowRoot() : e; }
+  }
+
   private forget(id: string): void {
     this.elements.delete(id);
     this.staleIds.add(id);
@@ -263,9 +341,10 @@ class Session {
   // Drops references into documents that were navigated away from
   public prune(): void {
     for (const [id, { el, page }] of this.elements) {
-      if (!this.browser.getPage(page.id) || !isAttached(el, page.document)) this.forget(id);
+      if (!this.isOpen(page) || !isAttached(el, page.document)) this.forget(id);
     }
-    if (this.activeElement && !isAttached(this.activeElement, this.current.document)) this.activeElement = null;
+    if (this.activeElement && !isAttached(this.activeElement, (this.frame ?? this.current).document)) this.activeElement = null;
+    this.dialogs = this.dialogs.filter(d => this.browser.getPage(d.page.id));
   }
 
   public get pointerState() {
@@ -286,6 +365,7 @@ export class WebDriverServer {
   private routes: Array<{ method: string; pattern: RegExp; keys: string[]; handler: Handler | null; raw?: (body: any) => any }> = [];
   private readonly options: Required<Pick<WebDriverServerOptions, 'port' | 'host' | 'maxSessions' | 'sessionIdleTimeoutMs'>> & WebDriverServerOptions;
   private reaper: NodeJS.Timeout | null = null;
+  private readonly memoryLimit?: MemoryLimit;
 
   constructor(options: WebDriverServerOptions = {}) {
     this.options = {
@@ -298,6 +378,7 @@ export class WebDriverServer {
     if (this.options.apiKey === undefined) {
       this.options.apiKey = process.env.ORBIS_API_KEY || process.env.MEMORA_API_KEY || undefined;
     }
+    if (this.options.maxMemoryMb) this.memoryLimit = new MemoryLimit(this.options.maxMemoryMb, () => []);
     this.registerRoutes();
     this.server = http.createServer((req, res) => {
       this.handle(req, res).catch(e => this.sendError(res, err.unknown(e?.message || String(e))));
@@ -309,6 +390,8 @@ export class WebDriverServer {
   }
 
   public async start(): Promise<void> {
+    startMetrics();
+    this.memoryLimit?.start();
     await new Promise<void>((resolve, reject) => {
       this.server.once('error', reject);
       this.server.listen(this.options.port, bindAddress(this.options.host), () => resolve());
@@ -329,6 +412,7 @@ export class WebDriverServer {
 
   public async stop(): Promise<void> {
     if (this.reaper) clearInterval(this.reaper);
+    this.memoryLimit?.stop();
     for (const s of this.sessions.values()) s.close();
     this.sessions.clear();
     this.server.closeAllConnections?.();
@@ -345,12 +429,7 @@ export class WebDriverServer {
 
   private hasValidKey(req: http.IncomingMessage, url: URL): boolean {
     const key = this.options.apiKey as string;
-    const same = (v: string | undefined | null): boolean => {
-      if (!v) return false;
-      const a = crypto.createHash('sha256').update(v).digest();
-      const b = crypto.createHash('sha256').update(key).digest();
-      return crypto.timingSafeEqual(a, b);
-    };
+    const same = (v: string | undefined | null): boolean => sameSecret(v, key);
     const header = req.headers['x-api-key'];
     if (same(Array.isArray(header) ? header[0] : header)) return true;
     const auth = String(req.headers.authorization || '');
@@ -377,22 +456,34 @@ export class WebDriverServer {
     const path = url.pathname.replace(/^\/wd\/hub/, '').replace(/\/+$/, '') || '/';
     const method = (req.method || 'GET').toUpperCase();
 
-    if (isCrossSiteBrowserRequest(req)) {
+    if (isCrossSiteBrowserRequest(req) || (!this.options.apiKey && isForeignHost(req, this.options.host))) {
       req.resume();
       return this.sendJson(res, 403, { value: { error: 'unknown error', message: 'Cross-site browser requests are not allowed', stacktrace: '' } });
     }
     if (this.options.apiKey && !this.hasValidKey(req, url)) {
       req.resume();
+      // Health checks have no key: they get the state and nothing about the server
+      if (path === '/health' && (method === 'GET' || method === 'HEAD')) {
+        const h = health({ pages: 0, contexts: 0, sessions: 0, memoryLimit: this.memoryLimit });
+        return this.sendJson(res, h.status, { status: h.body.status });
+      }
       return this.sendJson(res, 401, { value: { error: 'unknown error', message: 'Missing or wrong API key', stacktrace: '' } });
     }
 
-    const raw = await new Promise<string>((resolve, reject) => {
-      let data = '';
-      req.setEncoding('utf8');
-      req.on('data', chunk => { data += chunk; });
-      req.on('end', () => resolve(data));
-      req.on('error', reject);
-    });
+    if (method === 'GET' && (path === '/metrics' || path === '/health')) {
+      const browsers = [...this.sessions.values()].map(s => s.browser);
+      const state = { pages: browsers.reduce((n, b) => n + b.activePageCount, 0), contexts: browsers.reduce((n, b) => n + b.listContexts().length, 0), sessions: this.sessions.size, memoryLimit: this.memoryLimit };
+      if (path === '/health') { const h = health(state); return this.sendJson(res, h.status, h.body); }
+      res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
+      res.end(renderMetrics(state));
+      return;
+    }
+
+    let raw: string;
+    try { raw = await readBody(req); } catch (e) {
+      if (e instanceof BodyTooLargeError) return this.sendError(res, new WebDriverError('invalid argument', e.message, e.status));
+      throw e;
+    }
 
     let body: any = {};
     if (raw.trim()) {
@@ -439,6 +530,8 @@ export class WebDriverServer {
         if (!m) continue;
         const params: Record<string, string> = {};
         r.keys.forEach((k, i) => { params[k] = decodeURIComponent(m[i + 1]); });
+        // A new action ends the wait for dialogs of earlier ones, as if they had been closed
+        if (method === 'POST' && ACTS.test(rest)) session.dialogs = [];
         const value = await r.handler!(session, params, body);
         if (!this.sessions.has(sessionId)) session.close();
         return this.send(res, value === undefined ? null : value);
@@ -468,6 +561,7 @@ export class WebDriverServer {
     if (this.sessions.size >= this.options.maxSessions) {
       throw err.sessionNotCreated(`Maximum number of sessions (${this.options.maxSessions}) reached. Call driver.quit() after each test or raise --max-sessions.`);
     }
+    try { this.memoryLimit?.assertRoom(); } catch (e: any) { throw err.sessionNotCreated(e.message); }
     const caps = body?.capabilities || {};
     const always = caps.alwaysMatch || {};
     const first: any[] = Array.isArray(caps.firstMatch) && caps.firstMatch.length ? caps.firstMatch : [{}];
@@ -481,8 +575,11 @@ export class WebDriverServer {
     const timeouts: Timeouts = { implicit: 0, pageLoad: 300000, script: 30000 };
     if (merged.timeouts) applyTimeouts(timeouts, merged.timeouts);
 
+    const answer = merged['orbis:dialogAnswer'] === undefined ? undefined : dialogAnswer(merged['orbis:dialogAnswer']);
+
     const session = new Session(merged, this.options.stealth !== false, network);
     session.timeouts = timeouts;
+    if (answer) session.dialogAnswer = answer;
     this.sessions.set(session.id, session);
 
     const platform = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'mac' : 'linux';
@@ -498,7 +595,7 @@ export class WebDriverServer {
         setWindowRect: false,
         strictFileInteractability: false,
         timeouts,
-        unhandledPromptBehavior: 'dismiss and notify',
+        unhandledPromptBehavior: session.dialogAnswer.accept ? 'accept' : 'dismiss',
         'memora:engine': 'native',
       },
     };
@@ -598,8 +695,8 @@ export class WebDriverServer {
         return;
       }
       el.setAttribute('value', text.split('\n').map(p => p.split(/[\\/]/).pop()).join(','));
-      el.dispatchEvent({ type: 'input', target: el, bubbles: true });
-      el.dispatchEvent({ type: 'change', target: el, bubbles: true });
+      el._emit({ type: 'input', target: el, bubbles: true });
+      el._emit({ type: 'change', target: el, bubbles: true });
       return;
     }
     if (el.localName === 'select') {
@@ -612,7 +709,7 @@ export class WebDriverServer {
     const read = () => editable ? el.textContent : (el.localName === 'textarea' && !el.hasAttribute('value') ? el.textContent : el.value);
     const write = (v: string) => { if (editable) el.textContent = v; else el.value = v; };
     const keyEvent = (kind: string, key: string) =>
-      el.dispatchEvent({ type: kind, key, target: el, bubbles: true, cancelable: true });
+      el._emit({ type: kind, key, target: el, bubbles: true, cancelable: true });
 
     let changed = false;
     for (const ch of Array.from(text)) {
@@ -622,7 +719,7 @@ export class WebDriverServer {
           changed = true;
           continue;
         }
-        if (changed) el.dispatchEvent({ type: 'change', target: el, bubbles: true });
+        if (changed) el._emit({ type: 'change', target: el, bubbles: true });
         changed = false;
         if (keyEvent('keydown', 'Enter')) await this.implicitSubmit(session, el);
         return;
@@ -630,7 +727,7 @@ export class WebDriverServer {
       if (ch === KEY.BACKSPACE) {
         write(read().slice(0, -1));
         changed = true;
-        el.dispatchEvent({ type: 'input', target: el, bubbles: true });
+        el._emit({ type: 'input', target: el, bubbles: true });
         continue;
       }
       if (ch === KEY.SPACE) {
@@ -649,12 +746,12 @@ export class WebDriverServer {
         if (!(max >= 0 && read().length >= max)) {
           write(read() + char);
           changed = true;
-          el.dispatchEvent({ type: 'input', target: el, bubbles: true, data: char });
+          el._emit({ type: 'input', target: el, bubbles: true, data: char });
         }
       }
       keyEvent('keyup', char);
     }
-    if (changed) el.dispatchEvent({ type: 'change', target: el, bubbles: true });
+    if (changed) el._emit({ type: 'change', target: el, bubbles: true });
   }
 
   // Enter in a text field clicks the form's default button, or submits if there is none
@@ -679,6 +776,7 @@ export class WebDriverServer {
     if (Array.isArray(value)) return value.map(v => this.deserialize(session, v));
     if (value && typeof value === 'object') {
       if (typeof value[ELEMENT_KEY] === 'string') return session.element(value[ELEMENT_KEY]);
+      if (typeof value[SHADOW_KEY] === 'string') return session.shadowRoot(value[SHADOW_KEY]);
       if (typeof value.ELEMENT === 'string') return session.element(value.ELEMENT);
       const out: Record<string, any> = {};
       for (const [k, v] of Object.entries(value)) out[k] = this.deserialize(session, v);
@@ -834,14 +932,14 @@ export class WebDriverServer {
         result = page.sandbox.callFunction(body.script, args, scriptTimeout);
         if (result && typeof result.then === 'function') {
           result = await Promise.race([
-            result,
+            page.sandbox.settled(result),
             sleep(scriptTimeout).then(() => { throw err.scriptTimeout(`Script promise did not settle within ${scriptTimeout}ms`); }),
           ]);
         }
       }
     } catch (e: any) {
       if (e instanceof WebDriverError) throw e;
-      if (/Script execution timed out/i.test(e?.message || '')) throw err.scriptTimeout(e.message);
+      if (/Script (execution timed out|terminated after)/i.test(e?.message || '')) throw err.scriptTimeout(e.message);
       throw err.javascript(e?.message || String(e));
     }
 
@@ -886,14 +984,14 @@ export class WebDriverServer {
             tickPause = Math.max(tickPause, Math.min(Number(action.duration) || 0, 250));
           } else if (action.type === 'pointerDown') {
             pointer.downTarget = pointer.target;
-            pointer.target?.dispatchEvent({ type: 'mousedown', target: pointer.target, bubbles: true, button: action.button || 0 });
+            pointer.target?._emit({ type: 'mousedown', target: pointer.target, bubbles: true, button: action.button || 0 });
           } else if (action.type === 'pointerUp') {
             const target = pointer.target;
             if (target) {
-              target.dispatchEvent({ type: 'mouseup', target, bubbles: true, button: action.button || 0 });
+              target._emit({ type: 'mouseup', target, bubbles: true, button: action.button || 0 });
               if (pointer.downTarget === target) {
                 if ((action.button || 0) === 2) {
-                  target.dispatchEvent({ type: 'contextmenu', target, bubbles: true, cancelable: true, button: 2 });
+                  target._emit({ type: 'contextmenu', target, bubbles: true, cancelable: true, button: 2 });
                 } else {
                   await this.click(session, target);
                 }
@@ -917,11 +1015,13 @@ export class WebDriverServer {
     this.route('POST', '/timeouts', (s, _p, b) => { applyTimeouts(s.timeouts, b); return null; });
 
     // Navigation
+    // Like a new page in the tab: commands go to its top document again
+    const top = (s: Session) => { const tab = s.tab(); s.switchTo(tab); s.dialogs = []; return tab; };
     this.route('POST', '/url', async (s, _p, b) => {
       if (typeof b?.url !== 'string') throw err.invalidArgument('"url" must be a string');
       let target: string;
       try { target = new URL(b.url).toString(); } catch { throw err.invalidArgument(`Invalid URL: ${b.url}`); }
-      const page = s.page();
+      const page = top(s);
       if (target === 'about:blank') {
         page.setContent('<html><head></head><body></body></html>', 'about:blank');
         s.prune();
@@ -930,29 +1030,28 @@ export class WebDriverServer {
       await this.navigate(s, () => page.goto(target, { timeoutMs: s.timeouts.pageLoad, settleTimeoutMs: 0 }));
       return null;
     });
-    this.route('GET', '/url', s => s.page().url);
-    this.route('POST', '/back', async s => { const p = s.page(); await this.navigate(s, () => p.back()); return null; });
-    this.route('POST', '/forward', async s => { const p = s.page(); await this.navigate(s, () => p.forward()); return null; });
+    this.route('GET', '/url', s => s.tab().url);
+    this.route('POST', '/back', async s => { const p = top(s); await this.navigate(s, () => p.back()); return null; });
+    this.route('POST', '/forward', async s => { const p = top(s); await this.navigate(s, () => p.forward()); return null; });
     this.route('POST', '/refresh', async s => {
-      const p = s.page();
+      const p = top(s);
       if (p.url !== 'about:blank') await this.navigate(s, () => p.reload());
       return null;
     });
-    this.route('GET', '/title', s => s.page().document.title.trim());
+    this.route('GET', '/title', s => s.tab().document.title.trim());
     this.route('GET', '/source', s => '<!DOCTYPE html>' + s.page().document.documentElement.outerHTML);
 
     // Windows
-    this.route('GET', '/window', s => s.page().id);
+    this.route('GET', '/window', s => s.tab().id);
     this.route('GET', '/window/handles', s => s.browser.listPages().map(p => p.id));
     this.route('POST', '/window', (s, _p, b) => {
       const page = s.browser.getPage(String(b?.handle));
       if (!page) throw err.noSuchWindow(`No window with handle ${b?.handle}`);
-      s.current = page;
-      s.activeElement = null;
+      s.switchTo(page);
       return null;
     });
     this.route('DELETE', '/window', s => {
-      const page = s.page();
+      const page = s.tab();
       s.browser.closePage(page.id);
       s.prune();
       const remaining = s.browser.listPages();
@@ -971,12 +1070,25 @@ export class WebDriverServer {
     this.route('POST', '/window/minimize', () => WINDOW_RECT);
     this.route('POST', '/window/fullscreen', () => WINDOW_RECT);
 
-    // Frames: only the top-level browsing context exists
-    this.route('POST', '/frame', (_s, _p, b) => {
-      if (b?.id === null || b?.id === undefined) return null;
-      throw err.noSuchFrame('Frames are not supported yet');
+    // Frames
+    this.route('POST', '/frame', async (s, _p, b) => {
+      const id = b?.id;
+      if (id === null) { s.switchTo(s.tab()); return null; }
+      const page = s.page();
+      let el: MemoraElement | undefined;
+      if (typeof id === 'number' && Number.isInteger(id) && id >= 0 && id <= 65535) el = selectAll('iframe, frame', page.document)[id];
+      else if (typeof id?.[ELEMENT_KEY] === 'string') el = s.element(id[ELEMENT_KEY]);
+      else throw err.invalidArgument('"id" must be null, a frame number or an element');
+      const frame = el && /^i?frame$/.test(el.localName) ? await page.framePage(el, Math.min(s.timeouts.pageLoad, 30000)) : null;
+      if (!frame) throw err.noSuchFrame(typeof id === 'number' ? `No frame with number ${id}` : 'The element is not a loaded frame');
+      s.switchTo(s.tab(), frame);
+      return null;
     });
-    this.route('POST', '/frame/parent', () => null);
+    this.route('POST', '/frame/parent', s => {
+      const parent = s.frame && s.page().parentFrame;
+      if (parent) s.switchTo(s.tab(), parent.parentFrame ? parent : null);
+      return null;
+    });
 
     // Elements
     this.route('POST', '/element', (s, _p, b) => this.find(s, b, null, false));
@@ -988,7 +1100,13 @@ export class WebDriverServer {
       if (!active) throw err.noSuchElement('No active element');
       return s.ref(active);
     });
-    this.route('GET', '/element/:eid/shadow', () => { throw err.noSuchShadowRoot(); });
+    this.route('GET', '/element/:eid/shadow', (s, p) => {
+      const root = el(s, p)._shadow;
+      if (!root) throw err.noSuchShadowRoot();
+      return s.ref(root);
+    });
+    this.route('POST', '/shadow/:sid/element', (s, p, b) => this.find(s, b, s.shadowRoot(p.sid), false));
+    this.route('POST', '/shadow/:sid/elements', (s, p, b) => this.find(s, b, s.shadowRoot(p.sid), true));
     this.route('GET', '/element/:eid/selected', (s, p) => isSelected(el(s, p)));
     this.route('GET', '/element/:eid/attribute/:name', (s, p) => el(s, p).getAttribute(p.name));
     this.route('GET', '/element/:eid/property/:name', (s, p) => {
@@ -1018,8 +1136,8 @@ export class WebDriverServer {
       if (!isEnabled(e) || e.hasAttribute('readonly')) throw err.notInteractable('Element is disabled or read-only');
       if (e.getAttribute('contenteditable') !== null && e.localName !== 'input' && e.localName !== 'textarea') e.textContent = '';
       else e.value = '';
-      e.dispatchEvent({ type: 'input', target: e, bubbles: true });
-      e.dispatchEvent({ type: 'change', target: e, bubbles: true });
+      e._emit({ type: 'input', target: e, bubbles: true });
+      e._emit({ type: 'change', target: e, bubbles: true });
       return null;
     });
     this.route('POST', '/element/:eid/value', async (s, p, b) => {
@@ -1077,17 +1195,40 @@ export class WebDriverServer {
     this.route('POST', '/actions', (s, _p, b) => this.performActions(s, b));
     this.route('DELETE', '/actions', s => { s.pointerState.target = null; s.pointerState.downTarget = null; return null; });
 
-    // Alerts / prompts: none are ever open
-    this.route('POST', '/alert/dismiss', () => { throw err.noSuchAlert(); });
-    this.route('POST', '/alert/accept', () => { throw err.noSuchAlert(); });
-    this.route('GET', '/alert/text', () => { throw err.noSuchAlert(); });
-    this.route('POST', '/alert/text', () => { throw err.noSuchAlert(); });
+    // Dialogs, oldest first
+    this.route('POST', '/alert/dismiss', s => s.closeDialog(false));
+    this.route('POST', '/alert/accept', s => s.closeDialog(true));
+    this.route('GET', '/alert/text', s => s.dialog().message);
+    this.route('POST', '/alert/text', (s, _p, b) => {
+      const d = s.dialog();
+      if (typeof b?.text !== 'string') throw err.invalidArgument('"text" must be a string');
+      if (d.type !== 'prompt') throw err.notInteractable(`A ${d.type} has no text field`);
+      d.typed = b.text;
+      return null;
+    });
+    this.route('POST', '/orbis/dialog-answer', (s, _p, b) => { s.dialogAnswer = dialogAnswer(b); return null; });
 
     // Visual output: the page rendered by the installed Chrome/Edge; placeholder image when there is none
     this.route('GET', '/screenshot', async (s) => {
-      try { return (await s.page().screenshot()).toString('base64'); } catch { return BLANK_PNG; }
+      try { return (await s.tab().screenshot()).toString('base64'); } catch { return BLANK_PNG; }
     });
-    this.route('POST', '/print', () => { throw err.unsupported('Printing to PDF is not supported (no rendering engine)'); });
+    this.route('POST', '/print', async (s, _p, b) => {
+      const { orientation = 'portrait', scale = 1, background = false, page = {}, margin = {}, pageRanges = [] } = b ?? {};
+      if (!['portrait', 'landscape'].includes(orientation)) throw err.invalidArgument('"orientation" must be "portrait" or "landscape"');
+      if (typeof scale !== 'number' || scale < 0.1 || scale > 2) throw err.invalidArgument('"scale" must be a number from 0.1 to 2');
+      if (!Array.isArray(pageRanges)) throw err.invalidArgument('"pageRanges" must be an array');
+      const inches = (v: any, name: string, fallback: number, min: number) => {
+        if (v === undefined) return fallback / 2.54;
+        if (typeof v !== 'number' || !(v >= min)) throw err.invalidArgument(`"${name}" must be a number of centimetres`);
+        return v / 2.54;
+      };
+      const paper = { width: inches(page.width, 'page.width', 21.59, 0.1), height: inches(page.height, 'page.height', 27.94, 0.1) };
+      const [top, right, bottom, left] = ['top', 'right', 'bottom', 'left'].map(side => inches(margin[side], `margin.${side}`, 1, 0));
+      const pdf = await printPage(s.page(), { landscape: orientation === 'landscape', scale, printBackground: !!background, paper, margin: { top, right, bottom, left }, pageRanges: pageRanges.join(',') })
+        .catch(e => { throw /page range|margin|paper|content area/i.test(e?.message) ? err.invalidArgument(e.message.split('\n')[0]) : e; });
+      if (!pdf) throw err.unsupported('Printing needs an installed Google Chrome or Microsoft Edge (and ORBIS_SCREENSHOTS not set to 0)');
+      return pdf.toString('base64');
+    });
   }
 }
 

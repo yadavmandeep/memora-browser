@@ -1,10 +1,22 @@
 import { selectAll } from '../dom/selector.js';
 import vm from 'node:vm';
+import { BEACON } from '../network/network-log.js';
 import { webcrypto } from 'node:crypto';
 import { MemoraDocument, MemoraElement, REALM } from '../dom/node.js';
+import { PageMutationObserver, adoptRecords, disconnectAll } from '../dom/mutation-observer.js';
+import { mediaChanged } from '../dom/style.js';
+import { originOf, type PageHost, type WorkerKind, type WorkerSandbox } from './page-host.js';
+import { PageEventSource } from './event-source.js';
+import { PageBroadcastChannel, PageMessageChannel, PageMessagePort, open as openMessage, pack } from './messaging.js';
+import { PageSharedWorker, PageWorker, fireScope } from './worker.js';
+import { IDB_CLASSES, PageIDBFactory } from './indexed-db.js';
+import { SERVICE_CLASSES, SERVICE_SCOPE_CLASSES, PageCacheStorage, PageServiceWorkerContainer, attachToServiceWorker, serviceWorkerFetch, serviceWorkersAvailable } from './service-worker.js';
+import { ModuleGraph } from './esm-loader.js';
+import { counters } from '../engine/metrics.js';
+import type { NetworkFetcher } from '../network/fetcher.js';
 import { PageFormData, PageDataTransfer } from './file-api.js';
 import { createPageWebSocketClass, PageWebSocket, InnerWebSocket } from './websocket.js';
-import { PageRealm, defineLazy, REALM_INTRINSICS_SOURCE } from './realm.js';
+import { PageRealm, defineLazy, nameApiClass, REALM_INTRINSICS_SOURCE } from './realm.js';
 import { undiciFull } from '../network/undici.js';
 import { generateStealthScript } from '../stealth/fingerprint.js';
 import { transformInlineModule } from './esm-loader.js';
@@ -101,7 +113,7 @@ const WEB_APIS_SCRIPT = new vm.Script(`(() => {
       setRequestHeader(k, v) { this._h[k] = String(v); }
       getResponseHeader(k) { const v = this._rh[String(k).toLowerCase()]; return v === undefined ? null : v; }
       getAllResponseHeaders() { return Object.keys(this._rh).map((k) => k + ': ' + this._rh[k]).join('\\r\\n'); }
-      overrideMimeType() {}
+      overrideMimeType(type) { this._mime = String(type); }
       addEventListener(t, f) { (this._l[t] = this._l[t] || []).push(f); }
       removeEventListener(t, f) { this._l[t] = (this._l[t] || []).filter((x) => x !== f); }
       _fire(t) {
@@ -119,10 +131,21 @@ const WEB_APIS_SCRIPT = new vm.Script(`(() => {
           this.status = r.status; this.statusText = r.statusText; this.responseURL = r.url || this._u;
           r.headers.forEach((v, k) => { this._rh[String(k).toLowerCase()] = v; });
           this.readyState = 2; this._fire('readystatechange');
-          const text = await r.text();
-          this.responseText = text;
-          if (this.responseType === 'json') { try { this.response = JSON.parse(text); } catch (e) { this.response = null; } }
-          else this.response = text;
+          const type = this.responseType;
+          if (type === 'arraybuffer') this.response = await r.arrayBuffer();
+          else if (type === 'blob') this.response = await r.blob();
+          else {
+            // Unlike fetch(), text follows the charset of the Content-Type
+            const label = (/charset\s*=\s*"?([^\s;"]+)/i.exec(this._mime || this._rh['content-type'] || '') || [])[1];
+            let text;
+            try { text = label && !/^utf-?8$/i.test(label) ? new TextDecoder(label).decode(await r.arrayBuffer()) : await r.text(); }
+            catch (e) { if (this._aborted) return; text = await r.text(); }
+            if (type === '' || type === 'text') this.responseText = text;
+            if (type === 'json') { try { this.response = JSON.parse(text); } catch (e) { this.response = null; } }
+            else if (type === 'document') this.response = g.DOMParser ? new DOMParser().parseFromString(text, 'text/html') : null;
+            else this.response = text;
+          }
+          if (this._aborted) return;
           this.readyState = 4; this._fire('readystatechange'); this._fire('load'); this._fire('loadend');
         }, () => {
           if (this._aborted) return;
@@ -190,6 +213,19 @@ export interface SandboxOptions {
   onDialog?: (type: 'alert' | 'confirm' | 'prompt', message: string, defaultValue?: string) => { accept: boolean; promptText?: string };
   // window.open() / navigation into a new browsing context. Return false to block it (window.open returns null)
   onWindowOpen?: (url: string) => boolean;
+  // Omitted: a page. Workers have no document, window or storage objects
+  kind?: 'page' | WorkerKind;
+  // See PageHost.storageKey
+  storageKey?: object;
+  createWorker?: (url: string, name: string, kind: WorkerKind, creator: V8Sandbox) => WorkerSandbox;
+  // Origin when the URL has none of its own (a worker started from a blob: URL has its page's)
+  origin?: string;
+  // Loads the modules of a worker
+  moduleFetcher?: NetworkFetcher;
+  // Service workers and caches (default on, for https: and local pages)
+  serviceWorkers?: boolean;
+  // Whether a URL belongs to another site than the page; only given when the page load uses waitForReady()
+  thirdParty?: (url: string) => boolean;
 }
 
 export type DialogKind = 'alert' | 'confirm' | 'prompt';
@@ -202,24 +238,31 @@ export type DialogKind = 'alert' | 'confirm' | 'prompt';
 const PRELUDE_SCRIPT = new vm.Script(`globalThis.window = globalThis; globalThis.self = globalThis; globalThis.top = globalThis; globalThis.parent = globalThis;
 (() => {
   const listeners = new Map();
-  globalThis.addEventListener = (type, fn) => {
-    if (!listeners.has(type)) listeners.set(type, new Set());
-    listeners.get(type).add(fn);
+  const heard = Object.create(null);
+  globalThis.addEventListener = (type, fn, options) => {
+    if (!fn) return;
+    heard[type] = true;
+    if (!listeners.has(type)) listeners.set(type, new Map());
+    if (!listeners.get(type).has(fn)) listeners.get(type).set(fn, !!(options && options.once));
+    if (options && options.signal) options.signal.addEventListener('abort', () => globalThis.removeEventListener(type, fn));
   };
   globalThis.removeEventListener = (type, fn) => { listeners.get(type)?.delete(fn); };
   globalThis.dispatchEvent = (event) => {
-    for (const fn of [...(listeners.get(event.type) || [])]) {
+    for (const [fn, once] of [...(listeners.get(event.type) || [])]) {
+      if (event.__immediateStopped) break;
+      if (once) listeners.get(event.type).delete(fn);
       try { typeof fn === 'function' ? fn.call(globalThis, event) : fn.handleEvent(event); } catch (e) { console.error(String(e)); }
     }
     return !event.defaultPrevented;
   };
-  // DOM mutations are not observable yet; scripts may still construct observers
-  globalThis.MutationObserver = class MutationObserver {
-    constructor(callback) { this.callback = callback; }
-    observe() {}
-    disconnect() {}
-    takeRecords() { return []; }
+  // Events bubbling up from the document: listeners, then the on<type> property
+  globalThis.__orbisWindowEvent = (event) => {
+    event.currentTarget = globalThis;
+    globalThis.dispatchEvent(event);
+    const handler = globalThis['on' + event.type];
+    if (typeof handler === 'function') { try { if (handler.call(globalThis, event) === false) event.preventDefault(); } catch (e) { console.error(String(e && e.stack || e)); } }
   };
+  globalThis.__orbisWindowEvent.heard = heard;
 })();`, { filename: 'memora-prelude.js' });
 
 let stealthScript: vm.Script | undefined;
@@ -286,11 +329,16 @@ export function collectRunnableScripts(document: MemoraDocument): string[] {
 }
 
 // ---- Async work tracking (fetch / timers) for "settle" after load
-// One-shot timers up to this delay keep the page busy; longer ones (and every setInterval) do not
-const MAX_TRACKED_TIMER_DELAY_MS = 1000;
+// One-shot timers up to this delay keep the page busy; longer ones (and every setInterval) do not. Longer one-shot timers
+// are mostly cache expiry and polling, which change nothing on the page
+const MAX_TRACKED_TIMER_DELAY_MS = 500;
 // A timer scheduled from a timer callback is nested one level deeper; polling loops stop
 // counting as pending work past this depth (like the browser's nesting-level clamp)
 const MAX_TRACKED_TIMER_NESTING = 10;
+// waitForReady(): timers that start each other are a loop (an animation, polling) from this step on, like setInterval
+const TIMER_LOOP_NESTING = 3;
+// Tasks a page queues with postMessage are short; two sides answering each other forever must still end the wait
+const MAX_TRACKED_TASK_NESTING = 500;
 
 // Rejections nobody handles in page code (an async function throwing, an un-awaited fetch
 // failing) must not take the whole Node process down: they are reported to the page console.
@@ -331,6 +379,24 @@ function formatLogArg(a: any): string {
   return String(a);
 }
 
+for (const [Class, name, illegal] of [
+  [PageEventSource, 'EventSource'], [PageMessageChannel, 'MessageChannel'], [PageMessagePort, 'MessagePort', true], [PageBroadcastChannel, 'BroadcastChannel'],
+  [PageWorker, 'Worker'], [PageSharedWorker, 'SharedWorker'],
+] as Array<[Function, string, boolean?]>) nameApiClass(Class, name, illegal);
+
+const GLOBAL_THIS = new vm.Script('globalThis');
+const NOTHING = new vm.Script('0', { filename: 'orbis-drain.js' });
+// Taken before page code can replace Promise
+const PROMISE_TOOLS = new vm.Script(`(() => {
+  const P = Promise, done = P.resolve(), { then } = P.prototype, { call } = then;
+  const run = call.bind(then, done);
+  const indirect = eval;
+  return {
+    create() { const out = {}; out.promise = new P((a, b) => { out.resolve = a; out.reject = b; }); return out; },
+    enqueue(fn) { run(() => { fn(); }); },
+    evaluate(code) { indirect(code); },
+  };
+})()`, { filename: 'orbis-promises.js' });
 const PROMISE_PROTO = new vm.Script('Promise.prototype');
 const OBJECT_PROTO = new vm.Script('Object.prototype');
 const REALM_INTRINSICS = new vm.Script(REALM_INTRINSICS_SOURCE);
@@ -340,13 +406,22 @@ export class V8Sandbox {
   public readonly realm: PageRealm;
   // The object behind the page's globalThis. Defining a global here skips the vm module's slow property interceptors
   public get globals(): any { return this.context; }
+  // globalThis as page code has it: another object than `globals`
+  private _globalThis?: any;
+  public get globalThis(): any { return (this._globalThis ??= GLOBAL_THIS.runInContext(this.context)); }
   private document: MemoraDocument;
   private url: URL;
   private pendingNavigation: string | null = null;
   // Settle tracking: in-flight fetch()/body reads and short one-shot timers
   private pendingOps = 0;
-  private timers = new Map<number, { handle: ReturnType<typeof setTimeout>; tracked: boolean }>();
+  private timers = new Map<number, { handle: ReturnType<typeof setTimeout>; tracked: boolean; optional: boolean }>();
   private trackedTimers = 0;
+  // waitForReady(): the part of the work above that the page's content does not depend on, and when other work last ended
+  private readonly thirdParty?: (url: string) => boolean;
+  private readonly optionalResponses = new WeakSet<object>();
+  private optionalOps = 0;
+  private optionalTimers = 0;
+  private lastWorkAt = 0;
   private nextTimerId = 1;
   private timerDepth = 0;
   private wake: (() => void) | null = null;
@@ -360,10 +435,24 @@ export class V8Sandbox {
   private consoleHook?: (type: string, args: any[]) => void;
   private env: SandboxEnv;
   private windowControl!: WindowControl;
+  // Inside a call that has a time limit already
+  private timed = false;
+  private readonly resources = new Set<{ dispose(): void }>();
+  private readonly observers = new Set<PageMutationObserver>();
+  // Work of the page's workers
+  public otherWork: Array<() => boolean> = [];
+  // Workers: errors go to whoever started the worker, and its creator waits for its work
+  public onError?: (message: string, err: unknown) => void;
+  public onIdleChange?: () => void;
+  private readonly kind: 'page' | WorkerKind;
+  private readonly moduleFetcher?: NetworkFetcher;
 
   constructor(document: MemoraDocument, initialUrl: string = 'about:blank', enableStealth: boolean = true, options: SandboxOptions = {}) {
     this.document = document;
     this.url = new URL(initialUrl);
+    this.kind = options.kind ?? 'page';
+    this.thirdParty = options.thirdParty;
+    this.moduleFetcher = options.moduleFetcher;
     this.consoleHook = options.onConsole;
     this.localStorage = options.localStorage ?? new MemoraStorage();
     this.sessionStorage = options.sessionStorage ?? new MemoraStorage();
@@ -409,7 +498,7 @@ export class V8Sandbox {
       sendBeacon: (url: string, body?: any): boolean => {
         const target = new URL(String(url), self.url);
         if (!/^https?:$/.test(target.protocol)) throw new TypeError(`Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).`);
-        rawFetch(target.href, { method: 'POST', body, keepalive: true }).then((r: any) => r?.body?.cancel?.(), () => {});
+        rawFetch(target.href, { method: 'POST', body, keepalive: true, [BEACON]: true }).then((r: any) => r?.body?.cancel?.(), () => {});
         return true;
       },
     };
@@ -439,11 +528,13 @@ export class V8Sandbox {
       clearTimeout: (id: any) => this.clearTimer(id),
       setInterval: (fn: any, delay?: number, ...args: any[]) => this.addTimer(fn, delay, args, true),
       clearInterval: (id: any) => this.clearTimer(id),
-      queueMicrotask: (fn: () => void) => queueMicrotask(() => {
-        try { fn(); } catch (err) { this.reportError('Uncaught', err); }
-      }),
+      queueMicrotask: (fn: () => void) => {
+        if (typeof fn !== 'function') throw new TypeError("Failed to execute 'queueMicrotask' on 'Window': parameter 1 is not of type 'Function'.");
+        this.microtask(fn);
+      },
       crypto: this.pageCrypto(),
-      fetch: (input: any, init?: any) => this.toPagePromise(this.trackedFetch(rawFetch, input, init)),
+      fetch: (input: any, init?: any) => this.toPagePromise(this.trackedFetch(
+        this.kind === 'page' ? (i, o) => serviceWorkerFetch(this.realm.host, i, o, () => rawFetch(i, o)) : rawFetch, input, init)),
       WebSocket: createPageWebSocketClass({
         open: (url, protocols) => {
           if (this.disposed) throw new DOMException('The page was unloaded', 'InvalidStateError');
@@ -453,6 +544,7 @@ export class V8Sandbox {
         },
         baseUrl: () => this.url.href,
         reportError: (err) => this.reportError('Uncaught', err),
+        run: fn => { this.guard(fn); },
         track: (ws) => { this.sockets.add(ws); },
         untrack: (ws) => { this.sockets.delete(ws); },
       }),
@@ -468,7 +560,10 @@ export class V8Sandbox {
     };
 
     installCodeGenGuard();
-    this.context = vm.createContext(sandbox);
+    // Promise callbacks of the page run in a queue of its own, at the end of each call into the page and within that call's
+    // time limit. In the queue of the process, code after an await could run forever and nothing would stop it
+    this.context = vm.createContext(sandbox, { microtaskMode: 'afterEvaluate' });
+    this.promises = PROMISE_TOOLS.runInContext(this.context);
     installRejectionGuard();
     contextPromiseProtos.set(PROMISE_PROTO.runInContext(this.context), this);
     contextObjectProtos.set(OBJECT_PROTO.runInContext(this.context), this);
@@ -477,13 +572,29 @@ export class V8Sandbox {
     this.realm.attach({
       intrinsics: REALM_INTRINSICS.runInContext(this.context),
       promise: host => this.toPagePromise(host),
-      track: work => this.track(work),
+      track: (work, source) => this.track(work, !!source && this.optionalResponses.has(source)),
+      run: fn => this.guard(fn),
+      enter: fn => this.enter(fn),
+      report: err => this.reportError('Uncaught', err),
+      host: this.createHost(rawFetch, options),
     });
     if (!document[REALM]) this.realm.place(document);
     this.installPageClasses(sandbox);
+    if (options.serviceWorkers !== false && serviceWorkersAvailable(this.realm.host.origin)) this.installServiceWorkers(navigatorObj);
     // window/self/top/parent aliases + window EventTarget, compiled once per process
     PRELUDE_SCRIPT.runInContext(this.context);
+    const windowEvent = (this.context as any).__orbisWindowEvent;
+    const { heard } = windowEvent;
+    (document as any).__window = windowEvent;
+    // Whether the window may have a listener: plain lookups that run no page code
+    (document as any).__windowHears = (type: string): boolean => {
+      if (heard[type]) return true;
+      const own = Object.getOwnPropertyDescriptor(this.context, `on${type}`);
+      return !!own && (!('value' in own) || typeof own.value === 'function');
+    };
+    delete (this.context as any).__orbisWindowEvent;
     WEB_APIS_SCRIPT.runInContext(this.context);
+    if (this.kind === 'page') this.installPostMessage();
     this.windowControl = installWindow(this.context, {
       env: () => self.env,
       mq: (q: string) => evaluateMediaQuery(q, self.env),
@@ -509,7 +620,7 @@ export class V8Sandbox {
 
     // Lets the DOM run inline handlers like onclick="..." inside this page's context
     this.document.inlineHandlerCompiler = (code: string) =>
-      vm.runInContext(`(function(event) {\n${code}\n})`, this.context);
+      vm.compileFunction(code, ['event'], { parsingContext: this.context });
 
     if (enableStealth) {
       try {
@@ -522,13 +633,49 @@ export class V8Sandbox {
     this.windowControl.installAfterStealth();
   }
 
+  private installServiceWorkers(navigator: object): void {
+    const { realm } = this;
+    const classes = this.kind === 'service' ? { ...SERVICE_CLASSES, ...SERVICE_SCOPE_CLASSES } : SERVICE_CLASSES;
+    const entries: Record<string, () => any> = { caches: () => realm.build(PageCacheStorage, []) };
+    for (const [name, Host] of Object.entries(classes)) entries[name] = () => realm.expose(Host);
+    defineLazy(this.context, entries);
+    if (this.kind !== 'page') return;
+    let container: PageServiceWorkerContainer | undefined;
+    Object.defineProperty(navigator, 'serviceWorker', { get: () => (container ??= realm.build(PageServiceWorkerContainer, [])), configurable: true, enumerable: true });
+    attachToServiceWorker(realm.host);
+  }
+
+  // window.postMessage
+  private installPostMessage(): void {
+    this.context.postMessage = (message: any, target?: any, transfer?: any) => {
+      const options = target !== null && typeof target === 'object' ? target : { targetOrigin: target, transfer };
+      const packed = pack(message, options.transfer);
+      const { host } = this.realm;
+      const wanted = String(options.targetOrigin ?? '/');
+      if (wanted !== '*' && wanted !== '/' && originOf(new URL(wanted).href) !== host.origin) return;
+      host.task(() => {
+        const { data, ports } = openMessage(packed, this.realm);
+        fireScope(this, 'message', { data, ports, origin: host.origin, lastEventId: '', source: this.globalThis });
+      });
+    };
+  }
+
   // Web API classes and objects as this page's own (see realm.ts)
   private installPageClasses(globals: any): void {
     const { realm } = this;
     const entries: Record<string, () => any> = {
       FormData: () => realm.expose(PageFormData),
       DataTransfer: () => realm.expose(PageDataTransfer),
+      MutationObserver: () => this.mutationObserverClass(),
+      EventSource: () => realm.expose(PageEventSource),
+      MessageChannel: () => realm.expose(PageMessageChannel),
+      MessagePort: () => realm.expose(PageMessagePort),
+      BroadcastChannel: () => realm.expose(PageBroadcastChannel),
+      Worker: () => realm.expose(PageWorker),
+      SharedWorker: () => realm.expose(PageSharedWorker),
+      indexedDB: () => realm.build(PageIDBFactory, []),
     };
+    for (const [name, Host] of Object.entries(IDB_CLASSES)) entries[name] = () => realm.expose(Host);
     for (const Host of [URL, URLSearchParams, Headers, Request, Response, AbortController, AbortSignal, Blob, File]) entries[Host.name] = () => realm.expose(Host as any);
     let storage: ReturnType<typeof realm.facade> | undefined;
     const storages = () => (storage ??= realm.facade('Storage', this.localStorage, this.sessionStorage));
@@ -541,8 +688,7 @@ export class V8Sandbox {
   }
 
   private applyEnvToRealm(): void {
-    this.windowControl.st.tz = this.env.timezoneId;
-    this.windowControl.st.locale = this.env.locale;
+    this.windowControl.zone(this.env.timezoneId, this.env.locale);
     this.windowControl.touch(this.env.hasTouch);
   }
 
@@ -556,16 +702,17 @@ export class V8Sandbox {
     const prev = this.env;
     this.env = next;
     if (this.disposed) return;
+    mediaChanged(this.document);
     this.applyEnvToRealm();
-    if (prev.viewport.width !== next.viewport.width || prev.viewport.height !== next.viewport.height) this.windowControl.fire('resize');
-    this.windowControl.mediaChanged();
-    if (prev.offline !== next.offline) this.windowControl.fire(next.offline ? 'offline' : 'online');
-    if (JSON.stringify(prev.geolocation) !== JSON.stringify(next.geolocation)) this.windowControl.geoChanged();
+    if (prev.viewport.width !== next.viewport.width || prev.viewport.height !== next.viewport.height) this.guard(() => this.windowControl.fire('resize'));
+    this.guard(() => this.windowControl.mediaChanged());
+    if (prev.offline !== next.offline) this.guard(() => this.windowControl.fire(next.offline ? 'offline' : 'online'));
+    if (JSON.stringify(prev.geolocation) !== JSON.stringify(next.geolocation)) this.guard(() => this.windowControl.geoChanged());
   }
 
   // Scrolls the window (fires scroll when the position changed)
   public scrollWindowBy(dx: number, dy: number): void {
-    if (!this.disposed) this.windowControl.scrollBy(dx, dy);
+    if (!this.disposed) this.guard(() => this.windowControl.scrollBy(dx, dy));
   }
 
   public updateUrl(newUrl: string): void {
@@ -589,7 +736,7 @@ export class V8Sandbox {
   // Runs a WebDriver-style function body with arguments; returns the raw value
   public callFunction(body: string, args: any[], timeoutMs: number = 30000): any {
     const fn = vm.runInContext(`(function() {\n${body}\n})`, this.context, { timeout: timeoutMs });
-    return fn.apply(null, args);
+    return this.runTimed(() => fn.apply(null, args), timeoutMs);
   }
 
   // Runs one of the engine's own scripts, compiled once per process. No `timeout`: a watchdog thread per call costs more
@@ -600,15 +747,15 @@ export class V8Sandbox {
 
   // Evaluates code and returns the raw value (throws on error); used by CDP remote objects
   public evaluateRaw(code: string, timeoutMs: number = 30000): any {
-    return vm.runInContext(code, this.context, { timeout: timeoutMs });
+    return this.limited(() => vm.runInContext(code, this.context, { timeout: timeoutMs }));
   }
 
   public evaluate(code: string): any {
     try {
-      const result = vm.runInContext(code, this.context, {
+      const result = this.limited(() => vm.runInContext(code, this.context, {
         timeout: 5000,
         displayErrors: true,
-      });
+      }));
       return { success: true, result: serializeV8Result(result) };
     } catch (err: any) {
       return { success: false, error: err.message || String(err) };
@@ -641,16 +788,114 @@ export class V8Sandbox {
     while (next < scripts.length) {
       Object.defineProperty(this.context, SCRIPT_RUNNER_GLOBAL, { value: runAll, configurable: true, writable: false, enumerable: false });
       try {
-        RUN_SCRIPTS.runInContext(this.context, { timeout: SCRIPT_TIMEOUT_MS });
+        this.limited(() => RUN_SCRIPTS.runInContext(this.context, { timeout: SCRIPT_TIMEOUT_MS }));
       } catch (_) {
         // timed out (or terminated): skip the script that was running
-        this.log('error', [`Script terminated after ${SCRIPT_TIMEOUT_MS}ms`]);
+        this.terminated();
         next++;
       } finally {
         delete (this.context as any)[SCRIPT_RUNNER_GLOBAL];
         doc.currentScript = null;
       }
     }
+  }
+
+  // Runs an inline script the page just inserted: right now, in the middle of the script that inserted it
+  public runInserted(script: PageScript): void {
+    if (this.disposed) return;
+    const doc = this.document;
+    const outer = doc.currentScript;
+    doc.currentScript = script.element ?? null;
+    try {
+      // vm runs the page's waiting promise callbacks after a script, which is too early inside another one. eval does not,
+      // but keeps let, const and class to itself, and var in strict code
+      const { code, filename } = script;
+      this.guard(() => (this.timed && !/\b(let|const|class|use strict)\b/.test(code)
+        ? this.promises.evaluate(code)
+        : vm.runInContext(code, this.context, filename ? { filename } : undefined)));
+    } finally { doc.currentScript = outer; }
+  }
+
+  // Marks the time a call with its own limit runs: page code calling back into the engine needs no second one
+  private limited<T>(fn: () => T): T {
+    const outer = this.timed;
+    this.timed = true;
+    try { return fn(); } finally {
+      this.timed = outer;
+      if (!outer && this.linked.size) this.drainLinked();
+    }
+  }
+
+  // Runs page code called by the engine (timers, event listeners). Errors, including the time limit, go to the page console
+  public guard<T>(fn: () => T): T | undefined {
+    try {
+      return this.enter(fn);
+    } catch (err) {
+      this.reportError('Uncaught', err);
+      return undefined;
+    }
+  }
+
+  private createHost(rawFetch: (input: any, init?: any) => Promise<any>, options: SandboxOptions): PageHost {
+    const self = this;
+    return {
+      url: () => self.url.href,
+      get origin() { return options.origin ?? originOf(self.url.href); },
+      get disposed() { return self.disposed; },
+      signal: this.abortController.signal,
+      fetch: (input, init) => {
+        const signal = init?.signal ? AbortSignal.any([init.signal, self.abortController.signal]) : self.abortController.signal;
+        return Promise.resolve().then(() => rawFetch(input, { ...(init || {}), signal }));
+      },
+      track: work => self.track(work),
+      task: (fn, tracked = true, delayMs = 0) => self.addTask(fn, tracked, delayMs),
+      run: fn => self.guard(fn),
+      report: err => self.reportError('Uncaught', err),
+      log: (type, text) => self.log(type, [text]),
+      own: resource => { self.resources.add(resource); return () => { self.resources.delete(resource); }; },
+      storageKey: options.storageKey ?? this,
+      createWorker: (url, name, kind) => {
+        if (!options.createWorker) throw new DOMException('Workers are not available here', 'NotSupportedError');
+        return options.createWorker(url, name, kind, self);
+      },
+    };
+  }
+
+  // The nesting depth of messages the page sends itself while handling one (a scheduler working in slices)
+  private taskDepth = 0;
+  private addTask(fn: () => void, tracked: boolean, delayMs: number): void {
+    if (this.disposed) return;
+    const depth = this.taskDepth + 1;
+    const counted = tracked && depth <= MAX_TRACKED_TASK_NESTING;
+    if (counted) this.pendingOps++;
+    const run = () => {
+      if (!this.disposed) {
+        this.taskDepth = depth;
+        this.guard(fn);
+        this.taskDepth = 0;
+      }
+      // Its promise continuations run first: work they start counts by then
+      if (counted) setImmediate(() => { this.pendingOps--; this.notify(); });
+    };
+    if (delayMs > 0) setTimeout(run, delayMs).unref(); else setImmediate(run);
+  }
+
+  private mutationObserverClass(): any {
+    const { observers } = this;
+    const host = {
+      microtask: (fn: () => void) => { if (!this.disposed) this.microtask(fn); },
+      task: (fn: () => void) => this.addTask(fn, false, 0),
+      call: (callback: Function, observer: PageMutationObserver, records: any[]) => {
+        if (this.disposed) return;
+        for (const r of adoptRecords(records, records[0].target)) this.realm.adopt(r);
+        try { callback.call(observer, this.realm.list(records), observer); } catch (err) { this.reportError('Uncaught', err); }
+      },
+    };
+    const Host = class MutationObserver extends PageMutationObserver {
+      constructor(callback: Function) { super(host, callback); observers.add(this); }
+      public takeRecords() { const r = super.takeRecords(); return r.length ? adoptRecords(r, r[0].target) : r; }
+    };
+    return this.realm.expose(Host);
   }
 
   // Runs one classic script and the microtasks it queued; resolves when both are done
@@ -662,22 +907,45 @@ export class V8Sandbox {
   }
 
   // Runs host-driven page code (module evaluation) under the page script time limit
-  public runTimed<T>(fn: () => T): T | undefined {
+  public runTimed<T>(fn: () => T, timeoutMs: number = SCRIPT_TIMEOUT_MS): T | undefined {
     if (this.disposed) return undefined;
     Object.defineProperty(this.context, SCRIPT_RUNNER_GLOBAL, { value: fn, configurable: true, writable: false, enumerable: false });
     try {
-      return RUN_SCRIPTS.runInContext(this.context, { timeout: SCRIPT_TIMEOUT_MS, displayErrors: false });
+      return this.limited(() => RUN_SCRIPTS.runInContext(this.context, { timeout: timeoutMs, displayErrors: false }));
     } catch (err: any) {
-      if (err?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') throw new Error(`Script terminated after ${SCRIPT_TIMEOUT_MS}ms`);
+      if (err?.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') {
+        this.overruns++;
+        counters.scriptsTerminated++;
+        throw new Error(`Script terminated after ${timeoutMs}ms`);
+      }
       throw err;
     } finally {
       delete (this.context as any)[SCRIPT_RUNNER_GLOBAL];
     }
   }
 
+  // Runs a worker script. Unlike page scripts, errors go to the caller (importScripts() throws them)
+  public runClassic(code: string, url: string): void {
+    if (this.disposed) return;
+    if (this.timed) vm.runInContext(code, this.context, { filename: url });
+    else this.limited(() => vm.runInContext(code, this.context, { filename: url, timeout: SCRIPT_TIMEOUT_MS }));
+  }
+
+  // Module script of a worker
+  private modules?: ModuleGraph;
+  public async loadModule(url: string, source?: string): Promise<void> {
+    this.modules ??= new ModuleGraph({ fetcher: this.moduleFetcher!, baseUrl: url, importMap: {}, pageUrl: url, sandbox: () => this });
+    const graph = this.modules;
+    const record = source === undefined ? await graph.load(url) : await graph.loadInline(source);
+    await this.runTimed(() => graph.evaluate(record));
+  }
+
+  public get busy(): boolean { return !this.disposed && !this.isIdle(); }
+
   // Compiles a strict function body inside the page realm
   public compileFunction(body: string, params: string[], filename: string): Function {
-    return vm.runInContext(`(function (${params.join(', ')}) { "use strict"; ${body}\n})`, this.context, { filename });
+    // Compiled without running anything, which would run the page's promise callbacks early
+    return vm.compileFunction(`"use strict"; ${body}`, params, { parsingContext: this.context, filename });
   }
 
   // Wraps async host work as a function returning a page-realm promise. The work counts as pending page work
@@ -688,11 +956,72 @@ export class V8Sandbox {
 
   // Host promises handed to page code: a chain the page builds on one (fetch(url).then(...)) would be a host
   // promise too, and its unhandled rejection would end the Node process instead of reaching the page console
-  private newPagePromise?: (host: Promise<any>, adopt: (v: any) => any) => Promise<any>;
+  private promises: { create(): { promise: Promise<any>; resolve(v: any): void; reject(e: any): void }; enqueue(fn: () => void): void; evaluate(code: string): void };
   private toPagePromise(host: Promise<any>): Promise<any> {
-    this.newPagePromise ??= vm.runInContext('((host, adopt) => new Promise((resolve, reject) => { host.then((v) => resolve(adopt(v)), reject); }))', this.context) as NonNullable<V8Sandbox['newPagePromise']>;
-    return this.newPagePromise(host, v => this.realm.adopt(v));
+    const { promise, resolve, reject } = this.promises.create();
+    host.then(v => { resolve(this.realm.adopt(v)); this.drain(); }, e => { reject(e); this.drain(); });
+    return promise;
   }
+
+  private microtask(fn: () => void): void {
+    this.promises.enqueue(() => { try { fn(); } catch (err) { this.reportError('Uncaught', err); } });
+    this.drainSoon();
+  }
+
+  // Runs the promise callbacks waiting in the page's queue. Calls into the page do so by themselves; this is for what the
+  // engine settled or queued in between
+  public drain(): void {
+    if (this.timed) return;
+    try {
+      this.limited(() => NOTHING.runInContext(this.context, { timeout: SCRIPT_TIMEOUT_MS }));
+    } catch { this.terminated(); }
+    this.drainLinked();
+  }
+  private draining = false;
+  private drainSoon(): void {
+    if (this.timed || this.draining) return;
+    this.draining = true;
+    queueMicrotask(() => { this.draining = false; this.drain(); });
+  }
+
+  // For host code waiting on a page value. `await` would leave its first step in the page's queue, which nobody runs then
+  public settled(value: any): Promise<any> {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return Promise.resolve(value);
+    return new Promise((resolve, reject) => {
+      this.enter(() => {
+        try {
+          const { then } = value;
+          if (typeof then === 'function') then.call(value, resolve, reject);
+          else resolve(value);
+        } catch (err) { reject(err); }
+      });
+    });
+  }
+
+  // Times page code ran into its time limit
+  private overruns = 0;
+  private terminated(): void {
+    this.overruns++;
+    counters.scriptsTerminated++;
+    this.log('error', [`Script terminated after ${SCRIPT_TIMEOUT_MS}ms`]);
+  }
+
+  // Same-origin frames this page's code can call into, and the other way round: a call leaves work in the other's queue
+  private readonly linked = new Set<V8Sandbox>();
+  public link(other: V8Sandbox): void {
+    if (other === this) return;
+    this.linked.add(other);
+    other.linked.add(this);
+  }
+  private drainLinked(): void {
+    for (const other of this.linked) {
+      if (other.disposed) this.linked.delete(other);
+      else if (!other.timed) { try { other.limited(() => NOTHING.runInContext(other.context, { timeout: SCRIPT_TIMEOUT_MS })); } catch { other.terminated(); } }
+    }
+  }
+
+  // Calls page code from the engine: under the time limit, unless a call with one is running already. Errors are thrown
+  public enter<T>(fn: () => T): T | undefined { return this.timed ? fn() : this.runTimed(fn); }
 
   // ---- console
 
@@ -704,6 +1033,7 @@ export class V8Sandbox {
   }
 
   public reportError(prefix: string, err: any): void {
+    if (this.onError) { this.onError(String(err?.message ?? err), err); return; }
     this.log('error', [`${prefix} ${formatLogArg(err)}`]);
   }
 
@@ -715,32 +1045,34 @@ export class V8Sandbox {
     const ms = Math.max(0, Number(delay) || 0);
     const depth = this.timerDepth + 1;
     const tracked = !repeat && ms <= MAX_TRACKED_TIMER_DELAY_MS && depth <= MAX_TRACKED_TIMER_NESTING;
+    const optional = tracked && !!this.thirdParty && (depth >= TIMER_LOOP_NESTING || this.calledByThirdParty());
     const callback = typeof fn === 'function' ? fn : null;
     const source = callback ? null : String(fn);
     const run = () => {
       if (this.disposed) return;
       const prevDepth = this.timerDepth;
+      const { overruns } = this;
       this.timerDepth = depth;
       const doc = this.document;
       const script = doc.currentScript;
       doc.currentScript = null;
       try {
-        if (callback) callback.apply(undefined, args);
-        else vm.runInContext(source!, this.context);
-      } catch (err) {
-        this.reportError('Uncaught', err);
+        this.guard(() => (callback ? callback.apply(undefined, args) : vm.runInContext(source!, this.context)));
       } finally {
         this.timerDepth = prevDepth;
         doc.currentScript = script;
         // removed after the callback so work it starts (fetch, nested timer) is already counted
         if (!repeat) this.removeTimer(id);
+        // It would block the process again and again
+        else if (this.overruns !== overruns) this.clearTimer(id);
       }
     };
     const handle = repeat ? setInterval(run, Math.max(ms, 1)) : setTimeout(run, ms);
     // Page timers never keep the Node process alive on their own (navigation / settle waits do)
     handle.unref();
-    this.timers.set(id, { handle, tracked });
+    this.timers.set(id, { handle, tracked, optional });
     if (tracked) this.trackedTimers++;
+    if (optional) this.optionalTimers++;
     return id;
   }
 
@@ -750,6 +1082,8 @@ export class V8Sandbox {
     this.timers.delete(id);
     if (t.tracked) {
       this.trackedTimers--;
+      if (t.optional) this.optionalTimers--;
+      else this.lastWorkAt = Date.now();
       this.notify();
     }
   }
@@ -765,10 +1099,13 @@ export class V8Sandbox {
 
   // ---- fetch tracking
 
-  private track<T>(p: Promise<T>): Promise<T> {
+  private track<T>(p: Promise<T>, optional = false): Promise<T> {
     this.pendingOps++;
+    if (optional) this.optionalOps++;
     const tracked = p.finally(() => {
       this.pendingOps--;
+      if (optional) this.optionalOps--;
+      else this.lastWorkAt = Date.now();
       this.notify();
     });
     hostPagePromises.set(tracked, this);
@@ -785,7 +1122,36 @@ export class V8Sandbox {
     const signal = pageSignal ? AbortSignal.any([pageSignal, this.abortController.signal]) : this.abortController.signal;
     const request = Promise.resolve()
       .then(() => rawFetch(input, { ...(init || {}), signal }));
-    return this.track(request);
+    // keepalive: the page does not wait for the answer (analytics), so neither does whoever waits for the page
+    if (init?.keepalive ?? (input instanceof Request && input.keepalive)) {
+      hostPagePromises.set(request, this);
+      return request;
+    }
+    const optional = this.isOptionalRequest(input, init);
+    return this.track(optional ? request.then(resp => { this.optionalResponses.add(resp); return resp; }) : request, optional);
+  }
+
+  // Requests that do not decide what this page shows: prefetches of other pages, and what a script of another site
+  // asks another site for (analytics, ads, chat widgets). Only judged for waitForReady()
+  private isOptionalRequest(input: any, init?: any): boolean {
+    if (!this.thirdParty) return false;
+    try {
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      if (headers.has('next-router-prefetch') || ['purpose', 'sec-purpose', 'x-purpose', 'x-moz'].some(h => /\bprefetch\b/i.test(headers.get(h) ?? ''))) return true;
+      return this.thirdParty(new URL(String(input?.url ?? input), this.url).href) && this.calledByThirdParty();
+    } catch { return false; }
+  }
+
+  // Whether only scripts of other sites are on the call stack. Inline and unknown code counts as the page's own
+  private calledByThirdParty(): boolean {
+    if (!this.thirdParty) return false;
+    const { stackTraceLimit } = Error;
+    Error.stackTraceLimit = 100;
+    const stack = String(new Error().stack);
+    Error.stackTraceLimit = stackTraceLimit;
+    if (stack.includes('evalmachine.<anonymous>')) return false;
+    const scripts = new Set(stack.match(/https?:\/\/[^\s()]+?(?=:\d+:\d+)/g));
+    return scripts.size > 0 && [...scripts].every(this.thirdParty);
   }
 
   // Web Crypto; subtle's promises become page-realm ones
@@ -807,13 +1173,14 @@ export class V8Sandbox {
   }
 
   private isIdle(): boolean {
-    return this.pendingOps <= 0 && this.trackedTimers <= 0;
+    return this.pendingOps <= 0 && this.trackedTimers <= 0 && !this.otherWork.some(busy => busy());
   }
 
-  private notify(): void {
+  public notify(): void {
     const w = this.wake;
     this.wake = null;
     w?.();
+    this.onIdleChange?.();
   }
 
   // Resolves once the page has no in-flight fetch()/body reads and no pending short timers,
@@ -826,6 +1193,7 @@ export class V8Sandbox {
     while (!this.disposed) {
       // one macrotask turn: every microtask queued so far (promise continuations) has run
       await turn();
+      this.drain();
       if (this.isIdle()) {
         await turn();
         if (this.isIdle()) return true;
@@ -842,6 +1210,32 @@ export class V8Sandbox {
     return true;
   }
 
+  // Resolves once nothing the page's own content depends on is pending and `view` has been the same for quietMs; at the
+  // latest when waitForIdle() would. view() describes what the page shows, or is null while it is empty or loading.
+  // Returns false when the timeout elapsed first
+  public async waitForReady(timeoutMs: number, quietMs: number, view: () => string | null): Promise<boolean> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    let shown: string | null = null;
+    let since = Date.now();
+    while (!this.disposed) {
+      await new Promise<void>(r => setImmediate(r));
+      this.drain();
+      if (this.isIdle()) {
+        await new Promise<void>(r => setImmediate(r));
+        if (this.isIdle()) return true;
+      }
+      const start = Date.now();
+      const now = view();
+      if (now === null || now !== shown) { shown = now; since = start; }
+      const blocked = this.pendingOps > this.optionalOps || this.trackedTimers > this.optionalTimers || this.otherWork.some(busy => busy());
+      if (!blocked && shown !== null && start - Math.max(since, this.lastWorkAt) >= quietMs) return true;
+      if (start >= deadline) return false;
+      // Large pages take longer to look at: spend at most a fifth of the time on it
+      await new Promise<void>(r => setTimeout(r, Math.min(Math.max(15, (Date.now() - start) * 4), Math.max(1, deadline - Date.now()))));
+    }
+    return true;
+  }
+
   // Page unload: stop timers and abort in-flight requests; later callbacks become no-ops
   public dispose(): void {
     if (this.disposed) return;
@@ -852,8 +1246,14 @@ export class V8Sandbox {
     }
     this.timers.clear();
     this.trackedTimers = 0;
+    this.optionalTimers = 0;
     for (const ws of this.sockets) ws.shutdown();
     this.sockets.clear();
+    for (const r of [...this.resources]) r.dispose();
+    this.resources.clear();
+    this.otherWork = [];
+    disconnectAll(this.observers);
+    this.observers.clear();
     this.abortController.abort();
     this.notify();
   }

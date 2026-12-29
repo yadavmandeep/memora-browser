@@ -6,7 +6,7 @@ import './selector.js';
 export function parseHTML(html: string, realm?: ObjectRealm): MemoraDocument {
   const doc = realm ? realm.build(MemoraDocument, []) : new MemoraDocument();
   const parsed = parse5.parse(html);
-  convertChildren(parsed.childNodes, doc);
+  convertChildren(parsed.childNodes, doc, true);
   return doc;
 }
 
@@ -15,7 +15,8 @@ export function parseFragmentInto(html: string, container: MemoraElement): void 
   convertChildren(parsed.childNodes, container);
 }
 
-function convertChildren(sourceNodes: any[], targetParent: MemoraNode): void {
+// `page`: markup of a whole document, where <template shadowrootmode> declares its parent's shadow root
+function convertChildren(sourceNodes: any[], targetParent: MemoraNode, page = false): void {
   if (!sourceNodes) return;
 
   for (const src of sourceNodes) {
@@ -29,6 +30,15 @@ function convertChildren(sourceNodes: any[], targetParent: MemoraNode): void {
       // ignore doctype in inner tree
     } else {
       // Element
+      if (page && src.tagName === 'template' && src.content && targetParent.nodeType === 1) {
+        const mode = src.attrs.find((a: any) => a.name === 'shadowrootmode')?.value.toLowerCase();
+        const host = targetParent as MemoraElement;
+        if ((mode === 'open' || mode === 'closed') && !host._shadow) {
+          let root: MemoraNode | null = null;
+          try { root = host.attachShadow({ mode }); } catch { /* not an element that can have one: an ordinary template */ }
+          if (root) { convertChildren(src.content.childNodes, root, true); continue; }
+        }
+      }
       const elem = make(targetParent, MemoraElement, src.tagName || src.nodeName);
       if (src.attrs && Array.isArray(src.attrs)) {
         for (const attr of src.attrs) {
@@ -40,7 +50,7 @@ function convertChildren(sourceNodes: any[], targetParent: MemoraNode): void {
       // <template> markup lives in its content fragment
       if (src.content && elem.localName === 'template') convertChildren(src.content.childNodes, elem.content);
       if (src.childNodes && src.childNodes.length > 0) {
-        convertChildren(src.childNodes, elem);
+        convertChildren(src.childNodes, elem, page);
       }
     }
   }

@@ -1,4 +1,5 @@
 import { MemoraDocument, MemoraElement, MemoraNode, getAttr, isElement } from './node.js';
+import { deepQuery, deepQueryAll, flatKids, flatText } from './flat-tree.js';
 import { evaluateXPath } from './xpath.js';
 import { SemanticPageSnapshot } from '../types/index.js';
 
@@ -59,7 +60,7 @@ export function accessibleName(el: MemoraElement, doc: MemoraDocument): string {
     if (p.localName.toLowerCase() === 'label') return p.textContent.trim();
     p = p.parentNode;
   }
-  return (getAttr(el, 'alt') || getAttr(el, 'title') || getAttr(el, 'placeholder') || getAttr(el, 'value') || el.textContent || '').trim();
+  return (getAttr(el, 'alt') || getAttr(el, 'title') || getAttr(el, 'placeholder') || getAttr(el, 'value') || flatText(el) || '').trim();
 }
 
 /**
@@ -94,7 +95,7 @@ export class ActionIdStrategy implements LocatorStrategy {
     const seen = ctx.lastSnapshot?.()?.actions.find(a => a.actionId === trimmed);
     if (seen) {
       try {
-        const el = ctx.document.querySelector(seen.selector);
+        const el = deepQuery(seen.selector, ctx.document);
         if (el) return el;
       } catch {}
     }
@@ -106,7 +107,7 @@ export class ActionIdStrategy implements LocatorStrategy {
     const findByActionId = (node: MemoraNode): MemoraElement | null => {
       if (isElement(node)) {
         if ((node as any).__actionId === trimmed) return node;
-        for (const child of node._kids) {
+        for (const child of [...node._kids, ...(node._shadow ? [node._shadow] : [])]) {
           const found = findByActionId(child);
           if (found) return found;
         }
@@ -121,7 +122,7 @@ export class ActionIdStrategy implements LocatorStrategy {
     const match = snapshot.actions.find(a => a.actionId === trimmed);
     if (match) {
       try {
-        return ctx.document.querySelector(match.selector);
+        return deepQuery(match.selector, ctx.document);
       } catch {
         return null;
       }
@@ -178,7 +179,7 @@ export class SemanticAliasStrategy implements LocatorStrategy {
 
     if (match) {
       try {
-        return ctx.document.querySelector(match.selector);
+        return deepQuery(match.selector, ctx.document);
       } catch {
         return null;
       }
@@ -233,7 +234,7 @@ export class TextLocatorStrategy implements LocatorStrategy {
     const collect = (node: MemoraNode) => {
       if (isElement(node)) {
         allElements.push(node);
-        for (const c of node._kids) collect(c);
+        for (const c of flatKids(node)) collect(c);
       }
     };
     collect(ctx.document);
@@ -243,17 +244,17 @@ export class TextLocatorStrategy implements LocatorStrategy {
       e => ['button', 'a', 'input', 'select'].includes(e.localName.toLowerCase()) || getAttr(e, 'role') === 'button'
     );
     const interMatch = interactive.find(
-      e => (e.textContent || getAttr(e, 'value') || '').trim().toLowerCase() === textQuery
+      e => (flatText(e) || getAttr(e, 'value') || '').trim().toLowerCase() === textQuery
     );
     if (interMatch) return interMatch;
 
     const interSub = interactive.find(
-      e => (e.textContent || getAttr(e, 'value') || '').toLowerCase().includes(textQuery)
+      e => (flatText(e) || getAttr(e, 'value') || '').toLowerCase().includes(textQuery)
     );
     if (interSub) return interSub;
 
     // 2. Fallback to any element with exact text
-    return allElements.find(e => (e.textContent || '').trim().toLowerCase() === textQuery) ?? null;
+    return allElements.find(e => flatText(e).trim().toLowerCase() === textQuery) ?? null;
   }
 }
 
@@ -277,13 +278,13 @@ export class LabelLocatorStrategy implements LocatorStrategy {
       .toLowerCase();
 
     // A. Match <label> with text
-    const labels = ctx.document.querySelectorAll('label');
+    const labels = deepQueryAll('label', ctx.document);
     for (const lbl of labels) {
       if (lbl.textContent.trim().toLowerCase().includes(labelQuery)) {
         const forId = getAttr(lbl, 'for');
         if (forId) {
           try {
-            const input = ctx.document.querySelector(`#${forId.replace(/"/g, '\\"')}`);
+            const input = deepQuery(`#${forId.replace(/"/g, '\\"')}`, ctx.document);
             if (input) return input;
           } catch {}
         }
@@ -293,10 +294,10 @@ export class LabelLocatorStrategy implements LocatorStrategy {
     }
 
     // B. Match aria-label (case-insensitive, like the <label> text above) or aria-labelledby
-    for (const el of ctx.document.querySelectorAll('[aria-label]')) {
+    for (const el of deepQueryAll('[aria-label]', ctx.document)) {
       if ((getAttr(el, 'aria-label') || '').toLowerCase().includes(labelQuery)) return el;
     }
-    for (const el of ctx.document.querySelectorAll('[aria-labelledby]')) {
+    for (const el of deepQueryAll('[aria-labelledby]', ctx.document)) {
       if (accessibleName(el, ctx.document).toLowerCase().includes(labelQuery)) return el;
     }
 
@@ -322,7 +323,7 @@ export class PlaceholderLocatorStrategy implements LocatorStrategy {
       .replace(/^["']|["']$/g, '')
       .trim();
     try {
-      return ctx.document.querySelector(`[placeholder*="${phQuery.replace(/"/g, '\\"')}"]`);
+      return deepQuery(`[placeholder*="${phQuery.replace(/"/g, '\\"')}"]`, ctx.document);
     } catch {
       return null;
     }
@@ -353,7 +354,7 @@ export class TestIdLocatorStrategy implements LocatorStrategy {
       .trim();
     for (const attr of ['data-testid', 'data-test-id', 'data-qa', 'data-cy']) {
       try {
-        const el = ctx.document.querySelector(`[${attr}="${tid.replace(/"/g, '\\"')}"]`);
+        const el = deepQuery(`[${attr}="${tid.replace(/"/g, '\\"')}"]`, ctx.document);
         if (el) return el;
       } catch {}
     }
@@ -381,7 +382,7 @@ export class RoleLocatorStrategy implements LocatorStrategy {
     try {
       // Explicit role="..." plus native elements whose implicit role it is (a[href] is a link)
       const implicit = IMPLICIT_ROLES[role];
-      const candidates = ctx.document.querySelectorAll(implicit ? `[role="${role}"], ${implicit}` : `[role="${role}"]`)
+      const candidates = deepQueryAll(implicit ? `[role="${role}"], ${implicit}` : `[role="${role}"]`, ctx.document)
         // An explicit different role overrides the implicit one
         .filter((c) => !getAttr(c, 'role') || getAttr(c, 'role')!.toLowerCase() === role);
       if (!wantedName) {
@@ -416,7 +417,7 @@ export class CssLocatorStrategy implements LocatorStrategy {
 
   public resolve(selector: string, ctx: LocatorContext): MemoraElement | null {
     try {
-      return ctx.document.querySelector(selector.trim());
+      return deepQuery(selector.trim(), ctx.document);
     } catch {
       return null;
     }
@@ -436,11 +437,11 @@ export class FuzzyAttributeStrategy implements LocatorStrategy {
   public resolve(selector: string, ctx: LocatorContext): MemoraElement | null {
     const val = selector.trim();
     try {
-      const byId = ctx.document.querySelector(`#${val}`);
+      const byId = deepQuery(`#${val}`, ctx.document);
       if (byId) return byId;
-      const byName = ctx.document.querySelector(`[name="${val}"]`);
+      const byName = deepQuery(`[name="${val}"]`, ctx.document);
       if (byName) return byName;
-      const byTestId = ctx.document.querySelector(`[data-testid="${val}"]`);
+      const byTestId = deepQuery(`[data-testid="${val}"]`, ctx.document);
       if (byTestId) return byTestId;
     } catch {}
     return null;
@@ -491,7 +492,7 @@ export class LocatorEngine {
 
     // Fallback: If no specialized strategy matched or found element, try standard CSS
     try {
-      return ctx.document.querySelector(trimmed);
+      return deepQuery(trimmed, ctx.document);
     } catch {
       return null;
     }

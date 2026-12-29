@@ -1,4 +1,6 @@
-import { MemoraDocument, MemoraElement, MemoraNode, MemoraTextNode, getAttr, hasAttr, isElement, isText } from '../dom/node.js';
+import { MemoraDocument, MemoraElement, MemoraNode, getAttr, isElement, isText } from '../dom/node.js';
+import { isDisplayNone, visibilityOf } from '../dom/style.js';
+import { deepQuery, flatKids, flatParent, flatText } from '../dom/flat-tree.js';
 import { matchesSelector } from '../dom/selector.js';
 import { cleanUrlForLLM } from './semantic-tree.js';
 
@@ -18,11 +20,13 @@ const NON_RENDERABLE_TAGS = new Set([
 ]);
 
 function isElementHidden(elem: MemoraElement): boolean {
-  if (hasAttr(elem, 'hidden')) return true;
-  if (getAttr(elem, 'aria-hidden') === 'true') return true;
-  const style = getAttr(elem, 'style') || '';
-  if (/display\s*:\s*none/i.test(style) || /visibility\s*:\s*hidden/i.test(style)) return true;
-  return false;
+  return getAttr(elem, 'aria-hidden') === 'true' || isDisplayNone(elem);
+}
+// `visibility: hidden` hides text, but not descendants that are visible again
+function isTextHidden(node: MemoraNode, options?: MarkdownOptions): boolean {
+  if (options?.filterHidden === false) return false;
+  const parent = flatParent(node);
+  return !!parent && isElement(parent) && visibilityOf(parent) !== 'visible';
 }
 
 function isElementExcluded(elem: MemoraElement, excludeSelectors?: string[]): boolean {
@@ -39,7 +43,7 @@ function isElementExcluded(elem: MemoraElement, excludeSelectors?: string[]): bo
 
 function renderInlineChildren(element: MemoraElement, options?: MarkdownOptions): string {
   const parts: string[] = [];
-  for (const child of element._kids) {
+  for (const child of flatKids(element)) {
     parts.push(renderInline(child, options));
   }
   return parts.join('');
@@ -47,7 +51,7 @@ function renderInlineChildren(element: MemoraElement, options?: MarkdownOptions)
 
 export function renderInline(node: MemoraNode, options?: MarkdownOptions): string {
   if (isText(node)) {
-    return node.data.replace(/\s+/g, ' ');
+    return isTextHidden(node, options) ? '' : node.data.replace(/\s+/g, ' ');
   }
 
   if (isElement(node)) {
@@ -75,7 +79,7 @@ export function renderInline(node: MemoraNode, options?: MarkdownOptions): strin
         return text ? `*${text}*` : '';
       }
       case 'code': {
-        const codeText = node.textContent.trim();
+        const codeText = flatText(node).trim();
         return codeText ? `\`${codeText}\`` : '';
       }
       case 'del':
@@ -117,7 +121,7 @@ export function convertToMarkdown(doc: MemoraDocument, options: MarkdownOptions 
 
   if (options.focusSelector) {
     try {
-      const focused = doc.querySelector(options.focusSelector);
+      const focused = deepQuery(options.focusSelector, doc);
       if (focused) {
         rootNode = focused;
       }
@@ -139,7 +143,7 @@ export function convertToMarkdown(doc: MemoraDocument, options: MarkdownOptions 
     if (options.maxDepth !== undefined && depth > options.maxDepth) return;
     if (isText(node)) {
       const text = node.data.replace(/\s+/g, ' ').trim();
-      if (text) lines.push(text);
+      if (text && !isTextHidden(node, options)) lines.push(text);
       return;
     }
 
@@ -182,7 +186,7 @@ export function convertToMarkdown(doc: MemoraDocument, options: MarkdownOptions 
 
       // Code blocks
       if (tag === 'pre') {
-        const codeText = node.textContent.trim();
+        const codeText = flatText(node).trim();
         if (codeText) {
           lines.push(`\n\`\`\`\n${codeText}\n\`\`\`\n`);
         }
@@ -220,7 +224,7 @@ export function convertToMarkdown(doc: MemoraDocument, options: MarkdownOptions 
       }
 
       // Generic container elements (div, section, article, main, etc.)
-      for (const child of node._kids) {
+      for (const child of flatKids(node)) {
         processBlockNode(child, listLevel, depth + 1);
       }
     }

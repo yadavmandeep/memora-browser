@@ -27,17 +27,17 @@ export function defaultEmulation(userAgent?: string): EmulationState {
 }
 
 // Playwright's device table; playwright-core is heavy to load (~0.4 s), so only when a device is named
-let deviceTable: Record<string, any> | null = null;
-function devices(): Record<string, any> {
-  if (!deviceTable) {
+let loadedDevices: Record<string, any> | null = null;
+export function deviceTable(): Record<string, any> {
+  if (!loadedDevices) {
     const require = createRequire(import.meta.url);
-    deviceTable = require('playwright-core').devices as Record<string, any>;
+    loadedDevices = require('playwright-core').devices as Record<string, any>;
   }
-  return deviceTable;
+  return loadedDevices;
 }
 
 function findDevice(name: string): any {
-  const table = devices();
+  const table = deviceTable();
   const d = table[name] ?? table[Object.keys(table).find(k => k.toLowerCase() === name.toLowerCase()) ?? ''];
   if (!d) {
     const needle = name.toLowerCase();
@@ -79,7 +79,7 @@ export function resolveScreen(current: ScreenSize | null, opts: EmulationOptions
 }
 
 export function deviceNames(): string[] {
-  return Object.keys(devices());
+  return Object.keys(deviceTable());
 }
 
 // Current state + options -> next state. Options not given keep their current value; a device sets

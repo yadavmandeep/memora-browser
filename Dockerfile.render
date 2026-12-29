@@ -1,0 +1,18 @@
+# Orbis on Render (private service). Installs the published npm package, because dist/ is not in git.
+# Set ORBIS_API_KEY in the Render dashboard: the server is reachable by every service in the private network.
+FROM node:22-alpine
+
+WORKDIR /app
+ENV NODE_ENV=production
+RUN npm init -y >/dev/null \
+ && npm install --omit=dev --no-audit --no-fund @memoracompany/memora-orbis@0.5.2 \
+ && npm cache clean --force
+
+RUN mkdir -p /data/sessions && chown -R node:node /data
+ENV ORBIS_SESSION_DIR=/data/sessions
+USER node
+
+EXPOSE 9222
+
+# Refuse to start without a key instead of running open to the network
+CMD ["sh", "-c", "test -n \"$ORBIS_API_KEY\" || { echo 'ORBIS_API_KEY is not set'; exit 1; }; exec node node_modules/@memoracompany/memora-orbis/dist/cli/index.js serve --host 0.0.0.0 --port 9222 --engine native --supervise --max-memory 400 --max-pages 10 --firewall strict --block-media --block-images"]
