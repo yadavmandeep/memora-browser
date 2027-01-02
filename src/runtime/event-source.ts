@@ -1,4 +1,5 @@
 import { PageEventTarget, emit, handlers, hostOf } from './page-host.js';
+import { BLOCKED, ENGINE } from '../network/cors.js';
 
 // Server-sent events. The connection belongs to the page's network (proxy, cookies, firewall) and never counts as
 // pending work: a stream has no end to wait for.
@@ -59,10 +60,11 @@ export class PageEventSource extends PageEventTarget {
     let resp: any;
     try {
       resp = await host.fetch(this.url, {
-        headers: { Accept: 'text/event-stream', 'Cache-Control': 'no-cache', ...(this.#lastId ? { 'Last-Event-ID': this.#lastId } : {}) },
+        [ENGINE]: { headers: { accept: 'text/event-stream', 'cache-control': 'no-cache', ...(this.#lastId ? { 'last-event-id': this.#lastId } : {}) } },
+        credentials: this.withCredentials ? 'include' : 'same-origin',
         signal: this.#abort.signal,
       });
-    } catch { this.#fail(false); return; }
+    } catch (err: any) { this.#fail(!!err?.[BLOCKED]); return; }
     if (this.#state === 2) return;
     // Anything but an event stream ends it for good, as the standard asks
     if (resp.status !== 200 || !/^\s*text\/event-stream\b/i.test(resp.headers.get('content-type') ?? '')) {

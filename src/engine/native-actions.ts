@@ -1,12 +1,15 @@
-import { getAttr, hasAttr, removeAttr, setAttr } from '../dom/node.js';
+import { choose, focusedElement, getAttr, hasAttr, removeAttr, setAttr } from '../dom/node.js';
 // Agent actions on the native engine (EngineAgentAPI.act): the event sequences a real browser fires
 // for a person's mouse and keyboard, dispatched through the page's DOM, with the page's default
 // actions (links, form submission, checkboxes, <option>s) run by MemoraPage.activate().
 import type { MemoraElement } from '../dom/node.js';
 import type { MemoraPage, ClickInit } from './page.js';
 import type { ActionType, ActOptions, KeyModifier } from './agent-api.js';
-import { fire, activeEditable, currentText, editText, implicitSubmit } from '../cdp/input.js';
-import { isFocusable, setTextValue, isElementRendered } from '../cdp/dom-compat.js';
+import { fire, activeEditable, currentText, editText, implicitSubmit, pointerTarget } from '../cdp/input.js';
+import { clickedFocus, focusNow, isFocusable, setTextValue, isElementRendered } from '../cdp/dom-compat.js';
+import { tabFrom } from './tab-order.js';
+import { cancelTopModal, isDetailsSummary } from '../dom/html-members.js';
+import { pointerUp } from '../dom/pointer-capture.js';
 
 type Mods = { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean };
 
@@ -49,10 +52,12 @@ function isDisabled(el: MemoraElement): boolean {
 }
 
 // Mouse moves onto el: out/leave on what it leaves, over/enter on what it enters, then move
-export function hover(page: MemoraPage, el: MemoraElement, mods: Partial<Mods> = {}): void {
+export function hover(page: MemoraPage, el: MemoraElement, mods: Partial<Mods> & { buttons?: number } = {}): void {
   const prev = hoverState.get(page) ?? null;
-  const init = { ...point(el), ...mods, buttons: 0 };
+  const init = { ...point(el), buttons: 0, ...mods };
+  el = pointerTarget(page, el, init);
   if (prev !== el) {
+    (page.document as any).__memoraHover = el;
     const oldChain = prev && prev.isConnected ? ancestors(prev) : [];
     const newChain = ancestors(el);
     if (prev && prev.isConnected) {
@@ -81,15 +86,10 @@ export function hover(page: MemoraPage, el: MemoraElement, mods: Partial<Mods> =
 export function focusElement(page: MemoraPage, el: MemoraElement): void {
   const doc: any = page.document;
   if (doc.__memoraActive === el && el.isConnected) return;
-  el.focus();
+  focusNow(el);
 }
 
-function focusTargetFor(el: MemoraElement): MemoraElement | null {
-  for (let cur: MemoraElement | null = el; cur && cur.nodeType === 1; cur = cur.parentNode) {
-    if (isFocusable(cur)) return cur;
-  }
-  return null;
-}
+export const focusTargetFor = clickedFocus;
 
 // One press+release of a mouse button on el. Returns whether the page navigated.
 async function mouseClick(page: MemoraPage, el: MemoraElement, opts: ActOptions, detail: number): Promise<boolean> {
@@ -102,10 +102,11 @@ async function mouseClick(page: MemoraPage, el: MemoraElement, opts: ActOptions,
     // mousedown's default action moves focus to the nearest focusable ancestor (or clears it)
     const target = focusTargetFor(el);
     const doc: any = page.document;
-    if (target) focusElement(page, target);
+    if (target) { doc.__memoraPointing = true; try { focusElement(page, target); } finally { doc.__memoraPointing = false; } }
     else if (doc.__memoraActive && typeof doc.__memoraActive.blur === 'function') doc.__memoraActive.blur();
   }
-  if (!el.isConnected) return false;
+  if (!el.isConnected) { pointerUp(page.document, () => {}); return false; }
+  el = pointerTarget(page, el, { ...base, buttons: 0 });
   fire(page, el, 'PointerEvent', 'pointerup', { ...base, buttons: 0 });
   fire(page, el, 'MouseEvent', 'mouseup', { ...base, buttons: 0 });
   if (!el.isConnected) return false;
@@ -120,7 +121,7 @@ async function mouseClick(page: MemoraPage, el: MemoraElement, opts: ActOptions,
     const link = ancestors(el).find(a => a.localName === 'a' && hasAttr(a, 'href'));
     const href = link?.getAttribute('href') || '';
     if (link && page.onPopup && !href.startsWith('#') && !/^javascript:/i.test(href)) {
-      page.onPopup(new URL(href, page.url).toString(), { foreground: false, opener: page });
+      page.onPopup(new URL(href, page.url).toString(), { foreground: false, opener: page, initiator: page.initiator() });
     }
     return false;
   }
@@ -204,15 +205,7 @@ function parseChord(chord: string): { mods: KeyModifier[]; key: string } {
   return { mods, key };
 }
 
-// Focusable elements in sequential navigation order: positive tabindex ascending, then tree order
-function tabOrder(page: MemoraPage): MemoraElement[] {
-  const all = page.document.querySelectorAll('*').filter(el =>
-    isFocusable(el) && !isDisabled(el) && isElementRendered(el) && Number(getAttr(el, 'tabindex') ?? '0') >= 0
-    && !(el.localName === 'input' && (getAttr(el, 'type') || '').toLowerCase() === 'hidden'));
-  const positive = all.filter(el => Number(getAttr(el, 'tabindex') ?? '0') > 0)
-    .sort((a, b) => Number(getAttr(a, 'tabindex')) - Number(getAttr(b, 'tabindex')));
-  return [...positive, ...all.filter(el => !(Number(getAttr(el, 'tabindex') ?? '0') > 0))];
-}
+const inTabOrder = (el: MemoraElement): boolean => isFocusable(el) && !isDisabled(el) && isElementRendered(el);
 
 function moveCaret(el: MemoraElement, to: (len: number, pos: number) => number, extend: boolean): void {
   const a = el as any;
@@ -224,10 +217,11 @@ function moveCaret(el: MemoraElement, to: (len: number, pos: number) => number, 
 }
 
 async function pressKey(page: MemoraPage, chord: string): Promise<void> {
+  (page.document as any).__memoraQuietFocus = false;
   const { mods, key } = parseChord(chord);
   const state: Mods = { altKey: false, ctrlKey: false, metaKey: false, shiftKey: false };
   const doc: any = page.document;
-  const targetNow = (): MemoraElement => doc.activeElement || doc.body;
+  const targetNow = (): MemoraElement => focusedElement(doc)!;
   const modKey: Record<KeyModifier, keyof Mods> = { Alt: 'altKey', Control: 'ctrlKey', Meta: 'metaKey', Shift: 'shiftKey' };
 
   for (const m of mods) {
@@ -256,16 +250,12 @@ async function pressKey(page: MemoraPage, chord: string): Promise<void> {
       else if (editable && editable.localName === 'textarea') editText(page, editable, '\n', 'insert');
       else if (editable && (editable as any).isContentEditable) editText(page, editable, '\n', 'insert');
       else if (editable && editable.localName === 'input') await implicitSubmit(page, editable);
-      else if (target.localName === 'a' || target.localName === 'button' || (target.localName === 'input' && /^(submit|button|reset|image)$/i.test(getAttr(target, 'type') || ''))) await page.activate(target, { detail: 0 });
+      else if (target.localName === 'a' || target.localName === 'button' || isDetailsSummary(target) || (target.localName === 'input' && /^(submit|button|reset|image)$/i.test(getAttr(target, 'type') || ''))) await page.activate(target, { detail: 0 });
+    } else if (k === 'Escape') {
+      cancelTopModal(doc);
     } else if (k === 'Tab') {
-      const order = tabOrder(page);
-      if (order.length) {
-        const i = order.indexOf(target);
-        const next = state.shiftKey
-          ? order[i <= 0 ? order.length - 1 : i - 1]
-          : order[i < 0 || i >= order.length - 1 ? 0 : i + 1];
-        focusElement(page, next);
-      }
+      const next = tabFrom(doc, target, state.shiftKey, inTabOrder);
+      if (next) focusElement(page, next);
     } else if (k === 'Backspace' && editable) {
       editText(page, editable, '', 'backspace');
     } else if (k === 'Delete' && editable) {
@@ -273,7 +263,7 @@ async function pressKey(page: MemoraPage, chord: string): Promise<void> {
     } else if (editable && (k === 'ArrowLeft' || k === 'ArrowRight' || k === 'Home' || k === 'End')) {
       const multiline = editable.localName === 'textarea' || (editable as any).isContentEditable;
       moveCaret(editable, (len, pos) => k === 'ArrowLeft' ? pos - 1 : k === 'ArrowRight' ? pos + 1 : k === 'Home' ? (multiline ? pos - (currentText(editable).slice(0, pos).split('\n').pop() || '').length : 0) : len, state.shiftKey);
-    } else if (k === ' ' && !editable && (target.localName === 'button' || (target.localName === 'input' && /^(checkbox|radio|submit|button|reset|image)$/i.test(getAttr(target, 'type') || '')))) {
+    } else if (k === ' ' && !editable && (target.localName === 'button' || isDetailsSummary(target) || (target.localName === 'input' && /^(checkbox|radio|submit|button|reset|image)$/i.test(getAttr(target, 'type') || '')))) {
       // Space activates buttons and checkboxes when the key is released
       activateOnKeyUp = target;
     } else if (def.text && def.text !== '\r' && !shortcut && !state.altKey) {
@@ -321,7 +311,7 @@ async function fill(page: MemoraPage, el: MemoraElement, value: string): Promise
   const a = el as any;
   a.__selStart = a.__selEnd = value.length;
   fire(page, el, 'InputEvent', 'input', { data: value || null, inputType, cancelable: false });
-  fire(page, el, 'Event', 'change', { cancelable: false });
+  fire(page, el, 'Event', 'change', { cancelable: false, composed: false });
 }
 
 // Key by key (keydown, keypress, beforeinput, input, keyup), replacing the current value: what
@@ -333,9 +323,9 @@ async function typeText(page: MemoraPage, el: MemoraElement, text: string): Prom
   }
   if (!isEditable(el)) {
     // Not a text control (custom widget): set its value like earlier versions did
-    el.value = text;
+    setTextValue(el, text);
     fire(page, el, 'Event', 'input', { cancelable: false });
-    fire(page, el, 'Event', 'change', { cancelable: false });
+    fire(page, el, 'Event', 'change', { cancelable: false, composed: false });
     return;
   }
   assertWritable(el);
@@ -352,7 +342,7 @@ async function typeText(page: MemoraPage, el: MemoraElement, text: string): Prom
     const shift = ch !== ch.toLowerCase();
     const def = keyDef(ch, shift);
     const init = { key: ch, code: def.code, keyCode: def.keyCode, which: def.keyCode, shiftKey: shift };
-    const target = (page.document as any).activeElement || el;
+    const target = focusedElement(page.document) || el;
     if (fire(page, target, 'KeyboardEvent', 'keydown', init)
       && fire(page, target, 'KeyboardEvent', 'keypress', { ...init, charCode: ch.codePointAt(0), keyCode: ch.codePointAt(0) })) {
       const editable = activeEditable(page);
@@ -361,7 +351,7 @@ async function typeText(page: MemoraPage, el: MemoraElement, text: string): Prom
     fire(page, target, 'KeyboardEvent', 'keyup', init);
   }
   // Browsers commit the value (change) on blur; agents read the page right after typing
-  if (el.isConnected && currentText(el) !== before && el.localName !== 'div') fire(page, el, 'Event', 'change', { cancelable: false });
+  if (el.isConnected && currentText(el) !== before && el.localName !== 'div') fire(page, el, 'Event', 'change', { cancelable: false, composed: false });
 }
 
 function selectElementFor(el: MemoraElement): MemoraElement | null {
@@ -398,12 +388,9 @@ async function selectOptions(page: MemoraPage, el: MemoraElement, wanted: string
     chosen.push(match);
   }
   focusElement(page, select);
-  for (const o of options) {
-    if (chosen.includes(o)) setAttr(o, 'selected', '');
-    else removeAttr(o, 'selected');
-  }
+  choose(select, chosen);
   fire(page, select, 'Event', 'input', { cancelable: false });
-  fire(page, select, 'Event', 'change', { cancelable: false });
+  fire(page, select, 'Event', 'change', { cancelable: false, composed: false });
 }
 
 function checkable(el: MemoraElement): { el: MemoraElement; kind: 'checkbox' | 'radio' | 'aria' } {
@@ -478,8 +465,9 @@ async function drag(page: MemoraPage, source: MemoraElement, dest: MemoraElement
     const f = focusTargetFor(source);
     if (f) focusElement(page, f);
   }
-  fire(page, source, 'PointerEvent', 'pointermove', { ...from, buttons: 1 });
-  fire(page, source, 'MouseEvent', 'mousemove', { ...from, buttons: 1 });
+  const held = pointerTarget(page, source, { ...from, buttons: 1 });
+  fire(page, held, 'PointerEvent', 'pointermove', { ...from, buttons: 1 });
+  fire(page, held, 'MouseEvent', 'mousemove', { ...from, buttons: 1 });
 
   const dragged = ancestors(source).find(isDraggable);
   const dataTransfer = page.sandbox.evaluateRaw('new DataTransfer()');
@@ -489,6 +477,7 @@ async function drag(page: MemoraPage, source: MemoraElement, dest: MemoraElement
     if (fire(page, dragged, 'DragEvent', 'dragstart', dragInit(from))) {
       // the pointer stream is taken over by the drag
       fire(page, source, 'PointerEvent', 'pointercancel', { ...from, buttons: 0, cancelable: false });
+      pointerUp(page.document, (el, type) => { fire(page, el, 'PointerEvent', type, { ...from, buttons: 0, cancelable: false }); });
       fire(page, dragged, 'DragEvent', 'drag', dragInit(from));
       fire(page, dest, 'DragEvent', 'dragenter', dragInit(to));
       // A drop target accepts by cancelling dragover; otherwise nothing is dropped
@@ -502,11 +491,13 @@ async function drag(page: MemoraPage, source: MemoraElement, dest: MemoraElement
       }
       fire(page, dragged, 'DragEvent', 'dragend', dragInit(to, { buttons: 0 }));
       hoverState.set(page, dest);
+      (page.document as any).__memoraHover = dest;
       return;
     }
   }
   // Not draggable (or dragstart cancelled): a plain mouse drag
-  hover(page, dest, {});
+  hover(page, dest, { buttons: 1 });
+  dest = pointerTarget(page, dest, { ...to, buttons: 1 });
   fire(page, dest, 'PointerEvent', 'pointermove', { ...to, buttons: 1 });
   fire(page, dest, 'MouseEvent', 'mousemove', { ...to, buttons: 1 });
   fire(page, dest, 'PointerEvent', 'pointerup', { ...to, button: 0, buttons: 0 });
@@ -562,7 +553,8 @@ export async function performAction(
     case 'press': {
       const key = opts.key ?? text;
       if (!key) throw new Error('press needs a key, e.g. "Enter" or "Control+A"');
-      if (el) focusElement(page, el);
+      // On the page itself the key goes to what has the focus
+      if (el && el !== page.document.body && el !== page.document.documentElement) focusElement(page, el);
       return pressKey(page, key);
     }
     case 'select': {

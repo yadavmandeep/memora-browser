@@ -6,7 +6,7 @@ This package lets you drive Orbis from Python. It is small, it has no dependenci
 
 [![PyPI](https://img.shields.io/pypi/v/memora-orbis.svg?color=brightgreen)](https://pypi.org/project/memora-orbis/)
 [![npm version](https://img.shields.io/npm/v/@memoracompany/memora-orbis.svg?color=blue)](https://www.npmjs.com/package/@memoracompany/memora-orbis)
-[![Changelog](https://img.shields.io/badge/changelog-v0.5.3-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/changelog-v0.6.0-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
 
 - Website: [memora.company/orbis](https://memora.company/orbis)
 - Documentation: [memora.company/orbis/docs](https://memora.company/orbis/docs)
@@ -18,23 +18,24 @@ This package lets you drive Orbis from Python. It is small, it has no dependenci
 
 ## Benchmarks
 
-**7X faster and 12X less memory than Chrome in our local benchmarks.**
+**8X faster and 18X less memory than Chrome in our local benchmarks.**
 
 | | Orbis | Chrome | Edge |
 | :--- | ---: | ---: | ---: |
-| Load: MDN article | **254 ms** | 286 ms | 272 ms |
-| Load: Wikipedia article | **617 ms** | 1,013 ms | 976 ms |
-| Load: Hacker News | **1,057 ms** | 1,354 ms | 1,342 ms |
-| Load: GitHub repository | 900 ms | 765 ms | **730 ms** |
-| Load: memora.company/orbis | **342 ms** | 482 ms | 485 ms |
-| Load: example.com | **70 ms** | 108 ms | 101 ms |
-| Cold start to first local page | **60 ms** | 645 ms | 626 ms |
-| 100 local pages, one tab | **442 ms** | 3,425 ms | 4,399 ms |
-| Memory, 10 tabs open | **87 MB** | 1,067 MB | 1,021 MB |
+| Load: MDN article | **209 ms** | 274 ms | 271 ms |
+| Load: Wikipedia article | **671 ms** | 974 ms | 808 ms |
+| Load: Hacker News | **1,009 ms** | 1,290 ms | 1,276 ms |
+| Load: GitHub repository | 1,004 ms | **671 ms** | 676 ms |
+| Load: memora.company/orbis | **336 ms** | 420 ms | 415 ms |
+| Load: example.com | **73 ms** | 100 ms | 117 ms |
+| Cold start to first local page | **74 ms** | 654 ms | 533 ms |
+| 100 local pages, one tab | **338 ms** | 2,877 ms | 4,216 ms |
+| Memory, 10 tabs open | **92 MB** | 1,080 MB | 1,089 MB |
+| Memory, 20 tabs open | **96 MB** | 1,725 MB | 1,748 MB |
 
-The numbers are for the Orbis server that this package talks to. The first line compares loading 100 local pages and the memory of 10 open tabs. On live sites the network takes most of the time, so the difference is smaller: Orbis 0.5.3 was faster on 5 of the 6. JavaScript was on. One page, memora.company/orbis, logged 1 script error in Orbis; the others had none. Orbis does not load images or draw the page, which Chrome and Edge do, so part of the difference is work it skips. "Load" is the page's load event. By default `goto()` also waits for requests the page starts afterwards, which takes 0.5 to 1.5 more seconds on MDN, Wikipedia, GitHub and memora.company.
+The numbers are for the Orbis server that this package talks to. The first line compares loading 100 local pages and the memory of 20 open tabs, both with small test pages. On live sites the network takes most of the time, so the difference is smaller: Orbis 0.6.0 was faster on 5 of the 6. Heavy live sites also narrow the difference in memory. JavaScript was on. None of the pages logged a script error in Orbis. Orbis does not load images or draw the page, which Chrome and Edge do, so part of the difference is work it skips. "Load" is the page's load event. By default `goto()` also waits for requests the page starts afterwards, which takes 0.5 to 1.5 more seconds on MDN, Wikipedia, GitHub and memora.company.
 
-One Windows 11 laptop, December 2026, median of 3 runs. Network times change from day to day. Cold start is a single run: for Chrome and Edge it includes launching the browser, for Orbis it does not include starting Node.js or importing the package.
+One Windows 11 laptop, January 2027, median of 3 runs. Network times change from day to day. Cold start is a single run: for Chrome and Edge it includes launching the browser, for Orbis it does not include starting Node.js or importing the package.
 
 **Full reports:** [live websites](https://github.com/memora-company/memora-orbis/blob/main/reports/real-world-benchmark.md) · [speed and memory](https://github.com/memora-company/memora-orbis/blob/main/reports/benchmark-comparison.md) · [747 test cases in 44 suites](https://github.com/memora-company/memora-orbis/blob/main/reports/latest-report.md) · [how to run them yourself](https://github.com/memora-company/memora-orbis/blob/main/docs/testing-and-benchmarks.md)
 
@@ -48,7 +49,7 @@ One Windows 11 laptop, December 2026, median of 3 runs. Network times change fro
 - [Errors](#errors)
 - [Browser-Use and LangChain](#browser-use-and-langchain)
 - [The other 47 tools](#the-other-47-tools)
-- [What's new in 0.5](#whats-new-in-05)
+- [What's new in 0.6](#whats-new-in-06)
 - [Running it in production](#running-it-in-production)
 - [More documentation](#more-documentation)
 - [License](#license)
@@ -209,7 +210,7 @@ text, ctx = a2a("tabs", {"action": "list"}, ctx)   # same browser session
 
 Each `contextId` is its own browser session. The full tool list is in the [MCP server guide](https://github.com/memora-company/memora-orbis/blob/main/docs/mcp.md#tool-reference).
 
-## What's new in 0.5
+## What's new in 0.6
 
 Existing Python code keeps working, so upgrading is one line:
 
@@ -217,7 +218,50 @@ Existing Python code keeps working, so upgrading is one line:
 pip install --upgrade memora-orbis
 ```
 
-Upgrade the server to 0.5.3 at the same time. Most of the news is on the server side.
+Upgrade the server to 0.6.0 at the same time. The news is on the server side: see [what can change for you](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md#upgrading-from-053-to-060).
+
+The engine follows browser rules much more closely, so more pages work without Chrome. It is also faster than 0.5.3 and uses less memory.
+
+### Speed and memory
+
+| | 0.5.3 | 0.6.0 | Chrome 159 |
+| :--- | ---: | ---: | ---: |
+| 100 local pages, one tab | 345 ms | **325 ms** | 2,877 ms |
+| Memory, 10 tabs open | 93 MB | **89 MB** | 1,080 MB |
+
+The two Orbis versions were measured side by side on one Windows 11 laptop, and the numbers are approximate. Chrome's come from the separate run under [Benchmarks](#benchmarks), where 0.6.0 took 338 ms and 92 MB. Orbis now builds the parts of a page only when something uses them, and reads documents, scripts and stylesheets with less work per request.
+
+### Security and network
+
+- **CORS:** a page can read another site's answer only if that site allows it. `--no-cors` turns this and the cookie rules off.
+- **`SameSite` cookies** are enforced, and cookies for a whole public suffix such as `github.io` are refused.
+- `Referer`, `Origin` and `Sec-Fetch-Site` are sent as in Chrome for links, forms, scripts and page requests.
+- An `Authorization` header is not passed on when a request is redirected to another origin.
+
+### Forms and input
+
+- Values typed into React and Vue forms stay, on every way to fill a field.
+- Forms are checked before they are sent: `required`, `pattern`, `min`, `max`, `setCustomValidity()` and the rest.
+- `click()` in page code follows links, checks boxes, and submits or resets forms.
+- Text selection, number and date inputs, `FormData` and form-associated custom elements work as in browsers.
+
+### Page scripts
+
+- Scripts run while the page is read, and `document.write()` works.
+- Session history and `location` behave as in browsers, also in frames.
+- Errors reach the page through `window.onerror` and `unhandledrejection`.
+- Pages find XPath, `<dialog>`, popovers, `cookieStore`, `element.animate()`, `IntersectionObserver`, `ResizeObserver`, `Range` and `Selection`.
+- Web components: customized built-ins, slots, declarative shadow roots and `ElementInternals`.
+
+### Styles and text
+
+- `getComputedStyle()` answers from the page's stylesheets, with inheritance, custom properties and `calc()`.
+- Page code can read and change stylesheets, and use selectors such as `:has()` and `:is()`.
+- `innerText` is the text a user would see, without what CSS hides.
+
+Canvas drawing, real layout and media playback are still not part of the native engine: see [Limitations](https://github.com/memora-company/memora-orbis/blob/main/docs/limitations.md). Every change is in the [changelog](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md).
+
+### Earlier versions
 
 0.5.3:
 

@@ -163,7 +163,8 @@ try {
 } finally {
   (await orbis('daemon', 'stop', '--all'));
   server.close();
-  fs.rmSync(dir, { recursive: true, force: true });
+  // The daemons that just stopped may still hold their files (Windows)
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }
 
 console.log(`\n${passed} passed\n`);

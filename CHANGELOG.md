@@ -6,6 +6,100 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [0.6.0] - 2027-01-01
+
+The native engine follows browser rules much more closely. Some of them can change a setup that works today: read [Upgrading from 0.5.3 to 0.6.0](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md#upgrading-from-053-to-060) first.
+
+### Added
+- **CORS on the native engine, on by default.** What a page requests with `fetch()`, `XMLHttpRequest`, `EventSource`, `sendBeacon()`, module scripts and `<script crossorigin>` follows the rules of browsers: another origin's answer is readable only if that origin allows it, with preflights, `mode`, `credentials` and `redirect`. Before, any page could read any site with the cookies of the session. The console says why a request was blocked.
+- **`SameSite` cookies on the native engine, on by default.** `Strict`, `Lax` and `None` are enforced; a cookie without the attribute counts as `Lax`. The attribute is kept in saved sessions and over CDP, WebDriver and the switch to Chrome.
+- `Referer` (with the page's referrer policy), `Origin` and `Sec-Fetch-Site` are sent as in Chrome for links, forms, scripts and page requests.
+- `--no-cors` / `network.cors: false` turns these rules off.
+- **XPath for page code:** `document.evaluate()`, `createExpression()`, `XPathEvaluator`, `XPathResult`, with namespaces.
+- **Elements as variables:** `<div id="menu">` is `window.menu`, a control of a form is `form.email`, a form of the document is `document.search`.
+- **`<dialog>`:** `show()`, `showModal()`, `close()`, `requestClose()`, `returnValue`, `:modal`, `<form method="dialog">` and Escape, with the events of browsers. A closed dialog is hidden.
+- `cookieStore` with change events (secure pages), `new Audio()` and the members of `<audio>` and `<video>` (nothing is played: `play()` is rejected as in a browser without a matching codec), `form.reset()`, `defaultSelected`, `iframe.sandbox`, `delegatesFocus`, `shadowRoot.activeElement`, `ToggleEvent`, `CSSStyleDeclaration`, and `classList =`, `relList =`, `part =`, `style =`.
+- **Form checks:** `checkValidity()`, `reportValidity()`, `setCustomValidity()`, `validity`, `validationMessage`, `willValidate`, and `:valid`, `:invalid`, `:in-range`, `:out-of-range`.
+- **Text fields and typed inputs:** `selectionStart`, `selectionEnd`, `selectionDirection`, `setSelectionRange()`, `setRangeText()` and the `select` event; `valueAsNumber`, `valueAsDate`, `stepUp()`, `stepDown()`; `select.add()`, `remove()`, `item()` and `length`.
+- **Errors reach the page:** `window.onerror`, `unhandledrejection` and `rejectionhandled`. An error the page handles is not written to the log.
+- `Range`, `Selection`, `TreeWalker`, `NodeIterator`, `DOMParser` and `XMLSerializer` for XML, `FileReader`, `localStorage.name = value`, and the selectors of CSS Selectors 4 that need no layout (`:has()`, `:is()`, `:where()`, `:nth-child(… of …)`, `:dir()`, `:lang()`).
+- **Forms:** the `formdata` event and `FormDataEvent`, `new FormData(form, submitter)`, `text/plain` forms, `target` of forms and links that names a frame, `select.options` that can be written to (`options[0] = new Option(…)`, `options.length = 0`, `add()`, `selectedIndex`), `form[0]`, `select[0]` and `autocomplete`.
+- `document.elementFromPoint()` and `elementsFromPoint()` answer from the estimated layout.
+- **Scripts run while the page is read**, as in browsers: each one sees the elements above it and none below. `document.write()`, `writeln()`, `open()` and `close()` work, while the page loads and later, also for frames that a page writes.
+- **`getComputedStyle()` works out every property** from the stylesheets, inheritance, custom properties, `calc()` and the browser's own defaults. `document.styleSheets`, `insertRule()`, `deleteRule()`, `new CSSStyleSheet()` and `adoptedStyleSheets` can be read and changed by page code, and `CSS.supports()` and `CSS.escape()` answer as browsers do.
+- **Web components:** customized built-ins (`is="…"`), form-associated elements with `ElementInternals`, `slotchange`, `slot.assign()`, declarative and clonable shadow roots, `setHTMLUnsafe()`, `getHTML()`, scoped registries, `:state()` and the Tab order through shadow trees.
+- **Popovers and button commands:** `showPopover()`, `popovertarget`, `command` and `commandfor`, with light dismiss and Escape.
+- **`element.animate()`** and the Web Animations API. Values change with time as in a browser; nothing is drawn. CSS transitions and animations do not run.
+- `IntersectionObserver` and `ResizeObserver` with margins, thresholds and real entries, `FontFace` and `document.fonts`, pointer capture, the table API (`rows`, `insertRow()`…), every stream class, `console.table()`, `group()`, `time()` and `count()`, `window.event`, and text edits with `document.execCommand()`.
+- **Requests in `performance`:** `getEntriesByType('resource')` and `PerformanceObserver` list scripts, stylesheets, `fetch()` and `XMLHttpRequest`, with sizes and times only where the server allows it.
+- `import()` in classic scripts, module addresses relative to the script file, `performance.timing`, the `navigation` entry, `DOMPoint`, `DOMRect`, `DOMQuad` and `DOMMatrix`.
+- **`moveBefore()`**: moves a node and keeps its focus, frames and open dialogs, with `connectedMoveCallback` for custom elements. `outerText`, and attributes of processing instructions.
+- **Text tracks of `<video>`:** `textTracks`, `addTextTrack()`, `track.track`, `VTTCue`. Subtitle files are not loaded. Pages that looked for them stopped with an error.
+- `canvas.getContext()` answers `null`, `toDataURL()` `data:,` and `toBlob()` `null`, as browsers do when they cannot draw. The functions were missing, and some pages drew themselves again and again until their script was stopped.
+
+### Fixed
+- **`<base href>` counts for `link.href`**, and frames without an address of their own resolve addresses as the page around them does.
+- **`Object.defineProperty(window, name, { writable: false })` lost the value** of the property. Consent managers and other scripts that protect a function this way stopped the page's code after them.
+- **What a page draws with `requestAnimationFrame()` or `requestIdleCallback()` is waited for**, like its short timers. Before, the page could be read without it.
+- **`innerText` is the text that is shown**, with line breaks between blocks, tabs between table cells, collapsed spaces and `text-transform`, and without what CSS hides. Before, it was `textContent`. Writing it turns line breaks into `<br>`.
+- **Pages that change and measure in turns are faster.** A new node or a written attribute made the engine match every CSS rule against every element again. Now only the rules whose answer can change are asked again. On a recorded news page with 3,000 such rules this took a third off the processor time.
+- **The `load` event of a script comes right after the script.** Other scripts and timers could run in between, and `document.currentScript` was still set.
+- **`<details name="…">`**: only one of a group is open. `toggle` fires however `open` was changed, a fragment of the address opens the `<details>` it is in, and Enter and Space work on `<summary>`.
+- A button replaces the `submit()` its click listener called, and a form taken out of the page by a `formdata` listener is not sent.
+- `document.name` finds `<object>` by `id` and `<img>` by both, `document.body` can be assigned, and `document.title` follows the rules for SVG and XML.
+- `touchstart`, `touchmove` and `wheel` listeners on the window, document and body are passive unless the page says otherwise, and pages can detect the `passive` option.
+- Members of DOM classes called on a wrong object, or with too few arguments, throw the `TypeError` of the page, and are listed by `for…in` as in browsers.
+- **Large pages are faster:** the address of every link was worked out with a search through the whole document (4.5 of 9 seconds on one page), and repeated `getElementById()` and simple `querySelector()` calls are answered from an index.
+- **Session history is that of browsers:** `history.state`, `pushState()`, `go()`, `hashchange` and entries of frames, in the order and with the events of the HTML Standard.
+- **Handlers written as attributes** (`onclick="…"`) and as properties exist for every event, also on `<body>` for the window, keep their place among the listeners and can stop the default action.
+- **A page could end the Orbis process** by calling a method of a stream on a wrong object, and objects of Node.js reached page code through stream callbacks.
+- `Array.isArray()` no longer takes the result of `querySelectorAll()` for an array, and arrays the engine hands to a page belong to the page.
+- `checkVisibility()` honours its options, and `composedPath()` and `relatedTarget` hide what is in a closed shadow tree.
+- A server that ends HTTP/2 connections (`GOAWAY`) is asked again over HTTP/1.1. A failed `import()` rejects with a `TypeError`.
+- A script tag with an empty `src` fires `error` and no longer runs its text.
+- **Clicks made by page scripts do something.** `click()` and a dispatched `MouseEvent` ran the listeners only. Now they follow the link, check the box, submit or reset the form, open `<details>` and pass from a label to its control, as in browsers. Engine clicks use the same code: a click on a label reaches its control, links to a place in the page change `location.hash`, and `javascript:` links run.
+- **`location` can be assigned.** `location = url`, `location.hash`, `search`, `pathname` and the other parts had no effect. A new hash changes the address without a page load and fires `popstate` and `hashchange`. `history.back()` answers in a later task, as in browsers.
+- Events of the engine are instances of the page's classes (`PointerEvent`, `FocusEvent`, `KeyboardEvent`...) with `isTrusted`; before, many were plain objects.
+- `textContent` left HTML comments in, `textarea.value` was empty until something was typed, and `Object.keys(element.dataset)` and `delete element.dataset.x` did not work.
+- `focus()` does nothing on elements that cannot have the focus, are hidden, disabled or inert. `document.activeElement` is the host for an element in a shadow tree.
+- `getComputedStyle()` follows the element and cannot be written to. SVG elements are `SVGElement`, not `HTMLElement`, and `createElementNS()` keeps the namespace.
+- `form.submit()` and links clicked in scripts of `page.evaluate()` (CDP) and `executeScript` (WebDriver) navigate.
+- **`import-session` lost cookies.** Cookies with an expiry date were dropped, because seconds were read as milliseconds, and `#HttpOnly_` lines of Netscape files were skipped as comments.
+- **Filled fields reach React.** On the native engine, `fill`, `memora_fill_form`, `page.type()`, `fillForm()` and Playwright's `fill()` put text into a field that React did not notice: it disappeared with the next render, while Orbis reported success. Checkboxes in `fillForm()` had the same problem. `act('type')` worked, but React's `onChange` ran twice per key; now it runs once.
+- `HTMLInputElement.prototype` has its own `value` and `checked`, and `HTMLTextAreaElement`, `HTMLSelectElement` and `HTMLOptionElement` their own `value`. Scripts that take the native setter from there failed before.
+- **Text in windows-1252 on Node.js 20:** curly quotes, dashes and the euro sign in pages, documents and forms of that encoding were read as control characters. Node.js 22 was not affected.
+- **Pages with slow API calls are not read too early.** The Chrome engine waits up to 6 seconds (before: 1.5) for the calls a page load or an action started, and for the calls their answers lead to. The native engine waits up to 5 seconds after an action (before: 2). A request that a server holds open delays only the first visit.
+- **Two frames that used each other's window could stop a page**: each ran the other's promise queue until the stack was full.
+- A `form="id"` attribute decides the form of a control also when the control is inside another form, and `atob()` and `btoa()` refuse invalid text.
+- **Forms around table rows** (`<table><form><tr>…`) own their fields. Before, they were sent empty.
+- **A form sent inside a frame** fires `load` on the frame element, so that pages waiting for the answer go on.
+- What a form sends follows the HTML Standard: no fields of a disabled `<fieldset>`, no disabled options, the coordinates of an image button, line breaks as CRLF, `formaction=""` as the address of the page, and names and texts in the encoding of the page.
+- Of several radio buttons checked in the HTML only the last one is. `selected` and `checked` follow the user and scripts: writing the attribute later changes only what `reset()` restores.
+- `document.title` has no extra white space, and `Object.prototype.toString.call()` gives `[object HTMLInputElement]`, `[object Window]` and so on, not `[object Object]`.
+- A click on a link or other interactive content inside a `<label>` no longer clicks the control of the label.
+- Text and XML files in a frame are documents the page can read.
+
+### Changed
+- Redirects of page requests are followed one by one: each hop passes the firewall and robots.txt, and its cookies are kept.
+- Calls to `goto()` count as the user's own navigation: all cookies of the site are sent, and no `Referer`.
+- `fillForm()` fires no events for a checkbox or radio button that already has the wanted state, and fires `click` when it changes one, as in browsers.
+- `'oninput' in document`, `'onclick' in element` and the like are true for the events the engine fires.
+- Node.js 20.19 or newer is required (before: 20.0), because of css-select 7.
+- **A form with invalid fields is not sent** by a click on its button, by Enter or by `requestSubmit()`, as in browsers. The page console says which field and why. `novalidate`, `formnovalidate`, `form.submit()` and the engine's own `submitForm()` send it anyway.
+- Elements only have the properties of their class: `'value' in div` is false. An unknown element is an `HTMLUnknownElement`.
+- `querySelector()` throws `SyntaxError` for an invalid selector, `removeChild()` throws when the node is not a child, `innerHTML` keeps comments, and `children`, `childNodes` and `getElementsBy…()` follow the document.
+- `getAttribute('value')` and `hasAttribute('checked')` in page code return what the HTML says, not what the user entered. `input.value` is cleaned as in browsers: an invalid number or date is empty.
+- `load` waits for the frames of a page.
+- Enter in a field sends a form without a submit button only if it has one text field, as in browsers. Use `form.requestSubmit()` or the engine's `submitForm()` for the others.
+- Pages load about 5 % faster than in 0.5.3 and take less memory, although each page has more APIs (100 local pages: about 325 ms against 345 ms; 10 open tabs: 89 MB against 93 MB, both versions measured on the same machine). What a page does not use (history, events, Node's own fetch library) is now made only when it is first needed.
+
+### Security
+- An `Authorization` header is not passed on when a navigation or resource is redirected to another origin.
+- Cookies for a whole public suffix (`Domain=com`, `Domain=github.io`) are refused.
+- `ws`, `parse5` and `css-select` are updated to versions without known vulnerabilities (`npm audit --omit=dev` reported 5 affected packages).
+
+---
+
 ## [0.5.3] - 2026-12-30
 
 ### Added

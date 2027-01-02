@@ -4,7 +4,7 @@
 
 ---
 
-## 📊 Current State Summary — Kya Hai Abhi
+## 📊 Current State Summary — What Exists Today
 
 Orbis is **NOT** a traditional desktop browser. It's an **agent-native headless browser engine** — think Playwright but built specifically for LLMs.
 
@@ -32,7 +32,7 @@ Orbis is **NOT** a traditional desktop browser. It's an **agent-native headless 
 | CLI Tool (`serve`, `fetch`, `--mcp`) | **Done** |
 
 > [!IMPORTANT]
-> Orbis is already **ahead of most competitors** in agent-native design. The AXTree distillation, MCP server, speculative branching, and dual-engine architecture are features that Browserbase/Steel/Browserless don't natively offer. The question isn't "kya banaye" — it's "kya nahi banaye aur kahan double down karein."
+> Orbis is already **ahead of most competitors** in agent-native design. The AXTree distillation, MCP server, speculative branching, and dual-engine architecture are features that Browserbase/Steel/Browserless don't natively offer. The question isn't "what should we build" — it's "what should we not build, and where should we double down."
 
 ---
 
@@ -52,9 +52,9 @@ Orbis is **NOT** a traditional desktop browser. It's an **agent-native headless 
 
 ---
 
-## 🎯 Feature Analysis — Kya Add Karein, Kya Nahi
+## 🎯 Feature Analysis — What to Add and What Not To
 
-### TIER 1 — HIGH DEMAND + HIGH IMPACT (Pehle Banao)
+### TIER 1 — HIGH DEMAND + HIGH IMPACT (Build First)
 
 ---
 
@@ -149,7 +149,7 @@ This is where the **real money** is. Browserbase raised $50M+, Steel has enterpr
 
 ### 3. 🔒 Prompt Injection Firewall (Security)
 
-> **Status: ✅ Built (2026-11-01).** Saare 5 parts implement ho gaye — design, usage aur limitations [PROMPT_INJECTION_FIREWALL.md](PROMPT_INJECTION_FIREWALL.md) mein. Code: `src/firewall/`. Tests: `npm run test:firewall` (47 pass). Default off; `--firewall standard|strict` se on hota hai. "Tamper-proof" ki jagah honest term **tamper-evident** hai (HMAC hash chain; truncation sirf external head-hash se pakdi jaati hai). Detection measure ho gaya (§12.1): Lakera attacks 54.5%, deepset 7.6% flag hote hain; benign text aur normal pages par 0% false positive. Recall kam hai — website par "X% detection" claim mat karna; real protection gates + domain rules hain.
+> **Status: ✅ Built (2026-11-01).** All 5 parts are implemented. Design, usage and limitations are in [PROMPT_INJECTION_FIREWALL.md](PROMPT_INJECTION_FIREWALL.md). Code: `src/firewall/`. Tests: `npm run test:firewall` (47 pass). Off by default; `--firewall standard|strict` turns it on. The honest term is **tamper-evident**, not "tamper-proof" (HMAC hash chain; truncation is only caught with an external head hash). Detection has been measured (§12.1): 54.5% of the Lakera attacks and 7.6% of deepset are flagged, with 0% false positives on benign text and normal pages. Recall is low, so do not claim "X% detection" on the website; the real protection is the gates and the domain rules.
 
 **Market Demand: 🟠 HIGH**
 
@@ -279,7 +279,7 @@ const orchestrator = await browser.createWorkflow({
 
 ---
 
-### TIER 2 — MEDIUM DEMAND + GOOD DIFFERENTIATORS (Uske Baad)
+### TIER 2 — MEDIUM DEMAND + GOOD DIFFERENTIATORS (Build Next)
 
 ---
 
@@ -412,7 +412,7 @@ steps:
 
 ---
 
-### TIER 3 — EMERGING / NICHE (Future Mein Consider Karo)
+### TIER 3 — EMERGING / NICHE (Consider Later)
 
 ---
 
@@ -487,7 +487,7 @@ steps:
 
 ---
 
-## ❌ Kya NAH Banana Chahiye (Honest Assessment)
+## ❌ What NOT to Build (Honest Assessment)
 
 | Feature | Why NOT |
 |---------|---------|
@@ -587,14 +587,14 @@ flowchart TD
 
 **Orbis's Unique Moat:**
 1. **95% token reduction** — no competitor does semantic distillation this well
-2. **7X faster and 12X less memory than Chrome in our local benchmarks** (0.5.3)
+2. **8X faster and 18X less memory than Chrome in our local benchmarks** (0.6.0, 20 tabs)
 3. **Native MCP** — competitors need Stagehand or custom adapters
 4. **Speculative branching** — `page.fork()` is unique in the market
 5. **Dual engine** — graceful fallback to Chrome when needed
 6. **Already has adapters** — Browser-Use, LangChain, Stagehand integration done
 
 > [!CAUTION]
-> **Biggest risk**: Vision mode aur Cloud Fleet ke bina, enterprise buyers Browserbase/Steel choose karenge kyunki woh "complete solution" dete hain. Orbis technically better hai, but missing features mean lost deals.
+> **Biggest risk**: Without vision mode and Cloud Fleet, enterprise buyers will choose Browserbase or Steel because they offer a "complete solution". Orbis is technically better, but missing features mean lost deals.
 
 ---
 

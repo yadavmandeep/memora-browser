@@ -6,7 +6,7 @@ It does not draw pixels, so it starts fast and uses little memory. Playwright, P
 
 [![npm version](https://img.shields.io/npm/v/@memoracompany/memora-orbis.svg?color=blue)](https://www.npmjs.com/package/@memoracompany/memora-orbis)
 [![PyPI](https://img.shields.io/pypi/v/memora-orbis.svg?color=brightgreen)](https://pypi.org/project/memora-orbis/)
-[![Changelog](https://img.shields.io/badge/changelog-v0.5.3-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/changelog-v0.6.0-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md)
 [![MCP](https://img.shields.io/badge/MCP-47%20tools-teal.svg)](#use-it-from-an-mcp-client)
 [![License](https://img.shields.io/badge/license-Commercial%20%26%20Community%20Evaluation-blue.svg)](https://github.com/memora-company/memora-orbis/blob/main/LICENSE.md)
 
@@ -24,23 +24,24 @@ It does not draw pixels, so it starts fast and uses little memory. Playwright, P
 
 ## Benchmarks
 
-**7X faster and 12X less memory than Chrome in our local benchmarks.**
+**8X faster and 18X less memory than Chrome in our local benchmarks.**
 
 | | Orbis | Chrome | Edge |
 | :--- | ---: | ---: | ---: |
-| Load: MDN article | **254 ms** | 286 ms | 272 ms |
-| Load: Wikipedia article | **617 ms** | 1,013 ms | 976 ms |
-| Load: Hacker News | **1,057 ms** | 1,354 ms | 1,342 ms |
-| Load: GitHub repository | 900 ms | 765 ms | **730 ms** |
-| Load: memora.company/orbis | **342 ms** | 482 ms | 485 ms |
-| Load: example.com | **70 ms** | 108 ms | 101 ms |
-| Cold start to first local page | **60 ms** | 645 ms | 626 ms |
-| 100 local pages, one tab | **442 ms** | 3,425 ms | 4,399 ms |
-| Memory, 10 tabs open | **87 MB** | 1,067 MB | 1,021 MB |
+| Load: MDN article | **209 ms** | 274 ms | 271 ms |
+| Load: Wikipedia article | **671 ms** | 974 ms | 808 ms |
+| Load: Hacker News | **1,009 ms** | 1,290 ms | 1,276 ms |
+| Load: GitHub repository | 1,004 ms | **671 ms** | 676 ms |
+| Load: memora.company/orbis | **336 ms** | 420 ms | 415 ms |
+| Load: example.com | **73 ms** | 100 ms | 117 ms |
+| Cold start to first local page | **74 ms** | 654 ms | 533 ms |
+| 100 local pages, one tab | **338 ms** | 2,877 ms | 4,216 ms |
+| Memory, 10 tabs open | **92 MB** | 1,080 MB | 1,089 MB |
+| Memory, 20 tabs open | **96 MB** | 1,725 MB | 1,748 MB |
 
-The first line compares loading 100 local pages and the memory of 10 open tabs. On live sites the network takes most of the time, so the difference is smaller: Orbis 0.5.3 was faster on 5 of the 6. JavaScript was on. One page, memora.company/orbis, logged 1 script error in Orbis; the others had none. Orbis does not load images or draw the page, which Chrome and Edge do, so part of the difference is work it skips. "Load" is the page's load event. By default `goto()` also waits for requests the page starts afterwards, which takes 0.5 to 1.5 more seconds on MDN, Wikipedia, GitHub and memora.company.
+The first line compares loading 100 local pages and the memory of 20 open tabs, both with small test pages. On live sites the network takes most of the time, so the difference is smaller: Orbis 0.6.0 was faster on 5 of the 6. Heavy live sites also narrow the difference in memory. JavaScript was on. None of the pages logged a script error in Orbis. Orbis does not load images or draw the page, which Chrome and Edge do, so part of the difference is work it skips. "Load" is the page's load event. By default `goto()` also waits for requests the page starts afterwards, which takes 0.5 to 1.5 more seconds on MDN, Wikipedia, GitHub and memora.company.
 
-One Windows 11 laptop, December 2026, median of 3 runs. Network times change from day to day. Cold start is a single run: for Chrome and Edge it includes launching the browser, for Orbis it does not include starting Node.js or importing the package.
+One Windows 11 laptop, January 2027, median of 3 runs. Network times change from day to day. Cold start is a single run: for Chrome and Edge it includes launching the browser, for Orbis it does not include starting Node.js or importing the package.
 
 **Full reports:** [live websites](https://github.com/memora-company/memora-orbis/blob/main/reports/real-world-benchmark.md) · [speed and memory](https://github.com/memora-company/memora-orbis/blob/main/reports/benchmark-comparison.md) · [747 test cases in 44 suites](https://github.com/memora-company/memora-orbis/blob/main/reports/latest-report.md) · [how to run them yourself](https://github.com/memora-company/memora-orbis/blob/main/docs/testing-and-benchmarks.md)
 
@@ -67,6 +68,7 @@ A model can read that in a few hundred tokens. It does not need to guess selecto
 - [Benchmarks](#benchmarks)
 - [Install](#install)
 - [Quick start](#quick-start)
+- [What's new in 0.6](#whats-new-in-06)
 - [What's new in 0.5](#whats-new-in-05)
 - [Tokens and features](#tokens-and-features)
 - [Use it from an MCP client](#use-it-from-an-mcp-client)
@@ -91,7 +93,7 @@ A model can read that in a few hundred tokens. It does not need to guess selecto
 
 ## Install
 
-You need Node.js 20 or newer. It is tested on Node 20 and 22. Chrome or Edge is optional; see [What Orbis does not do](#what-orbis-does-not-do) for when Orbis uses it.
+You need Node.js 20.19 or newer. It is tested on Node 20 and 22. Chrome or Edge is optional; see [What Orbis does not do](#what-orbis-does-not-do) for when Orbis uses it.
 
 ```bash
 npm install @memoracompany/memora-orbis      # in a project
@@ -121,6 +123,49 @@ orbis --port 9222
 ```
 
 Stealth is on by default. Pass `--no-stealth` to turn it off.
+
+## What's new in 0.6
+
+**0.6.0** makes the native engine follow browser rules much more closely, so more pages work without Chrome. It is also faster than 0.5.3 and uses less memory. Read [what can change for you](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md#upgrading-from-053-to-060) before you upgrade.
+
+### Speed and memory
+
+| | 0.5.3 | 0.6.0 | Chrome 159 |
+| :--- | ---: | ---: | ---: |
+| 100 local pages, one tab | 345 ms | **325 ms** | 2,877 ms |
+| Memory, 10 tabs open | 93 MB | **89 MB** | 1,080 MB |
+
+The two Orbis versions were measured side by side on one Windows 11 laptop, and the numbers are approximate. Chrome's come from the separate run under [Benchmarks](#benchmarks), where 0.6.0 took 338 ms and 92 MB. Orbis now builds the parts of a page only when something uses them, and reads documents, scripts and stylesheets with less work per request.
+
+### Security and network
+
+- **CORS:** a page can read another site's answer only if that site allows it. `--no-cors` turns this and the cookie rules off.
+- **`SameSite` cookies** are enforced, and cookies for a whole public suffix such as `github.io` are refused.
+- `Referer`, `Origin` and `Sec-Fetch-Site` are sent as in Chrome for links, forms, scripts and page requests.
+- An `Authorization` header is not passed on when a request is redirected to another origin.
+
+### Forms and input
+
+- Values typed into React and Vue forms stay, on every way to fill a field.
+- Forms are checked before they are sent: `required`, `pattern`, `min`, `max`, `setCustomValidity()` and the rest.
+- `click()` in page code follows links, checks boxes, and submits or resets forms.
+- Text selection, number and date inputs, `FormData` and form-associated custom elements work as in browsers.
+
+### Page scripts
+
+- Scripts run while the page is read, and `document.write()` works.
+- Session history and `location` behave as in browsers, also in frames.
+- Errors reach the page through `window.onerror` and `unhandledrejection`.
+- Pages find XPath, `<dialog>`, popovers, `cookieStore`, `element.animate()`, `IntersectionObserver`, `ResizeObserver`, `Range` and `Selection`.
+- Web components: customized built-ins, slots, declarative shadow roots and `ElementInternals`.
+
+### Styles and text
+
+- `getComputedStyle()` answers from the page's stylesheets, with inheritance, custom properties and `calc()`.
+- Page code can read and change stylesheets, and use selectors such as `:has()` and `:is()`.
+- `innerText` is the text a user would see, without what CSS hides.
+
+Canvas drawing, real layout and media playback are still not part of the native engine: see [What Orbis does not do](#what-orbis-does-not-do). Every change is in the [changelog](https://github.com/memora-company/memora-orbis/blob/main/CHANGELOG.md).
 
 ## What's new in 0.5
 
@@ -512,6 +557,7 @@ orbis --eval https://example.com               # one shot: action map and Markdo
 orbis fetch <url> --dump markdown|html|structured_data|action_map
 orbis --no-stealth                             # stealth off
 orbis --obey-robots --robots-agent MyCrawler   # respect robots.txt
+orbis --no-cors                                # native engine: no CORS and SameSite rules (trusted pages only)
 ```
 
 There are no `--cdp`, `--webdriver`, `--stealth` or `--headless` flags. Every flag: [CLI reference](https://github.com/memora-company/memora-orbis/blob/main/docs/cli-reference.md).
@@ -530,7 +576,7 @@ Orbis servers are meant for trusted networks. Read [Security](https://github.com
 
 ## What Orbis does not do
 
-Orbis does not lay out or paint the page, and it has no shadow DOM. Page scripts do not get `Worker`, `indexedDB` or `EventSource`. It works well on server-rendered pages and pages with a moderate amount of JavaScript. Heavy client-side apps may not work; use `--engine chrome` for those.
+Orbis does not lay out or paint the page: positions and sizes are estimates, a canvas cannot be drawn on, and audio and video do not play. It works well on server-rendered pages and pages with a moderate amount of JavaScript. Heavy client-side apps may not work; use `--engine chrome` for those.
 
 Chrome or Edge is not needed to run Orbis. It is only used when:
 
@@ -571,7 +617,7 @@ Everything here is covered in more depth in the guides. Read them on [memora.com
 | [Use-case cookbook](https://github.com/memora-company/memora-orbis/blob/main/docs/use-cases.md) | copy a full recipe: research agent, RAG ingestion, price monitoring and more |
 | [Limitations and known issues](https://github.com/memora-company/memora-orbis/blob/main/docs/limitations.md) | check whether your site will work |
 | [Troubleshooting and FAQ](https://github.com/memora-company/memora-orbis/blob/main/docs/troubleshooting.md) | fix a common error |
-| [Upgrading](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md) | move between versions, including 0.4.0 to 0.5.0 and 0.5.x to 0.5.3 |
+| [Upgrading](https://github.com/memora-company/memora-orbis/blob/main/docs/upgrading.md) | move between versions, including 0.5.3 to 0.6.0, 0.4.0 to 0.5.0 and 0.5.x to 0.5.3 |
 
 ## Examples
 

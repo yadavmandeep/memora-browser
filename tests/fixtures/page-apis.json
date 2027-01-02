@@ -1,0 +1,1864 @@
+{
+ "xpath //p": [
+  "p",
+  "p2"
+ ],
+ "xpath //P": [
+  "p",
+  "p2"
+ ],
+ "xpath /html/body/div/p[2]": [
+  "p2"
+ ],
+ "xpath //li[last()]": [
+  "l3"
+ ],
+ "xpath //li[position()>1]": [
+  "l2",
+  "l3"
+ ],
+ "xpath //li[2]/preceding-sibling::li": [
+  "l1"
+ ],
+ "xpath //li[2]/following-sibling::node()": [
+  "l3",
+  "#comment"
+ ],
+ "xpath //li[@class]": [
+  "l2"
+ ],
+ "xpath //*[@id=\"d\"]/@*": [
+  "@id=d",
+  "@class=a b",
+  "@data-x-y=1"
+ ],
+ "xpath count(//li)": "3",
+ "xpath string(//p[2])": "y bold",
+ "xpath normalize-space(\"  a   b \")": "a b",
+ "xpath boolean(//zzz)": false,
+ "xpath //svg": [],
+ "xpath //rect": [],
+ "xpath //*[local-name()=\"rect\"]": [
+  "r"
+ ],
+ "xpath //*[name()=\"svg\"]": [
+  "s"
+ ],
+ "xpath name(//p)": "p",
+ "xpath local-name(//p)": "p",
+ "xpath namespace-uri(//p)": "http://www.w3.org/1999/xhtml",
+ "xpath namespace-uri(//*[local-name()=\"rect\"])": "http://www.w3.org/2000/svg",
+ "xpath //p | //li[1]": [
+  "p",
+  "p2",
+  "l1"
+ ],
+ "xpath //li[1] | //p": [
+  "l1",
+  "p",
+  "p2"
+ ],
+ "xpath id(\"p l2\")": [
+  "p",
+  "l2"
+ ],
+ "xpath id(//p/@id)": [
+  "p",
+  "p2"
+ ],
+ "xpath //p[lang(\"en\")]": [],
+ "xpath //p[lang(\"hi\")]": [],
+ "xpath substring(\"12345\", 1.5, 2.6)": "234",
+ "xpath substring(\"12345\", 0, 3)": "12",
+ "xpath substring(\"12345\", 0 div 0, 3)": "",
+ "xpath substring(\"12345\", -42, 1 div 0)": "12345",
+ "xpath substring(\"12345\", 2)": "2345",
+ "xpath translate(\"bar\",\"abc\",\"AB\")": "BAr",
+ "xpath substring-before(\"1999/04\",\"/\")": "1999",
+ "xpath substring-after(\"1999/04\",\"/\")": "04",
+ "xpath concat(\"a\",\"b\",\"c\")": "abc",
+ "xpath contains(\"abc\",\"b\")": true,
+ "xpath starts-with(\"abc\",\"a\")": true,
+ "xpath string-length(\"héé\")": "3",
+ "xpath string-length(\"😀\")": "2",
+ "xpath sum(//li)": "6",
+ "xpath floor(-1.5)": "-2",
+ "xpath ceiling(-1.5)": "-1",
+ "xpath round(-1.5)": "-1",
+ "xpath round(2.5)": "3",
+ "xpath round(-0.2)": "0",
+ "xpath 7 mod 3": "1",
+ "xpath -7 mod 3": "-1",
+ "xpath 7 mod -3": "1",
+ "xpath 1.5 mod 0.5": "0",
+ "xpath 7 div 2": "3.5",
+ "xpath 1 div 0": "Infinity",
+ "xpath -1 div 0": "-Infinity",
+ "xpath 0 div 0": "NaN",
+ "xpath - 3": "-3",
+ "xpath --3": "3",
+ "xpath 3-1": "2",
+ "xpath 1 + 2 * 3": "7",
+ "xpath 2 > 1 > 0": true,
+ "xpath 1 = 1 = 1": true,
+ "xpath \"a\" = \"a\"": true,
+ "xpath \"1\" = 1": true,
+ "xpath //li = 2": true,
+ "xpath //li != 2": true,
+ "xpath //li > 2": true,
+ "xpath true() = \"x\"": true,
+ "xpath //li[. = 2]": [
+  "l2"
+ ],
+ "xpath //li[text()=\"3\"]": [
+  "l3"
+ ],
+ "xpath //comment()": [
+  "#comment"
+ ],
+ "xpath //p/text()": [
+  "#text",
+  "#text"
+ ],
+ "xpath //b/ancestor::*": [
+  "p2",
+  "d",
+  "BODY",
+  "HTML"
+ ],
+ "xpath //b/ancestor::*[1]": [
+  "p2"
+ ],
+ "xpath //b/ancestor-or-self::*[2]": [
+  "p2"
+ ],
+ "xpath //l1": [],
+ "xpath //ul/child::li[1]": [
+  "l1"
+ ],
+ "xpath //ul/descendant::text()": [
+  "#text",
+  "#text",
+  "#text"
+ ],
+ "xpath //b/..": [
+  "p2"
+ ],
+ "xpath //b/../..": [
+  "d"
+ ],
+ "xpath .": [
+  "#document"
+ ],
+ "xpath //li[1]/self::li": [
+  "l1"
+ ],
+ "xpath //li[1]/self::p": [],
+ "xpath //p/parent::div": [
+  "d"
+ ],
+ "xpath /": [
+  "#document"
+ ],
+ "xpath //li[1]/following::p": [],
+ "xpath //li[1]/preceding::p": [
+  "p2",
+  "p"
+ ],
+ "xpath //li[3]/preceding::*[1]": [
+  "l2"
+ ],
+ "xpath (//li)[2]": [
+  "l2"
+ ],
+ "xpath (//li)[last()]": [
+  "l3"
+ ],
+ "xpath //ul/li[1] | //ul/li[1]": [
+  "l1"
+ ],
+ "xpath not(//zzz)": true,
+ "xpath number(\"12.5\")": "12.5",
+ "xpath number(\"abc\")": "NaN",
+ "xpath number(\"\")": "NaN",
+ "xpath number(\" 7 \")": "7",
+ "xpath number(\"1e3\")": "NaN",
+ "xpath number(\"+1\")": "NaN",
+ "xpath number(true())": "1",
+ "xpath string(1 div 3)": "0.333333",
+ "xpath string(1000000000000000000000)": "1.00000e+21",
+ "xpath string(0.0000001)": "1.00000e-7",
+ "xpath string(-0)": "0",
+ "xpath string(true())": "true",
+ "xpath .5": "0.5",
+ "xpath 5.": "5",
+ "xpath //*[@ID=\"p\"]": [
+  "p"
+ ],
+ "xpath //a/@href": [
+  "@href=/x",
+  "@href=#frag",
+  "@href=/next",
+  "@href=javascript:window.jsran=1"
+ ],
+ "xpath //@lang": [
+  "@lang=en-GB",
+  "@lang=hi"
+ ],
+ "xpath //@*[name()=\"title\"]": [
+  "@title=one"
+ ],
+ "xpath //p[@title=\"one\" and not(@lang)]": [
+  "p"
+ ],
+ "xpath //p[@title or @lang]": [
+  "p",
+  "p2"
+ ],
+ "xpath //*[@id=\"s\"]/@viewBox": [
+  "@viewBox=0 0 1 1"
+ ],
+ "xpath //li[position()=2 or position()=3]": [
+  "l2",
+  "l3"
+ ],
+ "xpath //li[2][1]": [
+  "l2"
+ ],
+ "xpath //li[1.0]": [
+  "l1"
+ ],
+ "xpath //li[\"a\"]": [
+  "l1",
+  "l2",
+  "l3"
+ ],
+ "xpath //li[\"\"]": [],
+ "xpath //div//p": [
+  "p",
+  "p2"
+ ],
+ "xpath //ul/*": [
+  "l1",
+  "l2",
+  "l3"
+ ],
+ "xpath html/body/dialog": [
+  "g",
+  "g2",
+  "g3"
+ ],
+ "xpath //dialog//button": [
+  "b",
+  "b2",
+  "ok",
+  "no"
+ ],
+ "xpath $x": "",
+ "xpath //processing-instruction()": [],
+ "xpath //li[position() mod 2 = 1]": [
+  "l1",
+  "l3"
+ ],
+ "xpath string(//zzz)": "",
+ "xpath count(//li/@class)": "1",
+ "xpath string()": "tp{color:red} #cs{display:flex;margin:4px}\nxy bold\n123cs\nl\n\nhi ktwo\nokno\nempty\nlm\nhnjsxb\ntext12\ngpr",
+ "xpath string-length()": "99",
+ "xpath number()": "NaN",
+ "xpath string(1234567)": "1.23457e+6",
+ "xpath string(1.5)": "1.5",
+ "xpath string(0.125)": "0.125",
+ "xpath string(123456.789)": "123457",
+ "xpath sum(\"a\")": "0",
+ "xpath string(//ul)": "123",
+ "xpath string(//comment())": "note",
+ "xpath count(//ul/node())": "4",
+ "xpath substring(\"😀b\", 2)": "\ude00b",
+ "xpath error //[": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string '//[' is not a valid XPath expression.",
+ "xpath error foo()": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string 'foo()' is not a valid XPath expression.",
+ "xpath error count()": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string 'count()' is not a valid XPath expression.",
+ "xpath error lower-case(\"A\")": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string 'lower-case(\"A\")' is not a valid XPath expression.",
+ "xpath error //x:a": "NamespaceError: Failed to execute 'evaluate' on 'Document': The string '//x:a' contains unresolvable namespaces.",
+ "xpath error ": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string '' is not a valid XPath expression.",
+ "xpath error //li[": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string '//li[' is not a valid XPath expression.",
+ "xpath error 1 +": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string '1 +' is not a valid XPath expression.",
+ "xpath error //li]": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string '//li]' is not a valid XPath expression.",
+ "xpath error \"abc": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string '\"abc' is not a valid XPath expression.",
+ "xpath error //foo::li": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string '//foo::li' is not a valid XPath expression.",
+ "xpath error count(1)": "SyntaxError: Failed to execute 'evaluate' on 'Document': Type conversion failed while evaluating the expression.",
+ "xpath error sum(\"a\")": "no error",
+ "xpath error 1 | 2": "SyntaxError: Failed to execute 'evaluate' on 'Document': Type conversion failed while evaluating the expression.",
+ "xpath error //p/1": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string '//p/1' is not a valid XPath expression.",
+ "xpath error concat(\"a\")": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string 'concat(\"a\")' is not a valid XPath expression.",
+ "xpath error true(1)": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string 'true(1)' is not a valid XPath expression.",
+ "xpath error !": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string '!' is not a valid XPath expression.",
+ "xpath error //li[1": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string '//li[1' is not a valid XPath expression.",
+ "xpath error @": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string '@' is not a valid XPath expression.",
+ "xpath error a b": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string 'a b' is not a valid XPath expression.",
+ "xpath error p//": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string 'p//' is not a valid XPath expression.",
+ "xpath error matches(\"a\",\"a\")": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string 'matches(\"a\",\"a\")' is not a valid XPath expression.",
+ "xpath error 1/p": "SyntaxError: Failed to execute 'evaluate' on 'Document': Type conversion failed while evaluating the expression.",
+ "xpath error name(1)": "no error",
+ "xpath error id(": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string 'id(' is not a valid XPath expression.",
+ "xpath error ..p": "SyntaxError: Failed to execute 'evaluate' on 'Document': The string '..p' is not a valid XPath expression.",
+ "xpath relative": [
+  "l2"
+ ],
+ "xpath from an attribute": [
+  "p"
+ ],
+ "xpath from text": [
+  "p"
+ ],
+ "xpath outside the document": [
+  "DIV"
+ ],
+ "xpath outside the document, name": [
+  "q"
+ ],
+ "xpath types": [
+  4,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  4,
+  4
+ ],
+ "xpath types of a number": [
+  1,
+  1,
+  2,
+  3,
+  "TypeError: Failed to execute 'evaluate' on 'Document': The result is not a node set, and therefore cannot be converted to the desired type.",
+  "TypeError: Failed to execute 'evaluate' on 'Document': The result is not a node set, and therefore cannot be converted to the desired type.",
+  "TypeError: Failed to execute 'evaluate' on 'Document': The result is not a node set, and therefore cannot be converted to the desired type.",
+  1
+ ],
+ "xpath result, wrong type": [
+  "1numberValue 1",
+  "1stringValue TypeError: Failed to read the 'stringValue' property from 'XPathResult': The result type is not a string.",
+  "1booleanValue TypeError: Failed to read the 'booleanValue' property from 'XPathResult': The result type is not a boolean.",
+  "1singleNodeValue TypeError: Failed to read the 'singleNodeValue' property from 'XPathResult': The result type is not a single node.",
+  "1snapshotLength TypeError: Failed to read the 'snapshotLength' property from 'XPathResult': The result type is not a snapshot.",
+  "1invalidIteratorState false",
+  "1 TypeError: Failed to execute 'iterateNext' on 'XPathResult': The result type is not an iterator.",
+  "1 TypeError: Failed to execute 'snapshotItem' on 'XPathResult': The result type is not a snapshot.",
+  "1 TypeError: Failed to execute 'snapshotItem' on 'XPathResult': The result type is not a snapshot.",
+  "2numberValue TypeError: Failed to read the 'numberValue' property from 'XPathResult': The result type is not a number.",
+  "2stringValue 1",
+  "2booleanValue TypeError: Failed to read the 'booleanValue' property from 'XPathResult': The result type is not a boolean.",
+  "2singleNodeValue TypeError: Failed to read the 'singleNodeValue' property from 'XPathResult': The result type is not a single node.",
+  "2snapshotLength TypeError: Failed to read the 'snapshotLength' property from 'XPathResult': The result type is not a snapshot.",
+  "2invalidIteratorState false",
+  "2 TypeError: Failed to execute 'iterateNext' on 'XPathResult': The result type is not an iterator.",
+  "2 TypeError: Failed to execute 'snapshotItem' on 'XPathResult': The result type is not a snapshot.",
+  "2 TypeError: Failed to execute 'snapshotItem' on 'XPathResult': The result type is not a snapshot.",
+  "3numberValue TypeError: Failed to read the 'numberValue' property from 'XPathResult': The result type is not a number.",
+  "3stringValue TypeError: Failed to read the 'stringValue' property from 'XPathResult': The result type is not a string.",
+  "3booleanValue true",
+  "3singleNodeValue TypeError: Failed to read the 'singleNodeValue' property from 'XPathResult': The result type is not a single node.",
+  "3snapshotLength TypeError: Failed to read the 'snapshotLength' property from 'XPathResult': The result type is not a snapshot.",
+  "3invalidIteratorState false",
+  "3 TypeError: Failed to execute 'iterateNext' on 'XPathResult': The result type is not an iterator.",
+  "3 TypeError: Failed to execute 'snapshotItem' on 'XPathResult': The result type is not a snapshot.",
+  "3 TypeError: Failed to execute 'snapshotItem' on 'XPathResult': The result type is not a snapshot.",
+  "4numberValue TypeError: Failed to read the 'numberValue' property from 'XPathResult': The result type is not a number.",
+  "4stringValue TypeError: Failed to read the 'stringValue' property from 'XPathResult': The result type is not a string.",
+  "4booleanValue TypeError: Failed to read the 'booleanValue' property from 'XPathResult': The result type is not a boolean.",
+  "4singleNodeValue TypeError: Failed to read the 'singleNodeValue' property from 'XPathResult': The result type is not a single node.",
+  "4snapshotLength TypeError: Failed to read the 'snapshotLength' property from 'XPathResult': The result type is not a snapshot.",
+  "4invalidIteratorState false",
+  "4 l1",
+  "4 TypeError: Failed to execute 'snapshotItem' on 'XPathResult': The result type is not a snapshot.",
+  "4 TypeError: Failed to execute 'snapshotItem' on 'XPathResult': The result type is not a snapshot.",
+  "7numberValue TypeError: Failed to read the 'numberValue' property from 'XPathResult': The result type is not a number.",
+  "7stringValue TypeError: Failed to read the 'stringValue' property from 'XPathResult': The result type is not a string.",
+  "7booleanValue TypeError: Failed to read the 'booleanValue' property from 'XPathResult': The result type is not a boolean.",
+  "7singleNodeValue TypeError: Failed to read the 'singleNodeValue' property from 'XPathResult': The result type is not a single node.",
+  "7snapshotLength 3",
+  "7invalidIteratorState false",
+  "7 TypeError: Failed to execute 'iterateNext' on 'XPathResult': The result type is not an iterator.",
+  "7 l2",
+  "7 undefined",
+  "9numberValue TypeError: Failed to read the 'numberValue' property from 'XPathResult': The result type is not a number.",
+  "9stringValue TypeError: Failed to read the 'stringValue' property from 'XPathResult': The result type is not a string.",
+  "9booleanValue TypeError: Failed to read the 'booleanValue' property from 'XPathResult': The result type is not a boolean.",
+  "9singleNodeValue l1",
+  "9snapshotLength TypeError: Failed to read the 'snapshotLength' property from 'XPathResult': The result type is not a snapshot.",
+  "9invalidIteratorState false",
+  "9 TypeError: Failed to execute 'iterateNext' on 'XPathResult': The result type is not an iterator.",
+  "9 TypeError: Failed to execute 'snapshotItem' on 'XPathResult': The result type is not a snapshot.",
+  "9 TypeError: Failed to execute 'snapshotItem' on 'XPathResult': The result type is not a snapshot."
+ ],
+ "xpath iterator after a change": "InvalidStateError: Failed to execute 'iterateNext' on 'XPathResult': The document has mutated since the result was returned.",
+ "xpath snapshot after a change": [
+  3,
+  "l1"
+ ],
+ "xpath default arguments": [
+  4,
+  1
+ ],
+ "xpath without context": "TypeError: Failed to execute 'evaluate' on 'Document': 2 arguments required, but only 1 present.",
+ "xpath null context": "TypeError: Failed to execute 'evaluate' on 'Document': parameter 2 is not of type 'Node'.",
+ "xpath namespace function": [
+  2,
+  1,
+  3,
+  0
+ ],
+ "xpath expression": [
+  3,
+  0,
+  "XPathExpression",
+  2,
+  2
+ ],
+ "xpath classes": [
+  true,
+  "[object XPathResult]",
+  9,
+  0,
+  "function",
+  10,
+  true
+ ],
+ "xpath classes, new": [
+  "TypeError: Failed to construct 'XPathResult': Illegal constructor",
+  "TypeError: Failed to construct 'XPathExpression': Illegal constructor"
+ ],
+ "xpath resolver": [
+  true,
+  "http://www.w3.org/1999/xhtml",
+  "http://www.w3.org/XML/1998/namespace",
+  "http://www.w3.org/2000/svg",
+  null
+ ],
+ "classList =": [
+  "x y",
+  2
+ ],
+ "relList =": [
+  "nofollow me",
+  true
+ ],
+ "part =": [
+  "q w",
+  2
+ ],
+ "style =": [
+  "red",
+  "1px",
+  "color: red; top: 1px;"
+ ],
+ "sandbox": [
+  "allow-forms allow-scripts",
+  "allow-popups",
+  true,
+  false
+ ],
+ "token list supports": [
+  true,
+  false,
+  true,
+  false
+ ],
+ "token list supports, class": "TypeError: Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.",
+ "dataset": [
+  [
+   "q",
+   "longName"
+  ],
+  {
+   "q": "1",
+   "longName": "z"
+  },
+  true,
+  false,
+  true,
+  2,
+  true
+ ],
+ "dataset for in": [
+  "xY"
+ ],
+ "svg classes": [
+  "http://www.w3.org/2000/svg",
+  true,
+  false,
+  true,
+  false,
+  true,
+  "http://www.w3.org/1999/xhtml",
+  "svg",
+  "rect",
+  "a"
+ ],
+ "createElementNS": [
+  "http://www.w3.org/2000/svg",
+  "g",
+  true,
+  false,
+  "DIV",
+  true,
+  null,
+  "foo",
+  false,
+  "urn:x",
+  true,
+  "http://www.w3.org/2000/svg",
+  "urn:x"
+ ],
+ "computed style object": [
+  "number",
+  true,
+  "string",
+  true,
+  "[object CSSStyleDeclaration]",
+  true,
+  true,
+  "",
+  null
+ ],
+ "computed style values": [
+  "flex",
+  "4px",
+  "4px",
+  "4px",
+  "",
+  "",
+  null,
+  true,
+  false
+ ],
+ "computed style set": "NoModificationAllowedError: Failed to set a named property 'color' on 'CSSStyleDeclaration': These styles are computed, and therefore the 'color' property is read-only.",
+ "computed style setProperty": "NoModificationAllowedError: Failed to execute 'setProperty' on 'CSSStyleDeclaration': These styles are computed, and therefore the 'color' property is read-only.",
+ "computed style removeProperty": "NoModificationAllowedError: Failed to execute 'removeProperty' on 'CSSStyleDeclaration': These styles are computed, and therefore the 'color' property is read-only.",
+ "computed style cssText": "NoModificationAllowedError: Failed to set the 'cssText' property on 'CSSStyleDeclaration': These styles are computed, and therefore read-only.",
+ "computed style other names": "x",
+ "computed style is live": [
+  "block",
+  "none",
+  "block",
+  "rgb(0, 0, 255)"
+ ],
+ "dialog closed": [
+  "none",
+  false,
+  "",
+  false,
+  true,
+  true,
+  false,
+  "function",
+  true
+ ],
+ "dialog showModal": [
+  "beforetoggle closed open truefalse ToggleEvent",
+  "shown",
+  "b2",
+  true,
+  true,
+  "block",
+  "toggle closed open falsefalse ToggleEvent",
+  "beforetoggle open closed falsefalse ToggleEvent",
+  "closed",
+  "i",
+  "q",
+  false,
+  false,
+  "toggle open closed falsefalse ToggleEvent",
+  "close   falsefalse Event"
+ ],
+ "dialog opened and closed at once": [
+  [
+   "beforetoggle closed open",
+   "beforetoggle open closed",
+   "sync"
+  ],
+  [
+   "close  ",
+   "toggle closed closed"
+  ]
+ ],
+ "dialog show": [
+  true,
+  false,
+  "b2",
+  "i",
+  ""
+ ],
+ "dialog without anything to focus": [
+  "g3",
+  "i"
+ ],
+ "dialog errors": [
+  "InvalidStateError: Failed to execute 'showModal' on 'HTMLDialogElement': The element is not in a Document.",
+  "ok",
+  "ok",
+  "InvalidStateError: Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is already open as a non-modal dialog, and therefore cannot be opened as a modal dialog.",
+  "ok",
+  "InvalidStateError: Failed to execute 'show' on 'HTMLDialogElement': The dialog is already open as a modal dialog, and therefore cannot be opened as a non-modal dialog.",
+  "ok"
+ ],
+ "dialog kept closed": [
+  false,
+  ""
+ ],
+ "dialog requestClose": [
+  "cancel true",
+  true,
+  "cancel true",
+  false,
+  "yes",
+  "close yes"
+ ],
+ "dialog returnValue": [
+  "set",
+  ""
+ ],
+ "dialog open attribute": [
+  true,
+  "block",
+  false,
+  false,
+  "none"
+ ],
+ "dialog closedBy": [
+  "none",
+  "closerequest",
+  "any",
+  "any",
+  "closerequest"
+ ],
+ "dialog onclose": 1,
+ "dialog form": [
+  "submit ok",
+  false,
+  "yes",
+  "close yes",
+  true
+ ],
+ "dialog form, no value": [
+  false,
+  "old"
+ ],
+ "dialog form, requestSubmit": [
+  false,
+  ""
+ ],
+ "dialog form, submit()": [
+  false,
+  ""
+ ],
+ "dialog form, prevented": true,
+ "dialog form, formmethod": [
+  false,
+  "yes",
+  "get"
+ ],
+ "dialog keeps the focus": [
+  "b2",
+  "b"
+ ],
+ "dialogs in dialogs": [
+  "g3",
+  "g3",
+  "b2",
+  ""
+ ],
+ "dialog removed": [
+  true,
+  false,
+  true,
+  "i"
+ ],
+ "ToggleEvent": [
+  "a",
+  "b",
+  "",
+  true
+ ],
+ "Audio": [
+  "<audio preload=\"auto\" src=\"/x.mp3\"></audio>",
+  true,
+  0,
+  "NaN",
+  1,
+  false,
+  0,
+  3,
+  null,
+  false,
+  true,
+  "auto",
+  1,
+  0,
+  0,
+  4,
+  true,
+  true,
+  ""
+ ],
+ "Audio without a file": [
+  "<audio preload=\"auto\"></audio>",
+  0,
+  "",
+  false,
+  false,
+  false
+ ],
+ "media members": [
+  true,
+  true,
+  false,
+  true,
+  "metadata",
+  "function",
+  true
+ ],
+ "media settings": [
+  2,
+  0.5,
+  true,
+  false,
+  "<video loop=\"\"></video>",
+  2
+ ],
+ "media volume out of range": "IndexSizeError: Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (2) is outside the range [0, 1].",
+ "media volume not a number": "TypeError: Failed to set the 'volume' property on 'HTMLMediaElement': The provided double value is non-finite.",
+ "media play": [
+  "NotSupportedError",
+  "Failed to load because no supported source was found.",
+  true,
+  false
+ ],
+ "media events": [
+  "3",
+  "4",
+  "error",
+  "pause",
+  "play",
+  "true"
+ ],
+ "media play without a file": "pending",
+ "focus, by element": [
+  "<p> false",
+  "<p tabindex=0> true",
+  "<p tabindex=x> false",
+  "<p tabindex=-1> true",
+  "<a> false",
+  "<a href=x> true",
+  "<button> true",
+  "<button disabled> false",
+  "<button disabled tabindex=0> false",
+  "<input type=hidden> false",
+  "<select> true",
+  "<textarea> true",
+  "<div contenteditable> true",
+  "<div contenteditable=false> false",
+  "<input style=display:none> false",
+  "<div style=visibility:hidden><input></div> false",
+  "<div style=display:none><input></div> false",
+  "<video controls> true",
+  "<video> false",
+  "<summary> false",
+  "<details><summary></details> true",
+  "<fieldset disabled><input></fieldset> false",
+  "<fieldset disabled><legend><input></legend></fieldset> true",
+  "<label> false",
+  "<iframe> true",
+  "<object> true",
+  "<option> false",
+  "<p hidden tabindex=0> false",
+  "<div inert><input></div> false"
+ ],
+ "focus events": [
+  [
+   "focus i",
+   "blur i",
+   "focus a",
+   "blur a"
+  ],
+  true
+ ],
+ "focus, delegatesFocus": [
+  true,
+  "host",
+  "in"
+ ],
+ "cookieStore": [
+  {
+   "domain": null,
+   "expires": null,
+   "name": "a",
+   "partitioned": false,
+   "path": "/",
+   "sameSite": "strict",
+   "secure": true,
+   "value": "1"
+  },
+  [
+   {
+    "domain": null,
+    "expires": null,
+    "name": "a",
+    "partitioned": false,
+    "path": "/",
+    "sameSite": "strict",
+    "secure": true,
+    "value": "1"
+   }
+  ],
+  null,
+  "",
+  "CookieStore",
+  true,
+  "function"
+ ],
+ "cookieStore, promises": [
+  true,
+  true
+ ],
+ "cookieStore and document.cookie": [
+  {
+   "domain": null,
+   "expires": null,
+   "name": "dc",
+   "partitioned": false,
+   "path": "/",
+   "sameSite": "lax",
+   "secure": false,
+   "value": "5"
+  },
+  ""
+ ],
+ "cookieStore options": [
+  true,
+  "lax",
+  "/",
+  0
+ ],
+ "cookieStore errors": [
+  "TypeError: Failed to execute 'set' on 'CookieStore': Cookie was malformed and could not be stored, due to problem(s) while parsing.",
+  "TypeError: Failed to execute 'set' on 'CookieStore': Cookie name cannot contain '='",
+  "TypeError: Failed to execute 'set' on 'CookieStore': Cookie value cannot contain '=' if the name is empty",
+  "TypeError: Failed to execute 'set' on 'CookieStore': Cookie name and value both cannot be empty",
+  "TypeError: Failed to execute 'set' on 'CookieStore': Cookie was malformed and could not be stored, due to problem(s) while parsing.",
+  "TypeError: Failed to execute 'set' on 'CookieStore': Cookie domain must domain-match current host",
+  "TypeError: Failed to execute 'set' on 'CookieStore': Cookie domain cannot start with \".\"",
+  "TypeError: Failed to execute 'set' on 'CookieStore': Cookie path must start with \"/\"",
+  "TypeError: Failed to execute 'set' on 'CookieStore': Failed to read the 'value' property from 'CookieInit': Required member is undefined.",
+  "TypeError: Failed to execute 'set' on 'CookieStore': Failed to read the 'sameSite' property from 'CookieInit': The provided value 'zz' is not a valid enum value of type CookieSameSite.",
+  "TypeError: Failed to execute 'set' on 'CookieStore': 1 argument required, but only 0 present."
+ ],
+ "cookieStore get errors": [
+  "TypeError: Failed to execute 'get' on 'CookieStore': CookieStoreGetOptions must not be empty",
+  "TypeError: Failed to execute 'get' on 'CookieStore': CookieStoreGetOptions must not be empty",
+  "TypeError: Failed to execute 'get' on 'CookieStore': URL must match the document URL",
+  null
+ ],
+ "cookieStore change": [
+  [
+   "CookieChangeEvent",
+   [
+    {
+     "domain": null,
+     "expires": null,
+     "name": "zz",
+     "partitioned": false,
+     "path": "/",
+     "sameSite": "lax",
+     "secure": false,
+     "value": "1"
+    }
+   ],
+   []
+  ],
+  [
+   "CookieChangeEvent",
+   [
+    {
+     "domain": null,
+     "expires": null,
+     "name": "yy",
+     "partitioned": false,
+     "path": "/",
+     "sameSite": "strict",
+     "secure": true,
+     "value": "2"
+    }
+   ],
+   []
+  ],
+  [
+   "CookieChangeEvent",
+   [],
+   [
+    {
+     "domain": null,
+     "name": "zz",
+     "partitioned": false,
+     "path": "/",
+     "secure": false
+    }
+   ]
+  ]
+ ],
+ "elements as variables": [
+  "object",
+  true,
+  true,
+  true,
+  false,
+  false,
+  "undefined",
+  false,
+  "list"
+ ],
+ "elements as variables, unknown name": "ReferenceError: nothing is not defined",
+ "elements as variables, assigned": [
+  5,
+  5,
+  6,
+  "l2"
+ ],
+ "elements as variables, declared": [
+  "undefined",
+  3,
+  4,
+  "function"
+ ],
+ "elements as variables, added later": [
+  "undefined",
+  true,
+  "undefined",
+  true,
+  "u",
+  "undefined"
+ ],
+ "elements as variables, names of the browser": [
+  "function",
+  "string",
+  "function",
+  "string",
+  "function"
+ ],
+ "elements as variables, by name": [
+  "form",
+  "img",
+  "undefined",
+  "undefined",
+  true,
+  "object"
+ ],
+ "elements as variables, several": [
+  2,
+  "i",
+  true
+ ],
+ "elements as variables, shadow tree": "undefined",
+ "EventTarget": [
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  true,
+  false,
+  false,
+  true
+ ],
+ "click(), checkbox": [
+  true,
+  [
+   "clicktruePointerEventfalse",
+   "inputtrueEventtrue",
+   "changetrueEventtrue"
+  ]
+ ],
+ "click(), checkbox, prevented": false,
+ "click(), radio": [
+  false,
+  true
+ ],
+ "click(), radio, prevented": [
+  true,
+  false
+ ],
+ "click(), radio, checked already": 0,
+ "click(), label for": true,
+ "click(), label around": true,
+ "click(), box in a label": true,
+ "click(), label events": [
+  "lb2",
+  "c2"
+ ],
+ "click(), fragment link": [
+  "#frag",
+  true
+ ],
+ "click(), javascript link": 1,
+ "click(), submit button": "go",
+ "click(), other buttons": 0,
+ "click(), disabled": 0,
+ "click(), disabled fieldset": 0,
+ "click(), summary": [
+  true,
+  [
+   "ToggleEventopen"
+  ]
+ ],
+ "click(), event": [
+  "PointerEvent",
+  true,
+  true,
+  true,
+  true,
+  0,
+  false,
+  true
+ ],
+ "click(), from its own listener": 1,
+ "dispatched MouseEvent": [
+  true,
+  true
+ ],
+ "dispatched Event": false,
+ "focus event": [
+  "FocusEvent",
+  true,
+  false,
+  true,
+  null
+ ],
+ "form reset": [
+  [
+   "Eventtrue"
+  ],
+  "1",
+  "text",
+  false,
+  "1"
+ ],
+ "form reset, button": "1",
+ "form reset, prevented": "5",
+ "form reset, defaults": [
+  "live",
+  "new",
+  "new",
+  false
+ ],
+ "form controls by name": [
+  true,
+  "undefined",
+  2,
+  "b",
+  "1",
+  true,
+  true
+ ],
+ "textarea value": [
+  "text",
+  "text",
+  "text"
+ ],
+ "location hash": [
+  "#x",
+  true,
+  "#y",
+  "#z",
+  "#w"
+ ],
+ "location hash events": [
+  "ps nullPopStateEvent",
+  "sync 1",
+  "hc HashChangeEventtrue#z",
+  "/pp",
+  "/pp",
+  "ps nullPopStateEvent",
+  "/#z"
+ ],
+ "location hash, unchanged": [
+  "hc"
+ ],
+ "location, not a URL": "SyntaxError",
+ "location, not a URL, assign": "SyntaxError",
+ "options as a list": [
+  0,
+  "<option value=\"3\">z</option><option value=\"1\">x</option><option value=\"2\">y</option>",
+  "<option value=\"2\">y</option>",
+  "2",
+  0,
+  true,
+  "[object HTMLOptionsCollection]"
+ ],
+ "form around table rows": [
+  false,
+  true,
+  2,
+  "a=1&s=q",
+  null,
+  false,
+  false,
+  0,
+  "",
+  null
+ ],
+ "form entries": [
+  [
+   [
+    "a",
+    "1"
+   ],
+   [
+    "c",
+    "3"
+   ],
+   [
+    "e",
+    "on"
+   ],
+   [
+    "g",
+    "y"
+   ],
+   [
+    "h",
+    "1\n2"
+   ],
+   [
+    "k",
+    "6"
+   ]
+  ],
+  7
+ ],
+ "radio buttons, two checked": [
+  false,
+  true,
+  true,
+  false,
+  true,
+  false,
+  true
+ ],
+ "changed controls": [
+  "a",
+  "b",
+  "a",
+  "c",
+  false
+ ],
+ "new Option, chosen": [
+  [
+   0,
+   "",
+   "",
+   false,
+   false
+  ],
+  [
+   1,
+   "t",
+   "v",
+   false,
+   false
+  ],
+  [
+   1,
+   "t",
+   "v",
+   true,
+   false
+  ],
+  [
+   1,
+   "t",
+   "v",
+   true,
+   true
+  ],
+  [
+   1,
+   "t",
+   "v",
+   false,
+   true
+  ]
+ ],
+ "autocomplete": [
+  "",
+  "on",
+  "off",
+  "",
+  "section-a shipping work tel",
+  "",
+  "username webauthn"
+ ],
+ "names of objects": [
+  "[object HTMLTextAreaElement]",
+  "[object HTMLDocument]",
+  "[object Window]",
+  "[object NodeList]",
+  "[object HTMLCollection]",
+  "[object FormData]",
+  "[object Text]",
+  "[object Event]"
+ ],
+ "title, spaces": "a b",
+ "link in a label": [
+  false,
+  true
+ ],
+ "form into a frame": [
+  "/sub?q=1",
+  "/sub?q=1",
+  "/own?z=2",
+  "/"
+ ],
+ "form asked twice": [
+  0,
+  1
+ ],
+ "window.event: window.event": [
+  true,
+  "undefined",
+  "click",
+  true,
+  true,
+  "click",
+  true,
+  true,
+  "click",
+  true,
+  true,
+  "foo",
+  true,
+  true,
+  true,
+  "click",
+  true,
+  true,
+  "undefined"
+ ],
+ "window.event: window.event in shadow": [
+  "in undefined",
+  "host true"
+ ],
+ "window.event: replaced": [
+  5,
+  5
+ ],
+ "window.event: var event": [
+  7,
+  7,
+  "number"
+ ],
+ "window.event: function event": [
+  3
+ ],
+ "window.event: let event": [
+  4,
+  "undefined"
+ ],
+ "window.event: other targets": [
+  true,
+  true,
+  "undefined"
+ ],
+ "window.event: error event": [
+  "error"
+ ],
+ "window.event: assign": [
+  true,
+  true,
+  true,
+  true,
+  9
+ ],
+ "popover: props": [
+  [
+   null,
+   "auto",
+   "auto",
+   "auto",
+   "manual",
+   "hint",
+   "manual"
+  ],
+  [
+   "auto",
+   "auto"
+  ],
+  [
+   "manual",
+   "manual"
+  ],
+  [
+   "manual",
+   "foo"
+  ],
+  [
+   "auto",
+   ""
+  ],
+  [
+   null,
+   null
+  ],
+  [
+   null,
+   null
+  ],
+  [
+   "hint",
+   "hint"
+  ],
+  false,
+  true,
+  true,
+  0
+ ],
+ "popover: events": [
+  "none",
+  false,
+  [
+   "beforetoggle",
+   "closed",
+   "open",
+   true,
+   false,
+   false,
+   "ToggleEvent",
+   true,
+   true
+  ],
+  "undefined",
+  "block",
+  true,
+  true,
+  [
+   "toggle",
+   "closed",
+   "open",
+   false,
+   false,
+   true,
+   "ToggleEvent",
+   true,
+   true
+  ],
+  [
+   "beforetoggle",
+   "open",
+   "closed",
+   false,
+   false,
+   true,
+   "ToggleEvent",
+   true,
+   true
+  ],
+  "none",
+  [
+   "toggle",
+   "open",
+   "closed",
+   false,
+   false,
+   false,
+   "ToggleEvent",
+   true,
+   true
+  ],
+  [
+   "beforetoggle",
+   "closed",
+   "open",
+   true,
+   false,
+   false,
+   "ToggleEvent",
+   true,
+   true
+  ],
+  [
+   "beforetoggle",
+   "open",
+   "closed",
+   false,
+   false,
+   true,
+   "ToggleEvent",
+   true,
+   true
+  ],
+  [
+   "beforetoggle",
+   "closed",
+   "open",
+   true,
+   false,
+   false,
+   "ToggleEvent",
+   true,
+   true
+  ],
+  [
+   "toggle",
+   "closed",
+   "open",
+   false,
+   false,
+   true,
+   "ToggleEvent",
+   true,
+   true
+  ],
+  [
+   "beforetoggle",
+   "open",
+   "closed",
+   false,
+   false,
+   true,
+   "ToggleEvent",
+   true,
+   true
+  ],
+  [
+   "beforetoggle",
+   "closed",
+   "open",
+   true,
+   false,
+   false,
+   "ToggleEvent",
+   true,
+   true
+  ],
+  [
+   "beforetoggle",
+   "open",
+   "closed",
+   false,
+   false,
+   true,
+   "ToggleEvent",
+   true,
+   true
+  ],
+  [
+   "beforetoggle",
+   "closed",
+   "open",
+   true,
+   false,
+   false,
+   "ToggleEvent",
+   true,
+   true
+  ],
+  "t",
+  false,
+  true,
+  true,
+  false,
+  true
+ ],
+ "popover: errors": [
+  "NotSupportedError: Failed to execute 'showPopover' on 'HTMLElement': Not supported on elements that are not popovers.",
+  "NotSupportedError: Failed to execute 'hidePopover' on 'HTMLElement': Not supported on elements that are not popovers. This might have been the result of the \"beforetoggle\" event handler changing the state of this popover.",
+  "NotSupportedError: Failed to execute 'togglePopover' on 'HTMLElement': Not supported on elements that are not popovers.",
+  "InvalidStateError: Failed to execute 'showPopover' on 'HTMLElement': Invalid on disconnected popover elements.",
+  "undefined",
+  "undefined",
+  "undefined",
+  "undefined",
+  "undefined",
+  "undefined",
+  "InvalidStateError: Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is already open as a Popover, and therefore cannot be opened as a modal dialog.",
+  "undefined",
+  true,
+  false
+ ],
+ "popover: prevented": [
+  false,
+  false
+ ],
+ "popover: auto stack": [
+  "a1",
+  "a1,m1",
+  "b1,m1",
+  "a1,n1,m1",
+  "a1,n1,m1,h1",
+  "a1,n1,m1,h2",
+  "b1,m1",
+  "a1,n1,m1",
+  "m1",
+  "a1,m1"
+ ],
+ "popover: source ancestor": [
+  "A,B",
+  "A,B",
+  "A",
+  ""
+ ],
+ "popover: target attributes": [
+  "q1true",
+  "q1false",
+  "q2true",
+  "q2true",
+  "q3false",
+  "q3false",
+  "q4true",
+  "q4false",
+  "submit",
+  "q5false",
+  "q6true",
+  "q6false",
+  "q7false",
+  true,
+  "toggle",
+  "show",
+  "hide",
+  false,
+  true,
+  true,
+  "",
+  false,
+  false,
+  null,
+  "toggle",
+  "x",
+  "prevfalse",
+  "TypeError: Failed to set the 'popoverTargetElement' property on 'HTMLButtonElement': Failed to convert value to 'Element'."
+ ],
+ "popover: commands": [
+  [
+   "toggle-popover",
+   "k1",
+   true,
+   false,
+   "CommandEvent",
+   true
+  ],
+  "k1truefalse",
+  [
+   "toggle-popover",
+   "k1",
+   true,
+   false,
+   "CommandEvent",
+   true
+  ],
+  "k1falsefalse",
+  [
+   "show-popover",
+   "k2",
+   true,
+   false,
+   "CommandEvent",
+   true
+  ],
+  "k2truefalse",
+  [
+   "show-popover",
+   "k2",
+   true,
+   false,
+   "CommandEvent",
+   true
+  ],
+  "k2truefalse",
+  [
+   "hide-popover",
+   "k3",
+   true,
+   false,
+   "CommandEvent",
+   true
+  ],
+  "k3falsefalse",
+  [
+   "show-modal",
+   "k4",
+   true,
+   false,
+   "CommandEvent",
+   true
+  ],
+  "k4falsetrue",
+  [
+   "close",
+   "k5",
+   true,
+   false,
+   "CommandEvent",
+   true
+  ],
+  false,
+  "vv",
+  [
+   "show-modal",
+   "k4",
+   true,
+   false,
+   "CommandEvent",
+   true
+  ],
+  [
+   "request-close",
+   "k6",
+   true,
+   false,
+   "CommandEvent",
+   true
+  ],
+  false,
+  [
+   "--mine",
+   "k7",
+   true,
+   false,
+   "CommandEvent",
+   true
+  ],
+  false,
+  "toggle-popover",
+  "--mine",
+  "",
+  true,
+  "show-popover",
+  [
+   "show-popover",
+   "k2",
+   true,
+   false,
+   "CommandEvent",
+   true
+  ],
+  false,
+  "x",
+  true
+ ],
+ "popover: removal": [
+  "beforetoggleopen",
+  "toggleopen",
+  false,
+  false,
+  "beforetoggleopen",
+  "beforetoggleclosed",
+  false,
+  "toggleclosed",
+  "beforetoggleopen",
+  "beforetoggleclosed",
+  false,
+  "toggleclosed"
+ ],
+ "popover: focus": [
+  "f2",
+  "i",
+  "i",
+  "i",
+  "go"
+ ],
+ "popover: dialog closes popovers": [
+  false,
+  true,
+  false,
+  true
+ ],
+ "popover: css": [
+  "none",
+  "hidden",
+  "flex",
+  "visible"
+ ],
+ "popover: open in handler": [
+  "InvalidStateError: Failed to execute 'showPopover' on 'HTMLElement': Invalid on disconnected popover elements. This might have been the result of the \"beforetoggle\" event handler changing the state of this popover.",
+  false
+ ],
+ "animation: shape": [
+  "[object Animation]",
+  "Animation",
+  "x",
+  "running",
+  true,
+  0,
+  null,
+  1,
+  "active",
+  true,
+  "[object DocumentTimeline]",
+  "[object KeyframeEffect]",
+  true,
+  null,
+  "replace",
+  null,
+  "[object Promise]",
+  "[object Promise]",
+  null,
+  true,
+  "running",
+  false,
+  "number",
+  true,
+  "finished",
+  50,
+  true,
+  0,
+  0
+ ],
+ "animation: finish": [
+  "finished",
+  10000,
+  false,
+  "fin",
+  "onfinish",
+  "running",
+  0,
+  "onfinish",
+  "finished",
+  "running",
+  true,
+  "finished",
+  20000,
+  20000,
+  "onfinish"
+ ],
+ "animation: pause": [
+  "paused",
+  true,
+  null,
+  true,
+  "running",
+  true
+ ],
+ "animation: reverse": [
+  1,
+  "running",
+  0,
+  "finished",
+  -1,
+  0,
+  "running",
+  60,
+  3
+ ],
+ "animation: fill and commit": [
+  "0.4",
+  "",
+  "0.4",
+  "opacity: 0.4;",
+  "0.4",
+  "1",
+  0,
+  1,
+  "active",
+  "removed",
+  1,
+  "persisted"
+ ],
+ "animation: subtree": [
+  0,
+  1,
+  1,
+  0,
+  0
+ ],
+ "animation: zero": [
+  "finished",
+  "finished",
+  "f",
+  "finished",
+  "pr,ev",
+  "running",
+  true
+ ],
+ "observer: ro initial": [
+  "sync",
+  [
+   4,
+   true,
+   true,
+   "hidden,zero,off,d"
+  ]
+ ],
+ "observer: ro later": [
+  [
+   100,
+   50,
+   0,
+   100,
+   50,
+   1,
+   100,
+   true,
+   true,
+   true,
+   true,
+   100,
+   "[object ResizeObserverEntry]"
+  ],
+  [
+   200,
+   50,
+   0,
+   200,
+   50,
+   1,
+   200,
+   true,
+   true,
+   true,
+   true,
+   200,
+   "[object ResizeObserverEntry]"
+  ],
+  [
+   0,
+   0,
+   0,
+   0,
+   0,
+   1,
+   0,
+   true,
+   true,
+   true,
+   true,
+   0,
+   "[object ResizeObserverEntry]"
+  ]
+ ],
+ "observer: ro disconnect": [
+  1
+ ],
+ "observer: io order": [
+  "ro",
+  "io"
+ ],
+ "link.click()": "/next",
+ "link, dispatched": "/next",
+ "link, prevented": "/",
+ "link outside the document": "/next?d",
+ "element in a link": "/next",
+ "submit button": "/sub?q=1&rg=b",
+ "submit button, dispatched": "/sub?q=1&rg=b",
+ "form.submit()": "/sub?q=1&rg=b",
+ "formaction": "/other?q=1&rg=b",
+ "location.search": "/?a=1",
+ "location.pathname": "/pn",
+ "location": "/l",
+ "window.location": "/wl",
+ "document.location": "/dl"
+}

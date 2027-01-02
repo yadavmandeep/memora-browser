@@ -2,11 +2,18 @@ import { selectAll } from '../dom/selector.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { build, transformSync, type BuildOptions, type Plugin } from 'esbuild';
+import { createRequire } from 'node:module';
+import type * as Esbuild from 'esbuild';
+import type { BuildOptions, Plugin } from 'esbuild';
 import type { MemoraDocument } from '../dom/node.js';
+import { recordRequest, type PageTiming } from './page-performance.js';
 import type { NetworkFetcher } from '../network/fetcher.js';
 import type { V8Sandbox } from './v8-sandbox.js';
 import { inlineText } from '../network/local-urls.js';
+
+// Loaded with the first module of a page
+let loaded: typeof Esbuild | undefined;
+const esbuild = (): typeof Esbuild => (loaded ??= createRequire(import.meta.url)('esbuild'));
 
 // ES modules for page scripts, with the semantics of a browser's module map: one graph per document, every
 // module fetched and evaluated once however many scripts import it, static imports loaded before anything
@@ -27,10 +34,53 @@ export function neutralizeDynamicImports(code: string): string {
   return code.replace(NON_LITERAL_DYNAMIC, (_m, kind: string, space: string) => `${kind === 'import' ? '__orbisImport' : '__orbisRequire'}${space}(`);
 }
 
+// `import(a) {`: a method of that name
+const METHOD = /^\([^()]*\)\s*\{/;
+// `import(` in a classic script becomes a call of `loader`, except in strings, comments and regular expressions
+export function replaceImports(code: string, loader: string): string {
+  const token = /\/\*[^]*?\*\/|\/\/[^\n]*|"(?:[^"\\\n]|\\[^])*"|'(?:[^'\\\n]|\\[^])*'|`|\$\{|[{}]|\/|\bimport\s*(?=\()|[\w$]+|[^\s\w$]/g;
+  // After these a slash starts a regular expression; after other words, ), ] and literals it divides
+  const before = /^(?:return|typeof|case|in|of|void|delete|do|else|instanceof|new|throw|await|yield)$|^[^\w$)\]"'`]$/;
+  const regex = /\/(?:[^/\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+\/[a-z]*/y;
+  let out = '';
+  let from = 0;
+  let last = '{';
+  // Open braces; true: of a ${} in a template
+  const open: boolean[] = [];
+  const template = (at: number): void => {
+    for (let i = at; i < code.length; i++) {
+      if (code[i] === '\\') i++;
+      else if (code[i] === '`') { token.lastIndex = i + 1; last = '`'; return; }
+      else if (code[i] === '$' && code[i + 1] === '{') { token.lastIndex = i + 2; open.push(true); last = '{'; return; }
+    }
+    token.lastIndex = code.length;
+  };
+  for (let m = token.exec(code); m; m = token.exec(code)) {
+    const t = m[0];
+    if (t.startsWith('//') || t.startsWith('/*')) continue;
+    if (t === '`') { template(token.lastIndex); continue; }
+    if (t === '{') open.push(false);
+    if (t === '}' && open.pop()) { template(token.lastIndex); continue; }
+    if (t === '/' && before.test(last)) {
+      regex.lastIndex = m.index;
+      if (regex.test(code)) { token.lastIndex = regex.lastIndex; last = ')'; continue; }
+    }
+    if (t.startsWith('import') && /^import\s*$/.test(t) && last !== '.' && last !== 'function' && !METHOD.test(code.slice(token.lastIndex, token.lastIndex + 200))) {
+      out += code.slice(from, m.index) + loader;
+      from = token.lastIndex;
+    }
+    last = t;
+  }
+  return out + code.slice(from);
+}
+
 // Working directory for esbuild: an empty folder, so anything that still resolves against the disk finds nothing
 let emptyDir: string | null = null;
 function emptyWorkingDir(): string {
-  if (!emptyDir || !fs.existsSync(emptyDir)) emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbis-esm-'));
+  if (!emptyDir || !fs.existsSync(emptyDir)) {
+    if (!emptyDir) process.once('exit', () => { try { fs.rmdirSync(emptyDir!); } catch { /* gone, or not empty */ } });
+    emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbis-esm-'));
+  }
   return emptyDir;
 }
 
@@ -81,7 +131,7 @@ export async function compileModule(source: string, url: string): Promise<Compil
       name: 'orbis-imports',
       setup(b) { b.onResolve({ filter: /.*/ }, args => external(args.kind, args.path)); },
     };
-    const out = await build({ ...base, format: 'cjs', stdin: { contents, loader: 'js', sourcefile: 'module.js' }, plugins: [leaves] });
+    const out = await esbuild().build({ ...base, format: 'cjs', stdin: { contents, loader: 'js', sourcefile: 'module.js' }, plugins: [leaves] });
     return { code: finish(out.outputFiles![0].text), imports: [...imports], isAsync: false };
   } catch (err: any) {
     if (!err?.errors?.length || !err.errors.every((e: any) => /^Top-level await/.test(e.text))) throw compileError(err);
@@ -109,7 +159,7 @@ export async function compileModule(source: string, url: string): Promise<Compil
     },
   };
   try {
-    const out = await build({ ...base, format: 'esm', stdin: { contents: '__orbisAsyncModule(() => import("module.js"));', loader: 'js' }, plugins: [wrapped] });
+    const out = await esbuild().build({ ...base, format: 'esm', stdin: { contents: '__orbisAsyncModule(() => import("module.js"));', loader: 'js' }, plugins: [wrapped] });
     return {
       code: `let __orbisRun; const __orbisAsyncModule = (run) => { __orbisRun = run; };`
         + `const __orbisExpose = (ns) => { module.exports = Object.defineProperty(ns, "__esModule", { value: true }); };\n${finish(out.outputFiles![0].text)}\nreturn __orbisRun();`,
@@ -133,10 +183,10 @@ function compileError(err: any): Error {
 export function transformInlineModule(code: string): string {
   try {
     try {
-      return transformSync(code, { format: 'iife', target: 'es2022' }).code;
+      return esbuild().transformSync(code, { format: 'iife', target: 'es2022' }).code;
     } catch {
       // Top-level await has no IIFE form. In ESM output esbuild prints the exports as one final statement.
-      const out = transformSync(code, { format: 'esm', target: 'es2022' }).code;
+      const out = esbuild().transformSync(code, { format: 'esm', target: 'es2022' }).code;
       return `(async () => {\n${out.replace(/^export \{[^}]*\};\s*$(?![\s\S])/m, '')}\n})()`;
     }
   } catch (err: any) {
@@ -192,6 +242,8 @@ export interface ModuleGraphOptions {
   // Referer of the page's module requests
   pageUrl: string;
   sandbox: () => V8Sandbox;
+  // Of a page, which lists its requests
+  timing?: PageTiming;
 }
 
 export class ModuleGraph {
@@ -219,8 +271,8 @@ export class ModuleGraph {
     if (!record) {
       record = (async () => {
         const own = await inlineText(url);
-        const resp = own !== null ? { status: 200, body: own, url } : await this.options.fetcher.fetchResource(url, { timeoutMs, referer, accept: '*/*' });
-        if (resp.status < 200 || resp.status >= 300) throw new Error(`Failed to fetch module ${url}: HTTP ${resp.status}`);
+        const resp = own !== null ? { status: 200, body: own, url } : await recordRequest(this.options.timing, url, 'script', this.options.fetcher.fetchResource(url, { timeoutMs, referer, accept: '*/*', cors: 'anonymous' })).catch((err: any) => { throw new TypeError(`Failed to fetch module ${url}: ${err?.message ?? err}`); });
+        if (resp.status < 200 || resp.status >= 300) throw new TypeError(`Failed to fetch module ${url}: HTTP ${resp.status}`);
         try {
           return await this.createRecord(resp.body, resp.url || url);
         } catch (err: any) {
@@ -327,9 +379,15 @@ export class ModuleGraph {
     const load = sandbox.pagePromise((spec: any) => this.importDynamic(String(spec), record.url));
     const noRequire = () => { throw new ReferenceError('require is not defined'); };
     const resolve = (spec: any) => this.resolve(String(spec), record.url);
+    if (record.compiled.isAsync) sandbox.usesModules();
     const fn = sandbox.compileFunction(record.compiled.code, MODULE_PARAMS, record.url);
     const result = sandbox.enter(() => fn.call(undefined, record.module, link, load, noRequire, resolve));
     return record.compiled.isAsync ? result : undefined;
+  }
+
+  // import() of scripts that are not modules
+  public importer(from: string): (spec: any) => Promise<any> {
+    return this.options.sandbox().pagePromise((spec: any) => this.importDynamic(String(spec), from));
   }
 
   private async importDynamic(spec: string, parentUrl: string): Promise<any> {

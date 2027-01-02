@@ -222,9 +222,7 @@ function requestForTarget(page: MemoraPage, el: MemoraElement): DownloadRequest 
     const params = new URLSearchParams();
     for (const [name, value] of collectFormData(form, page.document, submitter)) params.append(name, typeof value === 'string' ? value : value.name);
     if (method === 'POST') {
-      // Origin is the page's own (a cross-site post must look cross-site to the server)
-      const origin = /^https?:/i.test(page.url) ? new URL(page.url).origin : 'null';
-      return { url: action.toString(), method: 'POST', body: params.toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Origin': origin, 'Referer': page.url } };
+      return { url: action.toString(), method: 'POST', body: params.toString(), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } };
     }
     action.search = params.toString();
     return { url: action.toString() };
@@ -247,9 +245,11 @@ export async function download(page: MemoraPage, opts: DownloadOptions, resolve:
   }
   if (!/^https?:/i.test(req.url)) throw new Error(`Cannot download ${req.url}: only http(s) URLs`);
   const headers = { ...(req.headers || {}) };
-  if (/^https?:/i.test(page.url) && !headers['Referer']) headers['Referer'] = page.url;
+  // A target is what the page links to; a URL is the agent's own request
+  const initiator = opts.url ? undefined : page.initiator();
+  if (opts.url && /^https?:/i.test(page.url)) headers['Referer'] = page.url;
   // Same fetcher as navigations: cookies, proxy, firewall domain rules, robots, offline emulation
-  const resp = await page.fetcher.request(req.url, { method: req.method || 'GET', body: req.body, headers, timeoutMs: opts.timeoutMs ?? 60000, raw: true });
+  const resp = await page.fetcher.request(req.url, { method: req.method || 'GET', body: req.body, headers, initiator, timeoutMs: opts.timeoutMs ?? 60000, raw: true });
   if (resp.status >= 400) throw new Error(`Download failed: HTTP ${resp.status} ${resp.statusText} for ${resp.url}`);
   const bytes = resp.rawBody ?? new Uint8Array(Buffer.from(resp.body, 'utf8'));
   // Agent-chosen locations stay inside the output root (ORBIS_OUTPUT_DIR, default <cwd>/.orbis)

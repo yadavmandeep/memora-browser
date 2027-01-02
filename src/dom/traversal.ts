@@ -1,4 +1,4 @@
-import type { MemoraNode } from './node.js';
+import { MemoraNode, setLeavingHook } from './node.js';
 
 // document.createTreeWalker / createNodeIterator (DOM Standard, "Traversal")
 export const NODE_FILTER = {
@@ -11,12 +11,21 @@ const { FILTER_ACCEPT, FILTER_REJECT, FILTER_SKIP } = NODE_FILTER;
 export type NodeFilterLike = ((node: MemoraNode) => number) | { acceptNode(node: MemoraNode): number } | null | undefined;
 
 class Traversal {
-  constructor(public readonly root: MemoraNode, public readonly whatToShow: number, public readonly filter: NodeFilterLike) {}
+  // null for none, as pages see it
+  constructor(public readonly root: MemoraNode, public readonly whatToShow: number, public readonly filter: NodeFilterLike) { this.filter = filter ?? null; }
+  private filtering = false;
 
   protected test(node: MemoraNode): number {
     if (!((this.whatToShow >>> (node.nodeType - 1)) & 1)) return FILTER_SKIP;
-    if (!this.filter) return FILTER_ACCEPT;
-    return Number(typeof this.filter === 'function' ? this.filter(node) : this.filter.acceptNode(node));
+    const { filter } = this;
+    if (!filter) return FILTER_ACCEPT;
+    if (this.filtering) throw new DOMException('Filter function can not be recursive', 'InvalidStateError');
+    this.filtering = true;
+    try {
+      if (typeof filter === 'function') return Number(filter(node)) & 0xffff;
+      if (typeof filter.acceptNode !== 'function') throw new TypeError('NodeFilter.acceptNode is not a function');
+      return Number(filter.acceptNode(node)) & 0xffff;
+    } finally { this.filtering = false; }
   }
 
   // The node after `node` in document order that is not inside it, staying within the root
@@ -30,11 +39,16 @@ class Traversal {
 }
 
 export class TreeWalker extends Traversal {
-  public currentNode: MemoraNode;
+  #current: MemoraNode;
+  public get currentNode(): MemoraNode { return this.#current; }
+  public set currentNode(node: MemoraNode) {
+    if (!(node instanceof MemoraNode)) throw new TypeError("Failed to set the 'currentNode' property on 'TreeWalker': Failed to convert value to 'Node'.");
+    this.#current = node;
+  }
 
   constructor(root: MemoraNode, whatToShow: number, filter: NodeFilterLike) {
     super(root, whatToShow, filter);
-    this.currentNode = root;
+    this.#current = root;
   }
 
   private moveTo(node: MemoraNode): MemoraNode {
@@ -129,6 +143,9 @@ export class NodeIterator extends Traversal {
   constructor(root: MemoraNode, whatToShow: number, filter: NodeFilterLike) {
     super(root, whatToShow, filter);
     this.referenceNode = root;
+    if (!iterators.length) hook();
+    iterators.push(new WeakRef(this));
+    if (iterators.length > 200) iterators = iterators.filter(r => r.deref());
   }
 
   public nextNode(): MemoraNode | null {
@@ -167,4 +184,26 @@ export class NodeIterator extends Traversal {
   }
 
   public detach(): void { /* no-op, as in the standard */ }
+}
+
+// Iterators stay beside a node that leaves the document (DOM Standard, "NodeIterator pre-removing steps")
+let iterators: WeakRef<NodeIterator>[] = [];
+let hooked = false;
+const hook = () => { if (!hooked) { hooked = true; if (!rangesListen) setLeavingHook(iteratorsLeave); } };
+let rangesListen = false;
+export function rangesTookOver(): void { rangesListen = true; }
+export function iteratorsLeave(gone: MemoraNode): void {
+  for (const ref of iterators) {
+    const it = ref.deref();
+    if (!it || gone.contains(it.root) || !gone.contains(it.referenceNode)) continue;
+    if (it.pointerBeforeReferenceNode) {
+      let next: MemoraNode | null = null;
+      for (let n: MemoraNode | null = gone; n && n !== it.root && !next; n = n.parentNode) next = n.nextSibling;
+      if (next) { it.referenceNode = next; continue; }
+      it.pointerBeforeReferenceNode = false;
+    }
+    let before: MemoraNode | null = gone.previousSibling;
+    if (before) while (before.lastChild) before = before.lastChild;
+    it.referenceNode = before ?? gone.parentNode!;
+  }
 }

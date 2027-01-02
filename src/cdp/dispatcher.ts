@@ -14,7 +14,7 @@ import type { InterceptDecision, InterceptedRequest } from '../network/fetcher.j
 import { VIEWPORT, installSandboxCompat, isElementRendered, layoutFor, quadFor } from './dom-compat.js';
 import { dispatchKeyEvent, dispatchMouseEvent, insertText } from './input.js';
 import { ORBIS_VERSION } from '../version.js';
-import type { StoredCookie } from '../network/cookie-jar.js';
+import { parseSameSite, type StoredCookie } from '../network/cookie-jar.js';
 
 type Emit = (event: CDPEvent) => void;
 
@@ -58,7 +58,8 @@ function toCdpCookie(c: StoredCookie) {
     httpOnly: c.httpOnly,
     secure: c.secure,
     session: c.expires === undefined,
-    sameSite: 'Lax',
+    // Left out when the site did not say, as in Chrome
+    ...(c.sameSite ? { sameSite: c.sameSite[0].toUpperCase() + c.sameSite.slice(1) } : {}),
     priority: 'Medium',
     sameParty: false,
     sourceScheme: c.secure ? 'Secure' : 'NonSecure',
@@ -86,7 +87,7 @@ function fromCdpCookie(p: any, fallbackUrl?: string): StoredCookie {
   }
   if (!p.name) throw new Error('Cookie name is required');
   const exp = typeof p.expires === 'number' && p.expires > 0 ? p.expires * 1000 : undefined;
-  return { name: String(p.name), value: String(p.value ?? ''), domain, hostOnly, path: path || '/', secure: !!secure, httpOnly: !!p.httpOnly, expires: exp };
+  return { name: String(p.name), value: String(p.value ?? ''), domain, hostOnly, path: path || '/', secure: !!secure, httpOnly: !!p.httpOnly, expires: exp, sameSite: parseSameSite(p.sameSite) };
 }
 const MAIN_WORLD = '';
 
@@ -315,11 +316,11 @@ export class CDPDispatcher {
 
   // location.href = ... from an evaluated script: navigate after replying, like a renderer would
   private schedulePendingNavigation(page: MemoraPage, emit: Emit): void {
-    const pending = page.sandbox.takePendingNavigation();
-    if (!pending) return;
+    if (!page.hasPendingRequest()) return;
+    const pending = page.pendingUrl() ?? page.url;
     emit({ method: 'Page.frameRequestedNavigation', params: { frameId: page.id, reason: 'scriptInitiated', url: pending, disposition: 'currentTab' } });
     setTimeout(() => {
-      this.withNavigation(page, emit, () => page.goto(pending)).catch(() => {
+      this.withNavigation(page, emit, () => page.takePendingRequest().then(req => (req ? page.goto(req.url, req.init) : undefined))).catch(() => {
         emit({ method: 'Page.frameStoppedLoading', params: { frameId: page.id } });
       });
     }, 0);

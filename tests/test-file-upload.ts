@@ -212,9 +212,9 @@ async function main() {
       await page.goto(`${base}/`);
       assert.deepEqual(await page.evaluate(`(() => {
         const f = document.querySelector('#file');
-        const svg = document.createElement('svg'); const path = document.createElement('path'); svg.appendChild(path);
-        return [f.tagName, document.createElement('div').tagName, f.localName, f.nodeName, svg.tagName, path.tagName];
-      })()`), ['INPUT', 'DIV', 'input', 'INPUT', 'svg', 'path']);
+        const ns = 'http://www.w3.org/2000/svg'; const svg = document.createElementNS(ns, 'svg'); const path = document.createElementNS(ns, 'path'); svg.appendChild(path);
+        return [f.tagName, document.createElement('div').tagName, f.localName, f.nodeName, svg.tagName, path.tagName, document.createElement('svg').tagName];
+      })()`), ['INPUT', 'DIV', 'input', 'INPUT', 'svg', 'path', 'SVG']);
       console.log('  ✓ tagName uppercase, localName lowercase');
     } finally {
       await pw.close().catch(() => {});

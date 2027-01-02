@@ -2,7 +2,9 @@
 // watch, and optionally take over mouse and keyboard (Chrome). Access needs a random per-session token;
 // the Host check stops DNS-rebinding pages from reaching it through a hostname that resolves to 127.0.0.1.
 import crypto from 'node:crypto';
-import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import type http from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createServer } from '../network/http-server.js';
 import type { AddressInfo } from 'node:net';
 import type { Frame, FrameHub } from './frames.js';
 
@@ -105,7 +107,7 @@ export class LiveViewServer {
 
   async start(): Promise<string> {
     if (this.server) return this.url;
-    const server = http.createServer((req, res) => { this.handle(req, res).catch(() => { if (!res.headersSent) res.writeHead(500).end(); else res.end(); }); });
+    const server = createServer((req, res) => { this.handle(req, res).catch(() => { if (!res.headersSent) res.writeHead(500).end(); else res.end(); }); });
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(this.opts.port ?? 0, '127.0.0.1', () => resolve());

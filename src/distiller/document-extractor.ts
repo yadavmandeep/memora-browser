@@ -11,6 +11,7 @@
 
 import { inflateSync, inflateRawSync, constants as zc } from 'node:zlib';
 import { constants as bufferConstants } from 'node:buffer';
+import { decodeAs } from '../network/charset.js';
 
 export type DocumentKind =
   | 'pdf' | 'docx' | 'pptx' | 'xlsx'
@@ -114,7 +115,7 @@ function imageType(bytes: Uint8Array): string | null {
 }
 
 function looksLikeHtml(bytes: Uint8Array): boolean {
-  const head = Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(bytes.length, 512)).toString('utf8').replace(/^﻿/, '').trimStart().toLowerCase();
+  const head = Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(bytes.length, 512)).toString('utf8').replace(/^\uFEFF/, '').trimStart().toLowerCase();
   return head.startsWith('<!doctype html') || head.startsWith('<html');
 }
 
@@ -451,7 +452,7 @@ function decodeText(bytes: Buffer, contentType?: string): string {
   if (bytes[0] === 0xfe && bytes[1] === 0xff) cs = 'utf-16be';
   else if (bytes[0] === 0xff && bytes[1] === 0xfe) cs = 'utf-16le';
   try {
-    return new TextDecoder(cs || 'utf-8').decode(bytes);
+    return decodeAs(cs || 'utf-8', bytes);
   } catch {
     return new TextDecoder('utf-8').decode(bytes);
   }
@@ -533,7 +534,7 @@ function parseDelimited(text: string, delim: string): string[][] {
 }
 
 function extractDelimited(text: string, delim: string | null, b: Builder, maxRows: number): Extracted {
-  const t = text.replace(/^﻿/, '');
+  const t = text.replace(/^\uFEFF/, '');
   let d = delim;
   if (!d) {
     const first = t.split(/\r?\n/, 1)[0] || '';
@@ -555,7 +556,7 @@ function isPrimitive(v: unknown): boolean {
 function extractJson(text: string, b: Builder, maxRows: number): Extracted {
   let data: any;
   try {
-    data = JSON.parse(text.replace(/^﻿/, ''));
+    data = JSON.parse(text.replace(/^\uFEFF/, ''));
   } catch (e: any) {
     b.code(text, 'json');
     return { meta: {}, warnings: [`Invalid JSON (${e?.message || e}); shown as raw text.`] };
@@ -615,7 +616,7 @@ function firstTag(xml: string, tag: string): string | undefined {
 }
 
 function extractXml(text: string, b: Builder): Extracted {
-  const x = text.replace(/^﻿/, '');
+  const x = text.replace(/^\uFEFF/, '');
   const isRss = /<rss[\s>]|<rdf:RDF[\s>]/.test(x);
   const isAtom = /<feed[\s>]/.test(x) && /<entry[\s>]/.test(x);
   if (isRss || isAtom) {
@@ -803,7 +804,7 @@ class ZipFile {
     const e = this.byName.get(name);
     if (!e) return undefined;
     try {
-      return readZipEntry(this.buf, e).toString('utf8').replace(/^﻿/, '');
+      return readZipEntry(this.buf, e).toString('utf8').replace(/^\uFEFF/, '');
     } catch {
       return undefined;
     }

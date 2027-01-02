@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { SessionData } from '../types/index.js';
-import { StoredCookie } from '../network/cookie-jar.js';
+import { parseSameSite, StoredCookie } from '../network/cookie-jar.js';
 import { validateSessionData } from '../engine/session.js';
 
 /**
@@ -8,6 +8,12 @@ import { validateSessionData } from '../engine/session.js';
  *  1. Netscape HTTP Cookie File (standard export from browser extensions like "Get cookies.txt")
  *  2. JSON Cookie array export (EditThisCookie / Cookie-Editor extensions)
  */
+// Exports count in seconds, sessions of Orbis in milliseconds; 0 and -1 are session cookies
+function expiryMs(value: unknown): number | undefined {
+  const n = Number(value ?? NaN);
+  return n > 0 ? Math.round(n < 1e11 ? n * 1000 : n) : undefined;
+}
+
 export class SessionImporter {
   /**
    * Imports cookies from Netscape format or JSON format and converts into Orbis SessionData.
@@ -50,10 +56,12 @@ export class SessionImporter {
           value: String(c.value),
           domain: c.domain || new URL(targetUrl).hostname,
           path: c.path || '/',
-          expires: c.expirationDate ? Math.floor(c.expirationDate) : (c.expires ? Math.floor(c.expires) : undefined),
+          expires: expiryMs(c.expirationDate ?? c.expires),
           hostOnly: !String(c.domain || '').startsWith('.'),
           httpOnly: !!c.httpOnly,
-          secure: !!c.secure
+          secure: !!c.secure,
+          // Extensions write "no_restriction" for None
+          sameSite: c.sameSite === 'no_restriction' ? 'none' : parseSameSite(c.sameSite)
         });
       }
     }
@@ -79,7 +87,7 @@ export class SessionImporter {
 
     for (const line of lines) {
       const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
+      if (!trimmed || (trimmed.startsWith('#') && !trimmed.startsWith('#HttpOnly_'))) continue;
 
       // Netscape tab-separated fields:
       // domain, flag, path, secure, expiration, name, value
@@ -100,8 +108,8 @@ export class SessionImporter {
             domain,
             path,
             secure,
-            expires: isNaN(expires) || expires <= 0 ? undefined : expires,
-            hostOnly: !parts[0].startsWith('.'),
+            expires: expiryMs(expires),
+            hostOnly: !domain.startsWith('.'),
             httpOnly: parts[0].startsWith('#HttpOnly_')
           });
         }

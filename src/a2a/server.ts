@@ -1,4 +1,5 @@
-import http from 'node:http';
+import type http from 'node:http';
+import { createServer } from '../network/http-server.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { McpBridge, McpLike } from '../mcp/bridge.js';
 import { ORBIS_VERSION } from '../version.js';
@@ -72,7 +73,7 @@ export class A2AServer {
     });
     await probe.bridge.close();
 
-    this.server = http.createServer((req, res) => { this.handle(req, res).catch((e) => this.sendJson(res, 500, { error: String(e?.message || e) })); });
+    this.server = createServer((req, res) => { this.handle(req, res).catch((e) => this.sendJson(res, 500, { error: String(e?.message || e) })); });
     await new Promise<void>((resolve, reject) => {
       this.server!.once('error', reject);
       this.server!.listen(this.options.port, this.options.host, () => resolve());

@@ -2,11 +2,11 @@ import { SelfHealingLocator } from '../dom/healing.js';
 import { AgentBlackboard } from '../memory/index.js';
 import { SessionImporter } from '../vault/importer.js';
 import { FlightRecorder, FlightSession, FlightDomSnapshot, buildDomSnapshot, SnapshotStylesheet } from '../recorder/index.js';
-import type { StoredCookie } from '../network/cookie-jar.js';
+import { parseSameSite, type StoredCookie } from '../network/cookie-jar.js';
 import { PIIMasker } from '../firewall/pii/index.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Browser, BrowserContext, Page, Frame, Response, CDPSession, Download, Locator, Route } from 'playwright-core';
+import type { Browser, BrowserContext, Page, Frame, Response, CDPSession, Download, Locator, Request as PageRequest, Route } from 'playwright-core';
 import { parseHTML } from '../dom/parser.js';
 import { extractSemanticSnapshot, extractFramedSnapshot, type SnapshotPart } from '../distiller/semantic-tree.js';
 import { RefRegistry } from '../distiller/refs.js';
@@ -80,6 +80,13 @@ function isSubmission(method: string): boolean {
   return m !== 'GET' && m !== 'HEAD';
 }
 
+// How long settlePage waits for API calls, and for a page that only keeps changing
+const REQUEST_SETTLE_MS = 6000;
+const QUIET_SETTLE_MS = 1500;
+// A call that ends later than this was held open by the server
+const LONG_POLL_MS = 15000;
+const requestKey = (req: PageRequest): string => `${req.method()} ${req.url().split(/[?#]/)[0]}`;
+
 export class ChromeEngine implements EngineAgentAPI {
   private browser: Browser | null = null;
   private context: BrowserContext | null = null;
@@ -96,7 +103,9 @@ export class ChromeEngine implements EngineAgentAPI {
   // Network log and mocks (memora_network): entries per Playwright request, mock route state
   public readonly netlog = new NetworkMonitor();
   // Scripts and API calls in flight per tab, with their start time (settlePage)
-  private runningRequests = new WeakMap<Page, Map<unknown, number>>();
+  private runningRequests = new WeakMap<Page, Map<PageRequest, number>>();
+  // Requests that were still open when settlePage gave up on them (long polling): not waited for again
+  private readonly heldOpen = new Set<string>();
   private requestEntries = new WeakMap<object, NetworkEntry>();
   private mockedRequests = new WeakSet<object>();
   private mockRouteOn: BrowserContext | null = null;
@@ -732,15 +741,30 @@ export class ChromeEngine implements EngineAgentAPI {
       const body = document.body;
       return !!body && (!!body.innerText.trim() || !!body.querySelector('a[href], button, input, select, textarea, canvas, img, video, iframe'));
     }, undefined, { timeout: 5000 }).catch(() => {});
-    const deadline = Date.now() + 1500;
-    const busy = () => [...(this.runningRequests.get(page)?.values() ?? [])].some((at) => at >= since);
+    // Pages behind a login often need seconds for their API calls. A page that keeps starting new ones (polling)
+    // or keeps changing by itself is not waited for that long
+    const begin = Date.now();
+    const deadline = begin + REQUEST_SETTLE_MS;
+    const quietBy = begin + QUIET_SETTLE_MS;
+    let workedAt = begin;
+    let worked = false;
+    // Calls the page made at once, and calls an answer led to (first the user, then their data)
+    const awaited = () => [...(this.runningRequests.get(page) ?? [])]
+      .filter(([req, at]) => at >= since && (worked || at <= Math.max(quietBy, workedAt + 300)) && !this.heldOpen.has(requestKey(req)));
+    const busy = () => awaited().length > 0;
     if (!loaded && !busy()) return;
     while (!page.isClosed() && Date.now() < deadline) {
       if (busy()) {
         await new Promise((r) => setTimeout(r, 25));
+        worked = true;
         continue;
       }
-      const left = deadline - Date.now();
+      // Counted from here, not from the last look: this process may have been held up in between
+      if (worked) workedAt = Date.now();
+      worked = false;
+      // What the last answer draws gets a moment too, also when it came late
+      const left = Math.min(deadline, Math.max(quietBy, workedAt + 300)) - Date.now();
+      if (left <= 0) return;
       // (no named functions in here: they would call a helper of the build that the page does not have)
       const quiet = page.evaluate(async (maxMs) => {
         let observer: MutationObserver | undefined;
@@ -758,6 +782,8 @@ export class ChromeEngine implements EngineAgentAPI {
       if (answered && !busy()) return;
       if (!answered) await page.waitForLoadState('domcontentloaded', { timeout: Math.max(1, deadline - Date.now()) }).catch(() => {});
     }
+    if (this.heldOpen.size > 500) this.heldOpen.clear();
+    for (const [req] of awaited()) this.heldOpen.add(requestKey(req));
   }
 
   // After net::ERR_* Chrome commits chrome-error://chromewebdata/ a moment after goto() rejected; that
@@ -1093,9 +1119,13 @@ export class ChromeEngine implements EngineAgentAPI {
       }
       return (['stylesheet', 'image', 'font', 'media', 'script', 'fetch', 'xhr', 'websocket'].includes(t) ? t : 'other') as ResourceType;
     };
-    const running = new Map<unknown, number>();
+    const running = new Map<PageRequest, number>();
     this.runningRequests.set(page, running);
-    page.on('requestfinished', (req) => { running.delete(req); });
+    page.on('requestfinished', (req) => {
+      // Only slow, not held open: wait for it the next time
+      if (Date.now() - (running.get(req) ?? 0) < LONG_POLL_MS) this.heldOpen.delete(requestKey(req));
+      running.delete(req);
+    });
     page.on('requestfailed', (req) => { running.delete(req); });
     page.on('request', (req) => {
       if (['script', 'fetch', 'xhr'].includes(req.resourceType())) running.set(req, Date.now());
@@ -1429,6 +1459,8 @@ export class ChromeEngine implements EngineAgentAPI {
       path: c.path || '/',
       secure: c.secure,
       httpOnly: c.httpOnly,
+      // Chrome refuses None without Secure
+      ...(c.sameSite && (c.sameSite !== 'none' || c.secure) ? { sameSite: ({ strict: 'Strict', lax: 'Lax', none: 'None' } as const)[c.sameSite] } : {}),
       ...(c.expires ? { expires: Math.floor(c.expires / 1000) } : {}),
     }));
     if (cookies.length) await page.context().addCookies(cookies);
@@ -1445,6 +1477,7 @@ export class ChromeEngine implements EngineAgentAPI {
       path: c.path || '/',
       secure: c.secure,
       httpOnly: c.httpOnly,
+      sameSite: parseSameSite(c.sameSite),
       ...(c.expires > 0 ? { expires: Math.round(c.expires * 1000) } : {}),
     }));
   }

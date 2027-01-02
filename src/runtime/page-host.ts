@@ -100,6 +100,13 @@ export function emit(target: PageEventTarget, type: string, init: Record<string,
 }
 
 export function eventObject(target: any, type: string, init: Record<string, any> = {}): any {
+  const { messageEvent } = target[REALM];
+  if (messageEvent && 'ports' in init) {
+    const message = messageEvent(type, init);
+    message.target = message.currentTarget = target;
+    message.eventPhase = 2;
+    return message;
+  }
   const event: any = {
     type, target, currentTarget: target, srcElement: target, bubbles: false, cancelable: false, composed: false, defaultPrevented: false,
     eventPhase: 2, isTrusted: true, timeStamp: Date.now(),

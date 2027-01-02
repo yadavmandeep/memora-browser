@@ -1,7 +1,8 @@
 // CLI wiring for the Phase 3 features (docs/PHASE3_INTEGRATION.md): Web Bot Auth signing for every
 // server mode, and the Phase 3 MCP tool module (credential vault, OTP inbox, live view, payments).
 import fs from 'node:fs';
-import http from 'node:http';
+import type http from 'node:http';
+import { createServer } from '../network/http-server.js';
 import path from 'node:path';
 import type { Command } from 'commander';
 import type { NetworkOptions } from '../types/index.js';
@@ -53,7 +54,7 @@ export function applyWebBotAuth(opts: any, network: NetworkOptions): RequestSign
     const port = Number(opts.wbaServe);
     if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`Invalid --wba-serve "${opts.wbaServe}": expected a port number`);
     const handler = createDirectoryHandler(signer.keyRing);
-    const server = http.createServer((q, r) => { if (!handler(q, r)) r.writeHead(404).end(); });
+    const server = createServer((q, r) => { if (!handler(q, r)) r.writeHead(404).end(); });
     server.listen(port, '127.0.0.1', () => {
       const addr = server.address();
       process.stderr.write(`[Orbis] Web Bot Auth key directory on http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : port}/.well-known/http-message-signatures-directory (put it behind the https host named in --wba-agent)\n`);

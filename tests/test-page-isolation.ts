@@ -95,7 +95,7 @@ await test('classes, constructors and instanceof', () => {
     class X extends HTMLElement { hi() { return this.localName; } } customElements.define('x-y', X);
     const x = document.createElement('x-y'); document.body.append(x);
     return [
-      d.constructor === HTMLDivElement, d.constructor.name, document.querySelector('input').constructor.name, document.createElement('nope').constructor === HTMLElement,
+      d.constructor === HTMLDivElement, d.constructor.name, document.querySelector('input').constructor.name, document.createElement('nope').constructor === HTMLUnknownElement,
       Object.getPrototypeOf(HTMLElement.prototype) === Element.prototype, Object.getPrototypeOf(Element.prototype) === Node.prototype,
       d instanceof HTMLDivElement, d instanceof HTMLElement, d instanceof Node, d instanceof HTMLInputElement, document instanceof Document, document instanceof Element,
       s instanceof ShadowRoot, s instanceof DocumentFragment, d.firstChild instanceof Element, d.childNodes[1] instanceof Text,

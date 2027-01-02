@@ -47,17 +47,26 @@ const selector = () => {
   return random(5) ? complex() : `${complex()}, ${complex()}`;
 };
 
+await test('an empty word matches nothing, comments leave an element empty, and without a doctype class names have no case', () => {
+  assert.equal(selectAll('p:empty', parseHTML('<!DOCTYPE html><p><!--c--></p><p></p><p> </p>')).length, 2);
+  assert.equal(selectAll('[data-k~=""]', parseHTML('<!DOCTYPE html><p data-k=""></p><p data-k="x y"></p>')).length, 0);
+  assert.equal(selectAll('.a', parseHTML('<p class="A"></p>')).length, 1);
+  assert.equal(selectAll('.a', parseHTML('<!DOCTYPE html><p class="A"></p>')).length, 0);
+});
+
 await test('direct matching finds exactly what css-select finds (20 documents, 4000 selectors)', () => {
   let direct = 0;
   for (let d = 0; d < 20; d++) {
-    const doc = parseHTML(`<body>${html(4)}</body>`);
+    const doc = parseHTML(`<!DOCTYPE html><body>${html(4)}</body>`);
     const all = selectAll('*', doc);
     for (let s = 0; s < 200; s++) {
       const css = selector();
+      // Two things css-select does differently from browsers (checked on their own above)
+      if (css.includes('~=""') || css.includes(':empty')) continue;
       if (fastSelector(css)) direct++;
       const root = random(3) ? doc : pick(all);
       let wanted: any[];
-      try { wanted = CSSselect.selectAll(css, root._kids, { adapter: memoraAdapter }); } catch { wanted = []; }
+      try { wanted = CSSselect.selectAll(css, doc._kids, { adapter: memoraAdapter }).filter((e: any) => root === doc || (e !== root && root.contains(e))); } catch { wanted = []; }
       assert.deepEqual(selectAll(css, root).map(e => all.indexOf(e)), wanted.map(e => all.indexOf(e)), css);
       assert.equal(selectOne(css, root), wanted[0] ?? null, css);
       const el = pick(all);
@@ -69,8 +78,9 @@ await test('direct matching finds exactly what css-select finds (20 documents, 4
   assert.ok(direct > 1500, `only ${direct} selectors took the direct way`);
 });
 
-await test('what the direct matcher does not know goes to css-select; broken selectors match nothing', () => {
-  for (const css of ['a:hover', 'p:nth-child(2)', ':is(a, b)', 'a\\:b', '[data-k="x" i]', '[type=text]', 'svg|a', ':not(a b)', ':scope > a']) assert.equal(fastSelector(css), null, css);
+await test('all standard selectors take the direct way, the extensions of css-select do not; broken selectors match nothing', () => {
+  for (const css of ['a:hover', 'p:nth-child(2)', ':is(a, b)', 'a\\:b', '[data-k="x" i]', '[type=text]', ':not(a b)', ':scope > a']) assert.ok(fastSelector(css), css);
+  for (const css of ['svg|a', 'p:contains("x")']) assert.equal(fastSelector(css), null, css);
   const doc = parseHTML('<p class="a">x</p>');
   for (const css of ['', '.', 'p >', '> p', 'p,', '[', '.a..b', 'p $', ':not(']) { assert.equal(fastSelector(css), null, css); }
   assert.deepEqual(selectAll('p >', doc), []);

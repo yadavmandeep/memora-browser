@@ -1,20 +1,28 @@
-import { selectAll } from '../dom/selector.js';
+import { selectAll, frameElements, selectOne } from '../dom/selector.js';
 import crypto from 'node:crypto';
-import { MemoraDocument, MemoraElement, MemoraNode, domVersion, getAttr, hasAttr, removeAttr, setAttr } from '../dom/node.js';
-import { parseHTML } from '../dom/parser.js';
-import { V8Sandbox, MemoraStorage, collectRunnableScripts } from '../runtime/v8-sandbox.js';
+import { MemoraDocument, MemoraElement, MemoraNode, baseHref, choose, domVersion, dropState, getAttr, hasAttr, removeAttr, setAttr, writeValue } from '../dom/node.js';
+import { DocumentParser, newDocument } from '../dom/parser.js';
+import { XmlError, parseXML, serializeXML } from '../dom/xml.js';
+import { V8Sandbox, MemoraStorage } from '../runtime/v8-sandbox.js';
+import { SessionHistory, type HistoryEntry } from '../runtime/session-history.js';
 import { createWorkerSandbox } from '../runtime/worker-scope.js';
 import { copyDatabases } from '../runtime/indexed-db.js';
 import type { WorkerKind } from '../runtime/page-host.js';
 import { counters } from './metrics.js';
+import type { PageTiming } from '../runtime/page-performance.js';
 import { registrableDomain } from './engine-fallback.js';
+import { closeDialog } from '../dom/html-members.js';
+import { clickOn, keepInitial } from './activation.js';
+import { formOf, radioGroupOf } from '../dom/form-owner.js';
+import { invalidControls, validationMessage } from '../dom/form-controls.js';
+import { isCrossSite, parseReferrerPolicy, type Initiator } from '../network/site.js';
 import { describeView } from './ready-view.js';
 import { DocumentLoader } from './document-loader.js';
 import { mediaChanged, visibilityOf } from '../dom/style.js';
-import { displayName, encodeForm } from '../network/charset.js';
+import { displayName, encodeForm, encodeText } from '../network/charset.js';
 import { withShadowRoots } from '../dom/node.js';
 import { PageRealm } from '../runtime/realm.js';
-import { installPrototypeCompat, installSandboxCompat } from '../cdp/dom-compat.js';
+import { setTextValue, installPrototypeCompat, installSandboxCompat } from '../cdp/dom-compat.js';
 import { NetworkFetcher, type FetchResponse } from '../network/fetcher.js';
 import { CookieJar } from '../network/cookie-jar.js';
 import type { OrbisBrowser } from './browser.js';
@@ -51,8 +59,8 @@ import type { FlightDomSnapshot } from '../recorder/types.js';
 import type { EmulationState } from './agent-api.js';
 import { acceptLanguageFor, baselineEnv, envFromEmulation, evaluateMediaQuery, type SandboxEnv, type ScreenSize } from './native-emulation.js';
 import { fire } from '../cdp/input.js';
-import { installFrameWindows } from './frame-windows.js';
-import { isElementRendered, registerFramePage } from '../cdp/dom-compat.js';
+import { ancestorOrigins, installFrameWindows, isInside, sameOriginPages } from './frame-windows.js';
+import { isElementRendered } from '../cdp/dom-compat.js';
 
 
 // An init script containing this marker also runs on pages without scripts of their own (the JS
@@ -65,6 +73,10 @@ export interface NavigateOptions {
   headers?: Record<string, string>;
   // 'push' adds a history entry, 'replace' overwrites the current one, 'none' leaves history alone
   history?: 'push' | 'replace' | 'none';
+  // The same page again (reload())
+  reload?: boolean;
+  // With 'none': the entry of the history this loads again
+  entry?: HistoryEntry;
   // After scripts ran, wait up to this long for the page's async work (fetch/XHR, promise
   // chains, short timers) to finish before goto() resolves. 0 disables. Default: page.settleTimeoutMs
   settleTimeoutMs?: number;
@@ -79,6 +91,9 @@ export interface NavigateOptions {
   waitUntil?: 'load' | 'ready' | 'domcontentloaded' | 'commit';
   // The raw response of the first request (status, headers, undecoded body text), e.g. to read a 402 offer
   onResponse?: (resp: FetchResponse) => void;
+  // The page whose link, form or script asks for this. Left out, the navigation counts as the user's own, like an
+  // address typed into the address bar: SameSite cookies are sent and no Referer is
+  initiator?: Initiator;
 }
 
 // An <iframe>/<frame> of this page loaded into its own MemoraPage (own document and JS context)
@@ -89,6 +104,7 @@ interface FrameRecord {
   page: MemoraPage | null;
   loading: Promise<void> | null;
   error?: string;
+  history?: SessionHistory;
 }
 
 // Safety guard against runaway nesting (a frame that embeds frames that embed frames...)
@@ -111,7 +127,7 @@ export type PageDialogHandler = (type: 'alert' | 'confirm' | 'prompt', message: 
 // A new browsing context requested by the page: window.open(), <a target=_blank>, Ctrl/Shift+click.
 // foreground: the user would now be looking at it (false for background tabs, e.g. Ctrl+click).
 // Returns false when the popup was blocked (window.open then returns null)
-export type PagePopupHandler = (url: string, opts: { foreground: boolean; opener: MemoraPage }) => boolean;
+export type PagePopupHandler = (url: string, opts: { foreground: boolean; opener: MemoraPage; initiator?: Initiator }) => boolean;
 
 const MAX_SCRIPT_REDIRECTS = 5;
 const DEFAULT_SETTLE_TIMEOUT_MS = 5000;
@@ -139,8 +155,7 @@ export class MemoraPage {
   private stealth: boolean;
   private network: NetworkOptions;
   private pool?: DispatcherPool;
-  private history: string[] = [];
-  private historyIndex: number = -1;
+  private session = new SessionHistory(this);
   // Default upper bound for the post-load settle phase of goto() (see NavigateOptions)
   public settleTimeoutMs: number = DEFAULT_SETTLE_TIMEOUT_MS;
   public lastSnapshot: SemanticPageSnapshot | null = null;
@@ -175,6 +190,7 @@ export class MemoraPage {
     this.network = network;
     this.pool = pool;
     this.fetcher = new NetworkFetcher(network, pool, cookieJar);
+    this.fetcher.context = () => this.initiator();
     // Page realms copy the engine's DOM members: these must be complete by then
     installPrototypeCompat();
     this.document = this.adoptDocument(this.parsePage('<!DOCTYPE html><html><head><title>Memora Empty Page</title></head><body></body></html>'));
@@ -257,28 +273,48 @@ export class MemoraPage {
 
   // A page with scripts is parsed into its own realm. One without runs no page code: its nodes join a realm only if a
   // JS context is created later (evaluate(), inline handlers...)
-  private parsePage(html: string): MemoraDocument {
-    return parseHTML(html, this.initScripts.length || /<script/i.test(html) ? new PageRealm() : undefined);
+  private parsePage(html: string, contentType = 'text/html'): MemoraDocument {
+    const { doc, parser } = this.openPage(html, contentType);
+    parser?.next();
+    return doc;
+  }
+
+  // Without a parser, the document is read already. With `scripts`, the parser stops at the scripts of the page
+  private openPage(html: string, contentType = 'text/html', scripts = false): { doc: MemoraDocument; parser?: DocumentParser } {
+    const realm = this.initScripts.length || /<script/i.test(html) ? new PageRealm() : undefined;
+    const type = contentType.split(';')[0].trim().toLowerCase();
+    if (/[/+]xml$/.test(type)) {
+      // Markup that is not well-formed is read as HTML: a browser would show an error instead of the page
+      try { return { doc: parseXML(html, type, realm) }; } catch (err) { if (!(err instanceof XmlError)) throw err; }
+    }
+    const parser = new DocumentParser(newDocument(realm), html, false, scripts && !!realm);
+    return { doc: parser.doc, parser };
   }
 
   private plainEnv?: SandboxEnv;
   private loader!: DocumentLoader;
   private get loaderPage() {
+    const page = this;
     return (this._loaderPage ??= {
+      get timing() { return page.timing; },
       fetcher: this.fetcher,
       url: () => this.url,
       baseUrl: () => this.baseUrlFor(this.document),
       sandbox: () => this.sandbox,
       hasSandbox: () => !!this._sandbox,
       isCurrent: (doc: MemoraDocument) => this.document === doc,
+      frames: (timeoutMs?: number) => this.loadFrames(timeoutMs),
+      written: () => { const el = this.parentFrame?.elementOfFrame(this); if (el) this.parentFrame!.frameLoaded(el); },
       stylesheets: this.network.loadStylesheets !== false && this.network.stripMode !== 'invisible' && this.network.stripMode !== 'all',
     });
   }
+  private timing: PageTiming = { start: 0, url: 'about:blank', type: 'navigate' };
   private _loaderPage?: ConstructorParameters<typeof DocumentLoader>[1];
 
   // Installs a new document with a fresh (lazy) JS context, like a browser navigation
   private adoptDocument(doc: MemoraDocument): MemoraDocument {
     this.document = doc;
+    if (this.timing.response === undefined || this.timing.domInteractive !== undefined) this.timing = { start: performance.now(), url: this.url, type: 'navigate' };
     this.documentView = null;
     this.documentBytes = null;
     // Unload the previous document's JS: its timers and in-flight requests must not keep running
@@ -288,18 +324,20 @@ export class MemoraPage {
     this.loader = new DocumentLoader(doc, this.loaderPage);
     doc._matchMedia = query => evaluateMediaQuery(query, this._sandbox?.getEnv() ?? this.sandboxEnv() ?? (this.plainEnv ??= baselineEnv(this.network.userAgent)));
     doc.locationAccessor = () => this.url;
+    doc._writer = this.loader;
     // document.cookie: the context's jar, as seen from the page's current URL (http(s) only)
     doc.cookieAccessor = {
-      get: () => (/^https?:/i.test(this.url) ? this.fetcher.cookieJar.scriptCookieString(this.url) : ''),
+      get: () => (/^https?:/i.test(this.url) ? this.fetcher.cookieJar.scriptCookieString(this.url, this.embeddedElsewhere()) : ''),
       set: (value: string) => {
-        if (/^https?:/i.test(this.url)) this.fetcher.cookieJar.setFromScript(value, this.url);
+        if (/^https?:/i.test(this.url)) this.fetcher.cookieJar.setFromScript(value, this.url, this.embeddedElsewhere());
       },
+      list: () => (/^https?:/i.test(this.url) ? this.fetcher.cookieJar.forUrl(this.url, this.embeddedElsewhere()).filter(c => !c.httpOnly) : []),
     };
     // Inline handlers (onclick="...") need the context; creating it replaces this compiler
-    doc.inlineHandlerCompiler = (code: string) => {
+    doc.inlineHandlerCompiler = (...args) => {
       if (this.document !== doc) throw new Error('inline handler on a document that is no longer loaded');
       this.sandbox;
-      return doc.inlineHandlerCompiler!(code);
+      return doc.inlineHandlerCompiler!(...args);
     };
     return doc;
   }
@@ -307,10 +345,10 @@ export class MemoraPage {
   // Parses the HTML and runs its inline scripts synchronously (setContent / restoreState);
   // the JS context is only created if there are any
   private loadDocument(html: string, from?: DocumentLoader): void {
-    const doc = this.adoptDocument(this.parsePage(html));
+    const { doc, parser } = this.openPage(html, undefined, true);
+    this.adoptDocument(doc);
     if (from) this.loader.reuse(from);
-    const scripts = collectRunnableScripts(doc);
-    if (scripts.length) this.sandbox.executeScriptElements(scripts);
+    this.loader.runSync(parser!);
     this.ensureInitContext();
     if (this.document === doc) {
       this.loader.finishSync();
@@ -324,20 +362,25 @@ export class MemoraPage {
     html: string,
     deadline: number,
     waitUntil: NonNullable<NavigateOptions['waitUntil']> = 'load',
-    charset?: string
+    charset?: string,
+    contentType?: string
   ): Promise<void> {
-    const doc = this.adoptDocument(this.parsePage(html));
+    const { doc, parser } = this.openPage(html, contentType, waitUntil !== 'commit');
+    this.adoptDocument(doc);
     if (charset && charset !== 'utf-8') doc._charset = displayName(charset);
-    if (waitUntil !== 'commit') await this.loader.run(deadline, waitUntil === 'domcontentloaded' ? waitUntil : 'load');
+    if (waitUntil === 'commit') parser?.next();
+    else await this.loader.run(deadline, waitUntil === 'domcontentloaded' ? waitUntil : 'load', parser ?? null, html);
   }
 
   // <base href> aware document base URL
   private baseUrlFor(doc: MemoraDocument): string {
-    const base = doc.querySelector('base[href]')?.getAttribute('href');
+    const base = baseHref(doc);
+    // about:blank and srcdoc frames resolve addresses as the page around them does
+    const own = this.parentFrame && /^about:/i.test(this.url) ? this.parentFrame.baseUrlFor(this.parentFrame.document) : this.url;
     if (base) {
-      try { return new URL(base, this.url).toString(); } catch { /* ignore invalid base */ }
+      try { return new URL(base, own).toString(); } catch { /* ignore invalid base */ }
     }
-    return this.url;
+    return own;
   }
 
   // Waits until the current document has no pending async work: in-flight fetch() and
@@ -397,6 +440,7 @@ export class MemoraPage {
 
   public close(): void {
     this.closeFrames();
+    this.session.leave();
     this._sandbox?.dispose();
     this.fetcher.abortInFlight();
     if (this.context) {
@@ -416,7 +460,13 @@ export class MemoraPage {
       env: this.sandboxEnv(),
       onDialog: (type, message, defaultValue) => (this.onDialog ? this.onDialog(type, message, defaultValue) : { accept: true }),
       onWindowOpen: (url: string) => {
-        return this.onPopup ? this.onPopup(url, { foreground: true, opener: this }) : false;
+        return this.onPopup ? this.onPopup(url, { foreground: true, opener: this, initiator: this.initiator() }) : false;
+      },
+      history: {
+        session: this.session,
+        go: delta => this.scriptTraversal(delta),
+        ancestors: () => ancestorOrigins(this),
+        shown: () => !this.parentFrame || this.isLiveFrame,
       },
       onUrlChange: (u: string) => {
         this.url = u;
@@ -431,6 +481,7 @@ export class MemoraPage {
       storageKey: this.fetcher.cookieJar,
       serviceWorkers: this.network.serviceWorkers,
       thirdParty: this.readyMode ? (u: string) => { const site = registrableDomain(this.url); return !!site && registrableDomain(u) !== site; } : undefined,
+      timing: this.timing,
       createWorker: (url, _name, kind, creator) => this.createWorker(url, kind, creator),
     });
   }
@@ -445,6 +496,11 @@ export class MemoraPage {
       fetcher.setEmulation({ ...this.fetcher.getEmulation() });
     }
     const inline = !/^https?:/i.test(url);
+    if (own) {
+      const at = this.initiator();
+      const from: Initiator = { url: inline ? at.url : url, ancestors: at.ancestors, onBlocked: m => worker.log('error', [m]) };
+      fetcher.context = () => from;
+    }
     const worker: V8Sandbox = createWorkerSandbox(url, kind, this.stealth, {
       userAgent: this.network.userAgent,
       env: creator.getEnv(),
@@ -490,16 +546,18 @@ export class MemoraPage {
   private async navigate(url: string, timeoutOrOpts: number | NavigateOptions = {}): Promise<{ status: number; url: string }> {
     const opts: NavigateOptions = typeof timeoutOrOpts === 'number' ? { timeoutMs: timeoutOrOpts } : timeoutOrOpts;
     let target = this.url !== 'about:blank' ? new URL(url, this.url).toString() : url;
-    let request = { method: opts.method, body: opts.body, headers: opts.headers };
-    let historyMode = opts.history || 'push';
+    let request = { method: opts.method, body: opts.body, headers: opts.headers, initiator: opts.initiator };
+    let { entry } = opts;
+    // As in browsers, the address shown already gets no second entry
+    let historyMode = opts.history || (target === this.session.current.url && !opts.method ? 'replace' : 'push');
     // --http-timeout / network.timeoutMs applies unless the caller passes its own
     const timeoutMs = opts.timeoutMs ?? this.network.timeoutMs ?? 20000;
     if (/^about:blank\b/i.test(target)) {
       this.adoptDocument(this.parsePage('<html><head></head><body></body></html>'));
-      this.url = 'about:blank';
+      this.url = target;
       this.lastStatus = 200;
       this.lastChallenge = null;
-      this.recordHistory(this.url, opts.history || 'push');
+      this.recordHistory(this.url, historyMode, entry);
       return { status: 200, url: this.url };
     }
     const settleMs = opts.settleTimeoutMs ?? this.settleTimeoutMs;
@@ -508,6 +566,7 @@ export class MemoraPage {
 
     for (let i = 0; i <= MAX_SCRIPT_REDIRECTS; i++) {
       const deadline = Date.now() + timeoutMs;
+      const start = performance.now();
       const method = (request.method || 'GET').toUpperCase();
       const guard = this.topPage.submitGuard;
       if (guard && method !== 'GET' && method !== 'HEAD') await guard({ url: target, method });
@@ -516,12 +575,14 @@ export class MemoraPage {
       this.url = resp.url;
       this.lastStatus = resp.status;
       this.lastHeaders = resp.headers;
+      this.timing = { start, url: resp.url, type: opts.reload ? 'reload' : historyMode === 'none' ? 'back_forward' : 'navigate', response: performance.now(), bytes: Buffer.byteLength(resp.body) };
       // Documents (PDF, Office, CSV, JSON, images...): extract instead of parsing as HTML; no scripts
       const docKind = resp.rawBody ? detectDocumentKind({ bytes: resp.rawBody, contentType: resp.contentType, url: resp.url }) : null;
-      if (docKind && resp.rawBody) {
+      const plain = docKind && this.parentFrame && resp.rawBody ? frameText(resp.contentType, resp.body) : null;
+      if (docKind && resp.rawBody && !plain) {
         this.lastChallenge = null;
         this.lastChallengeCooldownSec = this.fetcher.recordChallenge(null);
-        this.recordHistory(this.url, historyMode);
+        this.recordHistory(this.url, historyMode, entry);
         const extracted = extractDocument({ bytes: resp.rawBody, contentType: resp.contentType, url: resp.url }, {}, docKind);
         this.adoptDocument(this.parsePage(extracted.html));
         this.documentView = extracted;
@@ -531,7 +592,7 @@ export class MemoraPage {
       }
       this.lastChallenge = detectChallenge({ url: resp.url, status: resp.status, headers: resp.headers, html: resp.body });
       this.lastChallengeCooldownSec = this.fetcher.recordChallenge(this.lastChallenge);
-      this.recordHistory(this.url, historyMode);
+      this.recordHistory(this.url, historyMode, entry);
 
       // Challenge pages need browser APIs the sandbox doesn't have and never complete; running
       // their scripts only burns the navigation timeout. Keep the markup for inspection only.
@@ -545,7 +606,7 @@ export class MemoraPage {
 
       // Parse HTML into high-speed DOM, then run its scripts (inline + external; SPAs /
       // client-side hydration) in a fresh V8 context
-      await this.loadDocumentWithScripts(resp.body, deadline, waitUntil, resp.charset);
+      await this.loadDocumentWithScripts(plain?.html ?? resp.body, deadline, waitUntil, resp.charset, plain?.type ?? resp.contentType);
       if (waitUntil !== 'commit') this.ensureInitContext();
 
       // Settle: let the fetch()/promise/timer work the scripts started finish before "load",
@@ -557,10 +618,11 @@ export class MemoraPage {
 
       // Scripts that assign window.location (or submit a form) trigger a follow-up navigation
       const pending = await this.takePendingRequest();
-      if (!pending || (pending.url === this.url && !pending.init.method)) break;
+      if (!pending || (pending.url === this.url && !pending.init.method && !pending.init.entry)) break;
       target = pending.url;
-      request = { method: pending.init.method ?? 'GET', body: pending.init.body, headers: pending.init.headers };
-      historyMode = 'replace';
+      request = { method: pending.init.method ?? 'GET', body: pending.init.body, headers: pending.init.headers, initiator: pending.init.initiator };
+      historyMode = pending.init.history ?? 'replace';
+      ({ entry } = pending.init);
     }
 
     // Iframes load with the page (bounded by what is left of the navigation timeout); a slow one keeps
@@ -572,6 +634,36 @@ export class MemoraPage {
     }
 
     return { status: this.lastStatus, url: this.url };
+  }
+
+  // This page as the one that makes a request. `policy`: of the element that asks, over the document's own
+  public initiator(policy?: string | null): Initiator {
+    // about:blank and srcdoc frames belong to the page around them
+    const owner = (p: MemoraPage): MemoraPage => (p.parentFrame && /^about:/i.test(p.url) ? owner(p.parentFrame) : p);
+    const page = owner(this);
+    const ancestors: string[] = [];
+    for (let p = page.parentFrame; p; p = p.parentFrame) ancestors.push(owner(p).url);
+    return {
+      url: page.url,
+      ...(ancestors.length ? { ancestors } : {}),
+      referrerPolicy: parseReferrerPolicy(policy) ?? page.referrerPolicy(),
+      onBlocked: message => this._sandbox?.log('error', [message]),
+    };
+  }
+
+  private referrerPolicy(): string | undefined {
+    for (const el of this.document.head?.children ?? []) {
+      if (el.localName !== 'meta' || getAttr(el, 'name')?.toLowerCase() !== 'referrer') continue;
+      const policy = parseReferrerPolicy(getAttr(el, 'content'));
+      if (policy) return policy;
+    }
+    return parseReferrerPolicy(this.lastHeaders['referrer-policy']);
+  }
+
+  // A frame of another site sees and sets only the cookies that allow it
+  private embeddedElsewhere(): { crossSite: boolean } | undefined {
+    if (!this.parentFrame || this.network.cors === false) return undefined;
+    return { crossSite: isCrossSite(this.url, this.initiator()) };
   }
 
   // ── Frames ─────────────────────────────────────────────────────────────────────────────────────
@@ -597,7 +689,7 @@ export class MemoraPage {
   public async loadFrames(timeoutMs?: number, waitUntil?: NavigateOptions['waitUntil']): Promise<void> {
     if (this.frameDepth >= MAX_FRAME_DEPTH) return;
     const doc = this.document;
-    const elements = selectAll('iframe, frame', doc);
+    const elements = frameElements(doc);
     const live = new Set(elements);
     for (const [el, rec] of this.frameRecords) {
       if (!live.has(el) || !el.isConnected) { rec.page?.close(); this.frameRecords.delete(el); }
@@ -613,11 +705,11 @@ export class MemoraPage {
       let rec = this.frameRecords.get(el);
       if (rec && rec.src === src) {
         if (rec.loading) loads.push(rec.loading);
-        else if (rec.page) loads.push(rec.page.loadFrames(timeoutMs, waitUntil));
+        else if (rec.page) loads.push(rec.page.loader.writing ?? rec.page.loadFrames(timeoutMs, waitUntil));
         continue;
       }
       rec?.page?.close();
-      rec = { id: rec?.id ?? `f${this.topPage.nextFrameId++}`, element: el, src, page: null, loading: null };
+      rec = { id: rec?.id ?? `f${this.topPage.nextFrameId++}`, element: el, src, page: null, loading: null, history: rec?.page?.session };
       this.frameRecords.set(el, rec);
       const r = rec;
       r.loading = this.loadFrame(r, srcdoc, timeoutMs, waitUntil).catch((err: any) => { r.error = String(err?.message || err).split('\n')[0]; })
@@ -634,6 +726,7 @@ export class MemoraPage {
     }
     const child = new MemoraPage(this.stealth, this.network, this.pool, this.fetcher.cookieJar);
     child.parentFrame = this;
+    child.session = new SessionHistory(child, this.session.tab, rec.history);
     child.initScripts = this.initScripts;
     child.autoNavigate = this.autoNavigate;
     child.settleTimeoutMs = this.settleTimeoutMs;
@@ -643,15 +736,15 @@ export class MemoraPage {
     // Popups from a frame open from (and need the user activation of) the tab
     child.onPopup = (url, o) => (this.onPopup ? this.onPopup(url, { ...o, opener: this.topPage }) : false);
     rec.page = child;
-    registerFramePage(rec.element, child);
+    child.setContent('<html><head></head><body></body></html>');
     if (srcdoc !== null) {
       child.setContent(srcdoc, 'about:srcdoc');
       await child.loadFrames(timeoutMs);
       this.frameLoaded(rec.element);
       return;
     }
-    if (rec.src === 'about:blank') return;
-    await child.goto(rec.src, { ...(timeoutMs === undefined ? {} : { timeoutMs }), waitUntil });
+    if (rec.src === 'about:blank') { this.frameLoaded(rec.element); return; }
+    await child.goto(rec.src, { ...(timeoutMs === undefined ? {} : { timeoutMs }), waitUntil, initiator: this.initiator(getAttr(rec.element, 'referrerpolicy')) });
     this.frameLoaded(rec.element);
   }
 
@@ -705,7 +798,7 @@ export class MemoraPage {
     const top = this.topPage;
     const origin = (u: string) => { try { return new URL(u).origin; } catch { return 'null'; } };
     const visit = (page: MemoraPage, parentId: string | null) => {
-      for (const el of selectAll('iframe, frame', page.document)) {
+      for (const el of frameElements(page.document)) {
         const rec = page.frameRecords.get(el);
         if (!rec) continue;
         out.push({
@@ -743,35 +836,49 @@ export class MemoraPage {
     return null;
   }
 
-  private recordHistory(url: string, mode: 'push' | 'replace' | 'none'): void {
-    if (mode === 'none') return;
-    if (mode === 'replace' && this.historyIndex >= 0) {
-      this.history[this.historyIndex] = url;
-      return;
+  // A document takes its place in the history. `entry`: the one it was loaded for again (back, forward)
+  private recordHistory(url: string, mode: 'push' | 'replace' | 'none', entry?: HistoryEntry): void {
+    const { session } = this;
+    if (mode !== 'none') { session[mode](url); return; }
+    if (entry) session.select(entry);
+    session.current.url = url;
+  }
+
+  public canGoBack(): boolean { return this.session.tab.can(-1); }
+  public canGoForward(): boolean { return this.session.tab.can(1); }
+  public back(): Promise<{ status: number; url: string } | null> { return this.traverse(-1); }
+  public forward(): Promise<{ status: number; url: string } | null> { return this.traverse(1); }
+
+  // Moves through the history of the tab. Another state of the same document (history.pushState, a fragment) loads nothing
+  private async traverse(delta: number): Promise<{ status: number; url: string } | null> {
+    const moves = this.moves(delta);
+    if (!moves) return null;
+    for (const { page, entry, loads } of moves) {
+      if (loads) await page.goto(entry.url, { history: 'none', entry });
+      else { page.showEntry(entry); await page.waitForIdle(); }
     }
-    this.history = this.history.slice(0, this.historyIndex + 1);
-    this.history.push(url);
-    this.historyIndex = this.history.length - 1;
+    return { status: this.lastStatus, url: this.url };
   }
 
-  public canGoBack(): boolean {
-    return this.historyIndex > 0;
+  // The same, asked for by a script: documents are loaded like any navigation of a script
+  private scriptTraversal(delta: number): void {
+    for (const { page, entry, loads } of this.moves(delta) ?? []) {
+      if (!loads) { page.showEntry(entry); continue; }
+      page.pendingLink = { url: entry.url, init: { history: 'none', entry, initiator: page.initiator() } };
+      page.scheduleAutoNavigation();
+    }
   }
 
-  public canGoForward(): boolean {
-    return this.historyIndex < this.history.length - 1;
+  private moves(delta: number): { page: MemoraPage; entry: HistoryEntry; loads: boolean }[] | null {
+    const all = this.session.tab.move(delta)?.map(({ history, entry }) => ({ page: history.owner as MemoraPage, entry, loads: entry.document !== history.current.document })) ?? null;
+    // Frames go with the document they are in
+    return all?.filter(({ page }) => !all.some(m => m.loads && m.page !== page && isInside(page, m.page))) ?? null;
   }
 
-  public async back(): Promise<{ status: number; url: string } | null> {
-    if (!this.canGoBack()) return null;
-    this.historyIndex--;
-    return this.goto(this.history[this.historyIndex], { history: 'none' });
-  }
-
-  public async forward(): Promise<{ status: number; url: string } | null> {
-    if (!this.canGoForward()) return null;
-    this.historyIndex++;
-    return this.goto(this.history[this.historyIndex], { history: 'none' });
+  private showEntry(entry: HistoryEntry): void {
+    if (this._sandbox) { this._sandbox.showEntry(entry); return; }
+    this.session.select(entry);
+    this.url = entry.url;
   }
 
   // Click with browser default actions: follows links, submits forms, toggles
@@ -783,71 +890,93 @@ export class MemoraPage {
     if (!elem) throw new Error(`Element "${target}" not found`);
     this.operation();
 
-    const prevChecked = hasAttr(elem, 'checked');
-    const type = (getAttr(elem, 'type') || '').toLowerCase();
-    const isCheckable = elem.localName === 'input' && (type === 'checkbox' || type === 'radio');
-
-    // Checkbox/radio state flips before listeners run, as in browsers
-    if (isCheckable) this.setChecked(elem, type === 'radio' ? true : !prevChecked);
-
-    const notPrevented = init ? fire(this, elem, 'MouseEvent', 'click', { ...init }) : elem.click();
-
-    if (!notPrevented) {
-      if (isCheckable) this.setChecked(elem, prevChecked);
-      return false;
-    }
-    if (isCheckable) {
-      elem._emit({ type: 'input', target: elem, bubbles: true });
-      elem._emit({ type: 'change', target: elem, bubbles: true });
-    }
-
-    if (elem.localName === 'option') {
-      this.selectOption(elem);
-      return false;
-    }
-
-    // Navigation requested by a click handler (location.href = ..., form.submit())
+    if (!clickOn(this, elem, true, init) && !this.hasPendingRequest()) return false;
+    if (elem.localName === 'option') this.selectOption(elem);
+    // Where the click leads: a link, a form, or a handler that set location
     const pending = await this.takePendingRequest();
-    if (pending) {
-      await this.goto(pending.url, pending.init);
-      return true;
-    }
-
-    const link = closest(elem, e => e.localName === 'a' && hasAttr(e, 'href'));
-    if (link) {
-      const href = getAttr(link, 'href')!;
-      if (href.startsWith('#') || href.toLowerCase().startsWith('javascript:')) return false;
-      const dest = new URL(href, this.baseUrlFor(this.document)).toString();
-      const targetName = (getAttr(link, 'target') ?? this.document.querySelector('base[target]')?.getAttribute('target') ?? '').trim().toLowerCase();
-      const background = !!(init && (init.ctrlKey || init.metaKey || init.button === 1));
-      const newWindow = !!init?.shiftKey;
-      if (this.onPopup && (background || newWindow || (targetName && targetName !== '_self' && targetName !== '_top' && targetName !== '_parent'))) {
-        this.onPopup(dest, { foreground: !background, opener: this });
-        return false;
-      }
-      await this.goto(dest);
-      return true;
-    }
-
-    const isSubmitter =
-      (elem.localName === 'button' && (type === '' || type === 'submit')) ||
-      (elem.localName === 'input' && (type === 'submit' || type === 'image'));
-    if (isSubmitter && !hasAttr(elem, 'disabled')) {
-      const form = this.formOwner(elem);
-      if (form) return this.submitForm(form, elem);
-    }
-    return false;
+    if (!pending) return false;
+    await this.goto(pending.url, pending.init);
+    return true;
   }
 
-  private setChecked(elem: MemoraElement, checked: boolean): void {
+  // What a click on a link does. The page is left after the current task, like with location.href
+  public followLink(link: MemoraElement, event: Partial<ClickInit> = {}): void {
+    let dest: URL;
+    try { dest = new URL(getAttr(link, 'href')!.trim(), this.baseUrlFor(this.document)); } catch { return; }
+    if (dest.protocol === 'javascript:') { this.sandbox.runJavaScriptUrl(dest.href); return; }
+    if (hasAttr(link, 'download') && /^(blob|data):$/.test(dest.protocol)) return;
+    const initiator = this.initiator(/(^|\s)noreferrer(\s|$)/i.test(getAttr(link, 'rel') ?? '') ? 'no-referrer' : getAttr(link, 'referrerpolicy'));
+    const rawTarget = this.targetOf(link);
+    const targetName = rawTarget.toLowerCase();
+    const background = !!(event.ctrlKey || event.metaKey || event.button === 1);
+    const frame = background || event.shiftKey ? null : this.frameFor(rawTarget);
+    if (frame && frame !== this) { frame.navigateFrom(Promise.resolve({ url: dest.href, init: { initiator } })); return; }
+    if (this.onPopup && !frame && (background || event.shiftKey || (targetName && targetName !== '_self' && targetName !== '_top' && targetName !== '_parent'))) {
+      this.onPopup(dest.href, { foreground: !background, opener: this, initiator });
+      return;
+    }
+    if (dest.hash || dest.href.endsWith('#')) {
+      const [here, there] = [this.url.split('#')[0], dest.href.split('#')[0]];
+      if (here === there) {
+        if (this._sandbox) this._sandbox.toFragment(dest);
+        else if (dest.href !== this.url) { this.session.push(dest.href, null, this.session.current.document); this.url = dest.href; }
+        return;
+      }
+    }
+    this.pendingLink = { url: dest.href, init: { initiator, ...(dest.href === this.url ? { history: 'replace' } : {}) } };
+    this.scheduleAutoNavigation();
+  }
+  private pendingLink: { url: string; init: NavigateOptions } | null = null;
+
+  private targetOf(el: MemoraElement, submitter?: MemoraElement | null): string {
+    return ((submitter && getAttr(submitter, 'formtarget')) ?? getAttr(el, 'target') ?? this.document.querySelector('base[target]')?.getAttribute('target') ?? '').trim();
+  }
+
+  // The page of this tab a target names; null: none, a browser would open a window
+  private frameFor(target: string): MemoraPage | null {
+    const reachable = (page: MemoraPage | null) => (page && sameOriginPages(page, this) ? page : this);
+    switch (target.toLowerCase()) {
+      case '': case '_self': return this;
+      case '_parent': return reachable(this.parentFrame);
+      case '_top': return reachable(this.topPage);
+      case '_blank': return null;
+    }
+    const named = (page: MemoraPage): MemoraPage | null => {
+      // A frame has its page as soon as it is in the document
+      if (frameElements(page.document).some(el => getAttr(el, 'name') === target && !page.loadedFrame(el))) page.loadFrames().catch(() => {});
+      for (const rec of page.frameRecords.values()) if (rec.page && rec.element.isConnected && getAttr(rec.element, 'name') === target) return rec.page;
+      for (const rec of page.frameRecords.values()) { const hit = rec.page && named(rec.page); if (hit) return hit; }
+      return null;
+    };
+    return named(this) ?? (this.topPage === this ? null : named(this.topPage));
+  }
+
+  // A link or form of another document leads here. Of several in one task the last one counts
+  private planned: object | null = null;
+  private navigateFrom(request: Promise<{ url: string; init: NavigateOptions } | null>, stands: () => boolean = () => true): void {
+    const plan = (this.planned = {});
+    const parent = this.parentFrame;
+    const rec = parent && [...parent.frameRecords.values()].find(r => r.page === this);
+    if (!parent || !rec) {
+      request.then(req => { if (req && this.planned === plan) { this.pendingLink = req; this.scheduleAutoNavigation(); } }).catch(() => {});
+      return;
+    }
+    const run: Promise<void> = new Promise<void>(resolve => setImmediate(resolve)).then(async () => {
+      const req = await request;
+      if (!req || !stands() || this.planned !== plan || rec.page !== this) return;
+      await this.goto(req.url, req.init);
+      if (rec.page === this) parent.frameLoaded(rec.element);
+    }).catch((err: any) => { rec.error = String(err?.message || err).split('\n')[0]; }).finally(() => { if (rec.loading === run) rec.loading = null; });
+    rec.loading = run;
+  }
+
+  public radioGroup(elem: MemoraElement): MemoraElement[] { return radioGroupOf(elem); }
+
+  public setChecked(elem: MemoraElement, checked: boolean): void {
+    keepInitial(elem, 'checked');
     if (checked) {
-      const type = (getAttr(elem, 'type') || '').toLowerCase();
-      const name = getAttr(elem, 'name');
-      if (type === 'radio' && name) {
-        const scope = this.formOwner(elem) || this.document;
-        for (const other of scope.querySelectorAll(`input[type="radio"]`)) {
-          if (other !== elem && getAttr(other, 'name') === name) removeAttr(other, 'checked');
-        }
+      if ((getAttr(elem, 'type') || '').toLowerCase() === 'radio') {
+        for (const other of this.radioGroup(elem)) if (other !== elem) dropState(other, 'checked');
       }
       setAttr(elem, 'checked', '');
     } else {
@@ -857,9 +986,9 @@ export class MemoraPage {
 
   public selectOption(option: MemoraElement): void {
     const select = closest(option, e => e.localName === 'select');
+    if (!select || hasAttr(select, 'multiple')) keepInitial(option, 'selected');
     if (select && !hasAttr(select, 'multiple')) {
-      for (const o of select.querySelectorAll('option')) removeAttr(o, 'selected');
-      setAttr(option, 'selected', '');
+      choose(select, [option]);
     } else if (hasAttr(option, 'selected')) {
       removeAttr(option, 'selected');
     } else {
@@ -871,14 +1000,7 @@ export class MemoraPage {
     }
   }
 
-  public formOwner(elem: MemoraElement): MemoraElement | null {
-    const formId = getAttr(elem, 'form');
-    if (formId) {
-      const byId = this.document.querySelector(`form[id="${formId.replace(/"/g, '\\"')}"]`);
-      if (byId) return byId;
-    }
-    return closest(elem, e => e.localName === 'form');
-  }
+  public formOwner(elem: MemoraElement): MemoraElement | null { return formOf(elem); }
 
   // Implicit/explicit form submission: fires "submit", then navigates with the form data.
   // fireEvent false is HTMLFormElement.submit(): no submit event, straight to the navigation
@@ -891,6 +1013,12 @@ export class MemoraPage {
       }
       return false;
     }
+    const frame = this.frameFor(this.targetOf(form, submitter));
+    if (frame && frame !== this && frame.parentFrame) {
+      frame.navigateFrom(this.formSubmission(form, submitter));
+      await [...frame.parentFrame.frameRecords.values()].find(r => r.page === frame)?.loading;
+      return true;
+    }
     const req = await this.formSubmission(form, submitter);
     if (!req) return false;
     await this.goto(req.url, req.init);
@@ -898,6 +1026,16 @@ export class MemoraPage {
   }
 
   // Dispatches "submit" on the form; false when a listener cancelled it
+  // The checks a browser makes before it sends a form: a form with an invalid control stays
+  public passesChecks(form: MemoraElement, submitter?: MemoraElement | null): boolean {
+    if (hasAttr(form, 'novalidate') || (submitter && hasAttr(submitter, 'formnovalidate'))) return true;
+    const wrong = invalidControls(form);
+    if (!wrong) return true;
+    if (wrong[0]) (wrong[0] as any).focus?.();
+    for (const el of wrong) this._sandbox?.log('warn', [`Form not submitted: ${getAttr(el, 'name') || getAttr(el, 'id') || el.localName}: ${validationMessage(el)}`]);
+    return false;
+  }
+
   public fireSubmitEvent(form: MemoraElement, submitter?: MemoraElement | null): boolean {
     let event: any;
     try {
@@ -918,38 +1056,56 @@ export class MemoraPage {
     return !event.defaultPrevented;
   }
 
+  // <form method=dialog> closes its dialog instead of navigating
+  private closesDialog(form: MemoraElement, submitter?: MemoraElement | null): boolean {
+    if ((submitter?.getAttribute('formmethod') || getAttr(form, 'method') || '').toLowerCase() !== 'dialog') return false;
+    const dialog = closest(form, e => e.localName === 'dialog');
+    if (dialog) closeDialog(dialog, submitter ? getAttr(submitter, 'value') ?? undefined : '');
+    return true;
+  }
+
   // The navigation a form submission makes (method, URL, encoded body); null when it cannot navigate
   private async formSubmission(form: MemoraElement, submitter?: MemoraElement | null): Promise<{ url: string; init: NavigateOptions } | null> {
+    if (this.closesDialog(form, submitter)) return null;
     const sub = submitter ?? undefined;
-    const entries = collectFormData(form, this.document, sub);
+    const charset = (getAttr(form, 'accept-charset') || this.document._charset || 'UTF-8').trim().split(/\s+/)[0];
+    const normal = (text: string) => text.replace(/\r\n?|\n/g, '\r\n');
+    const entries = collectFormData(form, this.document, sub, charset);
+    if (!form.isConnected) return null; // its "formdata" listener took it out
     // Non-multipart submissions send a file's name only, as browsers do
-    const encoded = () => encodeForm(entries.map(([name, value]) => [name, typeof value === 'string' ? value : value.name]), getAttr(form, 'accept-charset') || this.document._charset);
+    const encoded = () => encodeForm(entries.map(([name, value]) => [normal(name), normal(typeof value === 'string' ? value : value.name)]), charset);
 
     const method = ((sub?.getAttribute('formmethod') || getAttr(form, 'method') || 'get')).toUpperCase();
-    const actionAttr = sub?.getAttribute('formaction') || getAttr(form, 'action') || this.url;
+    const actionAttr = ((sub && getAttr(sub, 'formaction')) ?? getAttr(form, 'action'))?.trim() || null;
     let action: URL;
     try {
-      action = new URL(actionAttr, this.url);
+      action = actionAttr === null ? new URL(this.url) : new URL(actionAttr, this.baseUrlFor(this.document));
     } catch {
       // e.g. a relative action on an about:blank document: browsers don't navigate either
       return null;
     }
 
+    if (action.protocol === 'javascript:') { this.sandbox.runJavaScriptUrl(action.href); return null; }
     const enctype = (sub?.getAttribute('formenctype') || getAttr(form, 'enctype') || '').toLowerCase();
-    const origin = (() => { try { return new URL(this.url).origin; } catch { return 'null'; } })();
+    const initiator = this.initiator();
     if (method === 'POST' && enctype === 'multipart/form-data') {
-      const { body, contentType } = await encodeMultipart(entries);
-      return { url: action.toString(), init: { method: 'POST', body, headers: { 'Content-Type': contentType, 'Origin': origin, 'Referer': this.url } } };
+      const { body, contentType } = await encodeMultipart(entries.map(([name, value]) => [normal(name), value]), charset);
+      return { url: action.toString(), init: { method: 'POST', body, headers: { 'Content-Type': contentType }, initiator } };
+    }
+    if (method === 'POST' && enctype === 'text/plain') {
+      const body = entries.map(([name, value]) => `${normal(name)}=${normal(typeof value === 'string' ? value : value.name)}\r\n`).join('');
+      return { url: action.toString(), init: { method: 'POST', body: new Uint8Array(encodeText(body, charset)), headers: { 'Content-Type': 'text/plain' }, initiator } };
     }
     if (method === 'POST') {
-      return { url: action.toString(), init: { method: 'POST', body: encoded(), headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Origin': origin, 'Referer': this.url } } };
+      return { url: action.toString(), init: { method: 'POST', body: encoded(), headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, initiator } };
     }
     action.search = encoded();
-    return { url: action.toString(), init: {} };
+    if (!action.search) action.href = action.href.replace(/\??(#|$)/, '?$1');
+    return { url: action.toString(), init: { initiator } };
   }
 
   // form.submit() / form.requestSubmit() from page script: the navigation happens after the script returns
-  private pendingForm: { form: MemoraElement; submitter: MemoraElement | null } | null = null;
+  private pendingForm: { form: MemoraElement; submitter: MemoraElement | null; request: Promise<{ url: string; init: NavigateOptions } | null> } | null = null;
   // Set by NativeEngineAdapter: run script-requested navigations by themselves (location assignment,
   // form.submit() from a timer or an onchange handler), as a browser does. CDP / WebDriver keep
   // driving those navigations themselves.
@@ -958,10 +1114,31 @@ export class MemoraPage {
   // The script-requested navigation started by autoNavigate, from building its request (form data) to load
   public autoNavigation: Promise<void> | null = null;
 
+  private readonly submitting = new WeakSet<MemoraElement>();
+  private readonly plannedForms = new WeakMap<MemoraElement, object>();
   public requestFormSubmit(form: MemoraElement, submitter: MemoraElement | null, viaRequestSubmit: boolean): void {
-    if (form.ownerDocument !== this.document) return;
-    if (viaRequestSubmit && !this.fireSubmitEvent(form, submitter)) return;
-    this.pendingForm = { form, submitter };
+    if (form.ownerDocument !== this.document || !form.isConnected) return;
+    if (viaRequestSubmit) {
+      // Asked again by its own listeners
+      if (this.submitting.has(form)) return;
+      this.submitting.add(form);
+      try { if (!this.passesChecks(form, submitter) || !this.fireSubmitEvent(form, submitter)) return; } finally { this.submitting.delete(form); }
+      if (!form.isConnected) return;
+    }
+    if (this.closesDialog(form, submitter)) return;
+    // What the form holds now is sent, not what the script writes into it afterwards
+    const request = this.formSubmission(form, submitter);
+    request.catch(() => {});
+    if (!form.isConnected) return;
+    const frame = this.frameFor(this.targetOf(form, submitter));
+    // What the button does by itself replaces the navigations its listeners asked for with submit()
+    if (viaRequestSubmit || !this.plannedForms.has(form)) this.plannedForms.set(form, {});
+    const plan = this.plannedForms.get(form);
+    if (frame && frame !== this) {
+      frame.navigateFrom(request, () => this.plannedForms.get(form) === plan);
+      return;
+    }
+    this.pendingForm = { form, submitter, request };
     this.scheduleAutoNavigation();
   }
 
@@ -969,16 +1146,26 @@ export class MemoraPage {
   public async takePendingRequest(): Promise<{ url: string; init: NavigateOptions } | null> {
     const form = this.pendingForm;
     this.pendingForm = null;
+    const link = this.pendingLink;
+    this.pendingLink = null;
     const loc = this.takePendingNavigation();
-    if (form && form.form.isConnected) {
-      const req = await this.formSubmission(form.form, form.submitter);
+    const history = this._sandbox?.pendingHistory;
+    if (form) {
+      const req = await form.request;
       if (req) return req;
     }
-    return loc ? { url: loc, init: {} } : null;
+    if (link) return link;
+    return loc ? { url: loc, init: { initiator: this.initiator(), ...(history ? { history } : {}) } } : null;
+  }
+
+  // Where it leads, as far as that is known before the form is encoded
+  public pendingUrl(): string | null {
+    if (this.pendingForm) try { return new URL(this.pendingForm.submitter?.getAttribute('formaction') || getAttr(this.pendingForm.form, 'action') || this.url, this.url).href; } catch { return null; }
+    return this.pendingLink?.url ?? this._sandbox?.peekPendingNavigation() ?? null;
   }
 
   public hasPendingRequest(): boolean {
-    return !!this.pendingForm || !!this._sandbox?.hasPendingNavigation();
+    return !!this.pendingForm || !!this.pendingLink || !!this._sandbox?.hasPendingNavigation();
   }
 
   public scheduleAutoNavigation(): void {
@@ -989,7 +1176,13 @@ export class MemoraPage {
       this.autoNavigateQueued = false;
       if (this.currentNavigation || !this.hasPendingRequest()) return;
       const run: Promise<void> = this.takePendingRequest().then((req) => {
-        if (req && !this.currentNavigation) return this.goto(req.url, req.init).then(() => {});
+        if (!req || this.currentNavigation) return;
+        return this.goto(req.url, req.init).then(() => {
+          // The frame element of the outer page hears of it
+          const parent = this.parentFrame;
+          const rec = parent && [...parent.frameRecords.values()].find(r => r.page === this);
+          if (parent && rec) parent.frameLoaded(rec.element);
+        });
       }).catch((err: any) => {
         this._sandbox?.log('error', [`Navigation failed: ${err?.message || err}`]);
       }).finally(() => {
@@ -1001,6 +1194,7 @@ export class MemoraPage {
 
   public setContent(html: string, url: string = 'about:blank'): void {
     this.url = url;
+    this.session.refill(url);
     this.loadDocument(html);
   }
 
@@ -1016,6 +1210,7 @@ export class MemoraPage {
   public content(): string {
     // Serialize like a browser: doctype + the document's children (the <html> element),
     // not the synthetic "#document" node itself
+    if (this.document._xml) return serializeXML(this.document);
     return `<!DOCTYPE html>${this.document.innerHTML}`;
   }
 
@@ -1024,11 +1219,11 @@ export class MemoraPage {
   }
 
   public querySelector(selector: string): MemoraElement | null {
-    return this.document.querySelector(selector);
+    return selectOne(selector, this.document);
   }
 
   public querySelectorAll(selector: string): MemoraElement[] {
-    return this.document.querySelectorAll(selector);
+    return selectAll(selector, this.document);
   }
 
   // Resolve target element using the modular LocatorEngine (Action IDs, labels, text, xpath, role, testid, css)
@@ -1081,14 +1276,14 @@ export class MemoraPage {
     }
 
     // Case 3: elem is a custom dropdown trigger (combobox, button, div)
-    elem.click();
+    clickOn(this, elem, true);
     
     // Look for options in document or within elem
     const candidates = this.document.querySelectorAll('[role="option"], [role="menuitem"], li, .dropdown-item, .select-option');
     const valLower = valueOrText.trim().toLowerCase();
     const matched = candidates.find(c => c.textContent.trim().toLowerCase() === valLower || c.textContent.trim().toLowerCase().includes(valLower));
     if (matched) {
-      matched.click();
+      clickOn(this, matched, true);
       return true;
     }
 
@@ -1169,7 +1364,7 @@ export class MemoraPage {
       return this.selectDropdownOption(elem, text);
     }
 
-    elem.value = text;
+    setTextValue(elem, text);
     elem._emit({
       type: 'input',
       target: elem,
@@ -1194,7 +1389,7 @@ export class MemoraPage {
     if (!this.url || this.url === 'about:blank') {
       return { status: 200, url: this.url };
     }
-    return this.goto(this.url, { history: 'replace' });
+    return this.goto(this.url, { history: 'none', reload: true });
   }
 
   public getLogs(): Array<{ type: string; text: string; timestamp: number }> {
@@ -1256,7 +1451,7 @@ export class MemoraPage {
   protected snapshotParts(): SnapshotPart[] {
     const parts: SnapshotPart[] = [{ doc: this.document, url: this.url }];
     const visit = (page: MemoraPage) => {
-      for (const el of selectAll('iframe, frame', page.document)) {
+      for (const el of frameElements(page.document)) {
         const rec = page.frameRecords.get(el);
         if (!rec?.page || rec.loading) continue;
         parts.push({ frame: rec.id, frameUrl: rec.page.url, frameName: getAttr(el, 'name') || undefined, doc: rec.page.document, url: rec.page.url });
@@ -1333,16 +1528,24 @@ export class MemoraPage {
       const type = (getAttr(elem, 'type') || '').toLowerCase();
       if (elem.localName === 'input' && (type === 'checkbox' || type === 'radio')) {
         const shouldCheck = val === 'true' || val === '1' || val === 'yes' || val === 'checked' || val === 'on';
-        this.setChecked(elem, shouldCheck);
-        elem._emit({ type: 'input', target: elem, bubbles: true });
-        elem._emit({ type: 'change', target: elem, bubbles: true });
+        const before = hasAttr(elem, 'checked');
+        if (before !== shouldCheck) {
+          // A person clicks the box, and frameworks listen for that click; a radio button cannot be clicked off
+          if (type === 'checkbox' || shouldCheck) {
+            if (!clickOn(this, elem, true)) { skipped.push(target); continue; }
+          } else {
+            this.setChecked(elem, false);
+            elem._emit({ type: 'input', target: elem, bubbles: true });
+            elem._emit({ type: 'change', target: elem, bubbles: true });
+          }
+        }
       } else if (elem.localName === 'select') {
         const option = elem.querySelector(`option[value="${val}"]`) ||
           elem.querySelectorAll('option').find(o => o.textContent.trim() === val);
         if (option) {
           this.selectOption(option);
         } else {
-          elem.value = val;
+          writeValue(elem, val);
           elem._emit({ type: 'change', target: elem, bubbles: true });
         }
       } else if (getAttr(elem, 'contenteditable') === 'true' || getAttr(elem, 'contenteditable') === '') {
@@ -1549,7 +1752,15 @@ function closest(elem: MemoraElement, test: (e: MemoraElement) => boolean): Memo
 export { collectFormData };
 
 // multipart/form-data body per the HTML spec (binary-safe; empty file selections keep filename="")
-export async function encodeMultipart(entries: Array<[string, string | File]>): Promise<{ body: Uint8Array; contentType: string }> {
+// Text and XML in a frame: the document a browser makes of it, which the page around it may read
+function frameText(contentType: string, body: string): { html: string; type: string } | null {
+  const type = contentType.split(';')[0].trim().toLowerCase();
+  if (/[/+]xml$/.test(type)) return { html: body, type };
+  if (!/^text\/(?!html$)|^application\/(json|javascript)$/.test(type)) return null;
+  return { html: `<html><head></head><body><pre>${body.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</pre></body></html>`, type: 'text/html' };
+}
+
+export async function encodeMultipart(entries: Array<[string, string | File]>, charset = 'utf-8'): Promise<{ body: Uint8Array; contentType: string }> {
   const boundary = `----OrbisFormBoundary${crypto.randomBytes(12).toString('hex')}`;
   const esc = (v: string) => v.replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
   const CRLF = '\r\n';
@@ -1557,9 +1768,9 @@ export async function encodeMultipart(entries: Array<[string, string | File]>): 
   for (const [name, value] of entries) {
     if (typeof value === 'string') {
       const text = value.replace(/\r\n|\r|\n/g, CRLF);
-      parts.push(Buffer.from(`--${boundary}${CRLF}Content-Disposition: form-data; name="${esc(name)}"${CRLF}${CRLF}${text}${CRLF}`));
+      parts.push(encodeText(`--${boundary}${CRLF}Content-Disposition: form-data; name="${esc(name)}"${CRLF}${CRLF}${text}${CRLF}`, charset));
     } else {
-      parts.push(Buffer.from(`--${boundary}${CRLF}Content-Disposition: form-data; name="${esc(name)}"; filename="${esc(value.name)}"${CRLF}Content-Type: ${value.type || 'application/octet-stream'}${CRLF}${CRLF}`));
+      parts.push(encodeText(`--${boundary}${CRLF}Content-Disposition: form-data; name="${esc(name)}"; filename="${esc(value.name)}"${CRLF}Content-Type: ${value.type || 'application/octet-stream'}${CRLF}${CRLF}`, charset));
       parts.push(Buffer.from(await value.arrayBuffer()));
       parts.push(Buffer.from(CRLF));
     }

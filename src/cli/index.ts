@@ -48,6 +48,7 @@ function addNetworkOptions(cmd: Command): Command {
     .option('--max-response <mb>', 'Largest response a page may load, in megabytes after decompression (default: 100, 0: no limit)')
     .option('--no-stylesheets', 'Do not load stylesheets: saves requests, but what only they hide stays in snapshots')
     .option('--no-service-workers', 'Do not let pages register service workers')
+    .option('--no-cors', 'Native engine: do not enforce CORS and SameSite cookies (pages can read every site with your cookies)')
     .option('--allow-file-urls', 'Let pages be opened from file: URLs (and Chrome internal pages): off by default because it lets the agent read local files')
     .option('--obey-robots', 'Fetch robots.txt for every origin and block requests it disallows (RFC 9309)')
     .option('--robots-agent <token>', 'Product token matched against robots.txt User-agent lines (default: MemoraBrowser)')
@@ -144,6 +145,7 @@ function parseNetworkOptions(opts: any): NetworkOptions {
   }
   if (opts.stylesheets === false) network.loadStylesheets = false;
   if (opts.serviceWorkers === false) network.serviceWorkers = false;
+  if (opts.cors === false) network.cors = false;
   if (opts.onChallenge !== undefined) {
     if (opts.onChallenge !== 'report' && opts.onChallenge !== 'stop') throw new Error(`Invalid --on-challenge "${opts.onChallenge}": use "report" or "stop"`);
     network.onChallenge = opts.onChallenge;

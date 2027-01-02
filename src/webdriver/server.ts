@@ -1,10 +1,14 @@
 import fs from 'node:fs';
-import http from 'node:http';
+import type http from 'node:http';
+import { createServer } from '../network/http-server.js';
 import crypto from 'node:crypto';
 import * as CSSselect from 'css-select';
 import { MemoraBrowser } from '../engine/browser.js';
 import { MemoraPage } from '../engine/page.js';
-import { MemoraDocument, MemoraElement, MemoraNode, MemoraShadowRoot, MemoraTextNode } from '../dom/node.js';
+import { focusedElement, hasAttr, MemoraDocument, MemoraElement, MemoraNode, MemoraShadowRoot, MemoraTextNode } from '../dom/node.js';
+import { setTextValue } from '../cdp/dom-compat.js';
+import { focusElement, focusTargetFor } from '../engine/native-actions.js';
+import { cancelTopModal } from '../dom/html-members.js';
 import { flatKids, flatParent } from '../dom/flat-tree.js';
 import { selectAll } from '../dom/selector.js';
 import { memoraAdapter } from '../dom/selector.js';
@@ -12,6 +16,7 @@ import { evaluateXPath, XPathError } from '../dom/xpath.js';
 import { NetworkOptions } from '../types/index.js';
 import { redactProxyUrl } from '../network/proxy.js';
 import { ORBIS_VERSION } from '../version.js';
+import { parseSameSite } from '../network/cookie-jar.js';
 import { MemoryLimit, health, renderMetrics, startMetrics } from '../engine/metrics.js';
 import { printPage } from '../engine/native-pdf.js';
 import { isDisplayNone, visibilityOf } from '../dom/style.js';
@@ -85,7 +90,7 @@ const BOOLEAN_ATTRS = new Set([
 
 // Selenium key codepoints (https://www.w3.org/TR/webdriver2/#keyboard-actions)
 const KEY = {
-  BACKSPACE: '\uE003', TAB: '\uE004', RETURN: '\uE006', ENTER: '\uE007', SPACE: '\uE00D', DELETE: '\uE017',
+  BACKSPACE: '\uE003', ESCAPE: '\uE00C', TAB: '\uE004', RETURN: '\uE006', ENTER: '\uE007', SPACE: '\uE00D', DELETE: '\uE017',
 };
 
 function inlineStyle(el: MemoraElement, prop: string): string | null {
@@ -189,10 +194,10 @@ function isAttachedUnder(el: MemoraElement, ancestor: MemoraElement): boolean {
 }
 
 function isSelected(el: MemoraElement): boolean {
-  if (el.localName === 'option') return el.hasAttribute('selected');
+  if (el.localName === 'option') return !!(el as any).selected;
   if (el.localName === 'input') {
     const type = (el.getAttribute('type') || '').toLowerCase();
-    if (type === 'checkbox' || type === 'radio') return el.hasAttribute('checked');
+    if (type === 'checkbox' || type === 'radio') return hasAttr(el, 'checked');
   }
   return false;
 }
@@ -380,7 +385,7 @@ export class WebDriverServer {
     }
     if (this.options.maxMemoryMb) this.memoryLimit = new MemoryLimit(this.options.maxMemoryMb, () => []);
     this.registerRoutes();
-    this.server = http.createServer((req, res) => {
+    this.server = createServer((req, res) => {
       this.handle(req, res).catch(e => this.sendError(res, err.unknown(e?.message || String(e))));
     });
   }
@@ -676,7 +681,9 @@ export class WebDriverServer {
     if (!isDisplayed(el)) throw err.notInteractable('Element is not displayed');
     const page = session.page();
     session.activeElement = el;
-    el.focus();
+    // Like a mouse press: the focus goes to the nearest element that takes it
+    const target = focusTargetFor(el);
+    if (target) focusElement(page, target); else (focusedElement(page.document) as any)?.blur?.();
     if (!isEnabled(el)) return;
     await this.navigate(session, () => page.activate(el));
   }
@@ -684,7 +691,7 @@ export class WebDriverServer {
   private async typeInto(session: Session, el: MemoraElement, text: string): Promise<void> {
     const page = session.page();
     session.activeElement = el;
-    el.focus();
+    focusElement(page, el);
 
     const type = (el.getAttribute('type') || '').toLowerCase();
     if (el.localName === 'input' && type === 'file') {
@@ -706,8 +713,8 @@ export class WebDriverServer {
     }
 
     const editable = el.getAttribute('contenteditable') !== null && el.localName !== 'input' && el.localName !== 'textarea';
-    const read = () => editable ? el.textContent : (el.localName === 'textarea' && !el.hasAttribute('value') ? el.textContent : el.value);
-    const write = (v: string) => { if (editable) el.textContent = v; else el.value = v; };
+    const read = () => editable ? el.textContent : (el.localName === 'textarea' && !hasAttr(el, 'value') ? el.textContent : el.value);
+    const write = (v: string) => { if (editable) el.textContent = v; else setTextValue(el, v); };
     const keyEvent = (kind: string, key: string) =>
       el._emit({ type: kind, key, target: el, bubbles: true, cancelable: true });
 
@@ -735,6 +742,10 @@ export class WebDriverServer {
           await page.activate(el);
           continue;
         }
+      } else if (ch === KEY.ESCAPE) {
+        if (keyEvent('keydown', 'Escape')) cancelTopModal(page.document);
+        keyEvent('keyup', 'Escape');
+        continue;
       } else if (ch >= '\uE000' && ch <= '\uF8FF') {
         // Other modifier/navigation keys have no effect without layout
         continue;
@@ -833,7 +844,7 @@ export class WebDriverServer {
     const lower = name.toLowerCase();
     if (lower === 'style') return el.getAttribute('style');
     if (lower === 'selected' || lower === 'checked') return isSelected(el) ? 'true' : null;
-    if (BOOLEAN_ATTRS.has(lower)) return el.hasAttribute(lower) ? 'true' : null;
+    if (BOOLEAN_ATTRS.has(lower)) return hasAttr(el, lower) ? 'true' : null;
     if (lower === 'class' || lower === 'classname') return el.getAttribute('class');
     if (lower === 'value' || lower === 'href' || lower === 'src' || lower === 'innertext' || lower === 'textcontent') {
       const prop = this.property(session, el, lower === 'innertext' ? 'innerText' : lower === 'textcontent' ? 'textContent' : lower);
@@ -846,18 +857,17 @@ export class WebDriverServer {
     const page = session.page();
     switch (name) {
       case 'value':
-        if (el.localName === 'textarea') return el.hasAttribute('value') ? el.value : el.textContent;
+        if (el.localName === 'textarea') return hasAttr(el, 'value') ? el.value : el.textContent;
         if (el.localName === 'select') {
-          const sel = el.querySelectorAll('option').find(o => o.hasAttribute('selected')) || el.querySelector('option');
-          return sel ? (sel.getAttribute('value') ?? sel.textContent.trim()) : '';
+          return el.value;
         }
         if (el.localName === 'option') return el.getAttribute('value') ?? el.textContent.trim();
         if (el.localName === 'input') {
           const type = (el.getAttribute('type') || '').toLowerCase();
-          if ((type === 'checkbox' || type === 'radio') && !el.hasAttribute('value')) return 'on';
+          if ((type === 'checkbox' || type === 'radio') && !hasAttr(el, 'value')) return 'on';
           return el.value;
         }
-        return el.hasAttribute('value') ? el.value : undefined;
+        return hasAttr(el, 'value') ? el.value : undefined;
       case 'checked':
       case 'selected':
         return isSelected(el);
@@ -945,8 +955,8 @@ export class WebDriverServer {
 
     const serialized = this.serialize(session, result);
     // A script that assigned window.location navigates once it returns
-    const pending = page.sandbox.takePendingNavigation();
-    if (pending) await this.navigate(session, () => page.goto(pending));
+    const pending = await page.takePendingRequest();
+    if (pending) await this.navigate(session, () => page.goto(pending.url, pending.init));
     return serialized;
   }
 
@@ -1135,7 +1145,7 @@ export class WebDriverServer {
       }
       if (!isEnabled(e) || e.hasAttribute('readonly')) throw err.notInteractable('Element is disabled or read-only');
       if (e.getAttribute('contenteditable') !== null && e.localName !== 'input' && e.localName !== 'textarea') e.textContent = '';
-      else e.value = '';
+      else setTextValue(e, '');
       e._emit({ type: 'input', target: e, bubbles: true });
       e._emit({ type: 'change', target: e, bubbles: true });
       return null;
@@ -1164,9 +1174,11 @@ export class WebDriverServer {
     // Cookies
     const cookieList = (s: Session) => {
       const page = s.page();
-      const domain = page.url.startsWith('http') ? new URL(page.url).hostname : '';
-      return Object.entries(page.fetcher.dumpCookies(/^https?:/.test(page.url) ? page.url : undefined)).map(([name, value]) => ({
-        name, value, path: '/', domain, secure: false, httpOnly: false, sameSite: 'Lax',
+      const host = page.url.startsWith('http') ? new URL(page.url).hostname : '';
+      return page.fetcher.cookieJar.forUrl(host ? page.url : undefined).map(c => ({
+        name: c.name, value: c.value, path: c.path, domain: c.domain ? (c.hostOnly ? c.domain : `.${c.domain}`) : host, secure: c.secure, httpOnly: c.httpOnly,
+        ...(c.expires === undefined ? {} : { expiry: Math.floor(c.expires / 1000) }),
+        sameSite: { strict: 'Strict', lax: 'Lax', none: 'None' }[c.sameSite ?? 'lax'],
       }));
     };
     this.route('GET', '/cookie', s => cookieList(s));
@@ -1185,7 +1197,11 @@ export class WebDriverServer {
         const d = String(c.domain).replace(/^\./, '');
         if (host !== d && !host.endsWith('.' + d)) throw err.invalidCookieDomain(`Cookie domain "${c.domain}" does not match ${host}`);
       }
-      page.fetcher.setCookie(c.name, String(c.value), /^https?:/.test(page.url) ? page.url : undefined);
+      page.fetcher.cookieJar.add({
+        name: c.name, value: String(c.value), domain: c.domain ? String(c.domain) : new URL(page.url).hostname, hostOnly: !c.domain,
+        path: c.path || '/', secure: !!c.secure, httpOnly: !!c.httpOnly, sameSite: parseSameSite(c.sameSite),
+        ...(typeof c.expiry === 'number' ? { expires: c.expiry * 1000 } : {}),
+      });
       return null;
     });
     this.route('DELETE', '/cookie/:name', (s, p) => { const pg = s.page(); pg.fetcher.deleteCookie(p.name, /^https?:/.test(pg.url) ? pg.url : undefined); return null; });

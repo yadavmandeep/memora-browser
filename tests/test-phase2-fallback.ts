@@ -42,10 +42,10 @@ const server = createServer((req, res) => {
     return html(`<!doctype html><title>Plain</title><h1>Plain page</h1><p>${'Server-rendered text that needs no scripts. '.repeat(10)}</p><a href="/spa">App</a>`, { 'set-cookie': 'sid=carried-over; Path=/' });
   }
   if (url.pathname === '/spa') {
-    // Renders after the font set is ready: a real browser has document.fonts, the native sandbox does not
+    // Draws with a WebGL context before it renders: a real browser has one, the native engine answers null
     const cookie = JSON.stringify(req.headers.cookie || 'none');
     return html(`<!doctype html><title>App</title><body><div id="root"></div><script>
-      document.fonts.ready.then(() => {
+      document.createElement('canvas').getContext('webgl').clearColor(0, 0, 0, 1); Promise.resolve().then(() => {
         document.getElementById('root').innerHTML = '<h1>App rendered</h1><p>cookie: ' + ${cookie} + '</p><button>Do it</button>';
       });
     </script></body>`);

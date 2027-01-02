@@ -2,8 +2,10 @@ import { closeScreenshotRenderer } from '../engine/screenshot-renderer.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import http from 'node:http';
-import { WebSocketServer, WebSocket } from 'ws';
+import type http from 'node:http';
+import { createServer } from '../network/http-server.js';
+import { createRequire } from 'node:module';
+import type { WebSocketServer, WebSocket } from 'ws';
 import { MemoraBrowser } from '../engine/browser.js';
 import { CDPDispatcher, BROWSER_SESSION, newConnection } from './dispatcher.js';
 import { CDPRequest, CDPResponse, CDPEvent } from '../types/index.js';
@@ -84,11 +86,11 @@ export class CDPServer {
     this.sessionIdleMs = browser.options.sessionIdleTimeoutMs ?? 300_000;
     this.dispatcher = new CDPDispatcher(browser);
 
-    this.httpServer = http.createServer((req, res) => {
+    this.httpServer = createServer((req, res) => {
       this.handleHttpRequest(req, res);
     });
 
-    this.wss = new WebSocketServer({ noServer: true });
+    this.wss = new (createRequire(import.meta.url)('ws').WebSocketServer)({ noServer: true });
     this.setupWebSocket();
   }
 
@@ -629,7 +631,7 @@ export class CDPServer {
       });
 
       const emitEvent = (event: CDPEvent) => {
-        if (ws.readyState === WebSocket.OPEN) {
+        if (ws.readyState === ws.OPEN) {
           if (process.env.DEBUG_CDP) {
             console.log('[CDP EVENT]', event.method, event.sessionId || '');
           }
@@ -651,7 +653,7 @@ export class CDPServer {
             const found = this.browser.getPage(alias || req.sessionId);
             if (!found) {
               // Session of a closed (or never attached) target, as Chrome reports it
-              if (ws.readyState === WebSocket.OPEN) {
+              if (ws.readyState === ws.OPEN) {
                 ws.send(JSON.stringify({
                   id: req.id,
                   sessionId: req.sessionId,
@@ -677,11 +679,11 @@ export class CDPServer {
           if (process.env.DEBUG_CDP) {
             console.log('[CDP OUT]', response.id, response.sessionId || '');
           }
-          if (ws.readyState === WebSocket.OPEN) {
+          if (ws.readyState === ws.OPEN) {
             ws.send(JSON.stringify(response));
           }
         } catch (err: any) {
-          if (ws.readyState === WebSocket.OPEN) {
+          if (ws.readyState === ws.OPEN) {
             ws.send(JSON.stringify({
               id: -1,
               error: { code: -32700, message: 'Parse error: ' + err.message }

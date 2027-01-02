@@ -3,6 +3,7 @@ import { REALM } from '../dom/node.js';
 import { deliverToScope, fireScope, startWorker } from './worker.js';
 import { deliver, pack } from './messaging.js';
 import { nameApiClass } from './realm.js';
+import { ENGINE, opaqueResponse } from '../network/cors.js';
 
 // Service workers and the Cache API, in memory per browser context and origin. A worker answers the fetch() and
 // XMLHttpRequest calls of the pages it controls; navigations, scripts and stylesheets always come from the network.
@@ -75,6 +76,11 @@ export async function serviceWorkerFetch(host: PageHost, input: any, init: any, 
   if (!answer) return network();
   const response = await (answer as Promise<any>).catch(() => null);
   if (!(response instanceof Response || typeof response?.arrayBuffer === 'function') || response.type === 'error' || response.bodyUsed) throw new TypeError('Failed to fetch');
+  // The worker answered with what it may not read itself: neither may the page
+  if (response.status === 0) {
+    if (response.type === 'opaque' && request.mode !== 'no-cors') throw new TypeError('Failed to fetch');
+    return response;
+  }
   return withUrl(new Response(response.body, { status: response.status, statusText: response.statusText, headers: [...response.headers] }), response.url || url);
 }
 
@@ -240,7 +246,6 @@ function installServiceScope(sandbox: WorkerSandbox, version: Version): void {
     version.skipWaiting = true;
     if (registration.waiting === version) registration.activateIfPossible();
   })());
-  for (const type of ['install', 'activate', 'fetch', 'message']) g[`on${type}`] = null;
   g.registration = registration.view(owner);
   g.serviceWorker = version.view(owner);
   g.clients = build(owner, PageClients, version);
@@ -336,7 +341,7 @@ handlers(PageServiceWorkerRegistration, 'updatefound');
 async function loadScript(host: PageHost, url: string): Promise<{ source: string; allowed: string | null }> {
   const fail = (why: string) => new TypeError(`Failed to register a ServiceWorker: The script at '${url}' ${why}.`);
   let resp: any;
-  try { resp = await host.fetch(url, { headers: { 'Service-Worker': 'script' } }); } catch { throw fail('could not be fetched'); }
+  try { resp = await host.fetch(url, { [ENGINE]: { headers: { 'Service-Worker': 'script' } } }); } catch { throw fail('could not be fetched'); }
   if (!resp.ok) throw fail(`returned HTTP ${resp.status}`);
   const type = resp.headers.get('content-type') ?? '';
   if (!/^\s*(text|application)\/(x-)?(java|ecma)script\b/i.test(type)) throw new DOMException(`Failed to register a ServiceWorker: The script has an unsupported MIME type ('${type}').`, 'SecurityError');
@@ -411,7 +416,7 @@ function matches(entry: Entry, request: Request, options: MatchOptions = {}): bo
   return plain(entry.url) === plain(request.url) && (!!options.ignoreVary || entry.vary.every(([name, value]) => name !== '*' && request.headers.get(name) === value));
 }
 
-const responseOf = (e: Entry): Response => withUrl(new Response(e.body && (e.body.slice() as Uint8Array<ArrayBuffer>), { status: e.status, statusText: e.statusText, headers: e.headers }), e.url);
+const responseOf = (e: Entry): Response => (e.status === 0 ? opaqueResponse(new Response(null), 'opaque') : withUrl(new Response(e.body && (e.body.slice() as Uint8Array<ArrayBuffer>), { status: e.status, statusText: e.statusText, headers: e.headers }), e.url));
 
 export class PageCache {
   readonly #entries: Entry[];
@@ -456,7 +461,7 @@ export class PageCache {
     const host = hostOf(this);
     const all = await Promise.all([...requests].map(async r => {
       const key = requestOf(this, r);
-      const response = await host.fetch(key.url, { headers: Object.fromEntries(key.headers as any) });
+      const response = await host.fetch(key.url, { headers: Object.fromEntries(key.headers as any), mode: key.mode, credentials: key.credentials });
       if (!response.ok) throw new TypeError(`Failed to execute 'addAll' on 'Cache': Request failed (${key.url}: HTTP ${response.status})`);
       return [key, response];
     }));

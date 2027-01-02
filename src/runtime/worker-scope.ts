@@ -9,6 +9,7 @@ const WINDOW_ONLY = [
   'window', 'document', 'parent', 'top', 'history', 'screen', 'localStorage', 'sessionStorage', 'Storage', 'alert', 'confirm', 'prompt', 'print', 'open',
   'scroll', 'scrollTo', 'scrollBy', 'scrollX', 'scrollY', 'pageXOffset', 'pageYOffset', 'innerWidth', 'innerHeight', 'outerWidth', 'outerHeight',
   'devicePixelRatio', 'visualViewport', 'matchMedia', 'MediaQueryList', 'MutationObserver', 'DataTransfer', 'chrome', 'SharedWorker', 'ontouchstart',
+  'TextTrack', 'TextTrackList', 'TextTrackCue', 'TextTrackCueList', 'VTTCue',
 ];
 const SCOPE_CLASS: Record<WorkerKind, string> = { worker: 'DedicatedWorkerGlobalScope', shared: 'SharedWorkerGlobalScope', service: 'ServiceWorkerGlobalScope' };
 const SCOPE = new vm.Script(`(name, absent) => {

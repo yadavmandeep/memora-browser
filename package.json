@@ -1,6 +1,6 @@
 {
   "name": "@memoracompany/memora-orbis",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "description": "Orbis by Memora — The Web, Working for You. Agent-native, ultra-lightweight headless browser engine with CDP, W3C WebDriver, semantic AXTree distillation, and built-in stealth",
   "homepage": "https://memora.company/orbis",
   "icon": "orbis-logo.svg",
@@ -34,6 +34,11 @@
     "test:selenium": "tsx tests/test-selenium.ts",
     "test:scripts": "tsx tests/test-scripts.ts",
     "test:replay": "tsx tests/test-replay.ts native && tsx tests/test-replay.ts chrome",
+    "test:frameworks": "tsx tests/test-frameworks.ts",
+    "test:settle": "tsx tests/test-settle.ts",
+    "test:plain-get": "tsx tests/test-plain-get.ts",
+    "test:cors": "tsx tests/test-cors.ts",
+    "test:page-apis": "tsx tests/test-page-apis.ts",
     "test:ready": "tsx tests/test-ready.ts",
     "test:page-loading": "tsx tests/test-page-loading.ts",
     "test:resource-cache": "tsx tests/test-resource-cache.ts",
@@ -68,7 +73,8 @@
     "test:open-issues": "tsx tests/test-open-mcp.ts && tsx tests/test-open-engine.ts && tsx tests/test-open-cdp.ts && tsx tests/test-open-webdriver.ts",
     "version": "node scripts/sync-version.mjs && git add src/version.ts python/pyproject.toml python/memora/__init__.py python/orbis/__init__.py",
     "check:version": "node scripts/sync-version.mjs --check",
-    "test:all": "npm run check:version && npm run benchmark && npm run test:proxy && npm run test:selenium && npm run test:robots && npm run test:scripts && npm run test:page-loading && npm run test:ready && npm run test:replay && npm run test:resource-cache && npm run test:script-speed && npm run test:platform && npm run test:production && npm run test:webdriver-frames && npm run test:page-isolation && npm run test:agents && npm run test:challenge && npm run test:concurrency && npm run test:firewall && npm run test:known-issues && npm run test:documents && npm run test:phase1 && npm run test:phase1-e2e && npm run test:phase2 && npm run test:phase3 && npm run test:open-issues && npm run test:daemon && npm run test:a2a && npm run test:qa && npm run test:declutter && npm run test:review-fixes",
+    "wpt": "node scripts/wpt.mjs",
+    "test:all": "node scripts/test-all.mjs",
     "test:screenshots": "tsx tests/test-screenshots-all.ts",
     "test:uploads": "tsx tests/test-file-upload.ts",
     "test:failure-snapshot": "tsx tests/test-failure-snapshot.ts",
@@ -93,26 +99,30 @@
   "license": "SEE LICENSE IN LICENSE.md",
   "dependencies": {
     "commander": "^13.1.0",
-    "css-select": "^5.1.0",
+    "css-select": "^7.0.0",
     "esbuild": "^0.25.0",
-    "parse5": "^7.2.1",
+    "parse5": "^8.1.1",
     "playwright-core": "^1.64.1",
+    "tldts": "^7.6.10",
     "undici": "^7.30.1",
-    "ws": "^8.18.1"
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@types/node": "^22.13.10",
     "@types/selenium-webdriver": "^4.35.7",
     "@types/ws": "^8.5.14",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "selenium-webdriver": "^4.51.0",
     "tsx": "^4.19.3",
-    "typescript": "^5.8.2"
+    "typescript": "^5.8.2",
+    "vue": "^3.5.48"
   },
   "repository": {
     "type": "git",
     "url": "https://github.com/memora-company/memora-orbis.git"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.19"
   }
 }

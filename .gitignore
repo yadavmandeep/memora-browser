@@ -40,3 +40,6 @@ Thumbs.db
 
 # Local runtime traces and session vault
 .orbis/
+
+# Web Platform Tests (a download, see scripts/wpt.mjs)
+.wpt/

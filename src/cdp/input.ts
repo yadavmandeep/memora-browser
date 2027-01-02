@@ -1,6 +1,9 @@
-import { MemoraElement, getAttr, hasAttr } from '../dom/node.js';
+import { MemoraElement, focusedElement, getAttr, hasAttr } from '../dom/node.js';
 import type { MemoraPage } from '../engine/page.js';
-import { elementsFromPoint, isFocusable, setTextValue } from './dom-compat.js';
+import { clickedFocus, elementsFromPoint, focusNow, setTextValue } from './dom-compat.js';
+import { cancelTopModal } from '../dom/html-members.js';
+import { lightDismiss } from '../dom/popover.js';
+import { captured, pointerDown, pointerUp } from '../dom/pointer-capture.js';
 
 // CDP Input domain on top of Memora's DOM: mouse events are hit-tested against the synthetic
 // layout (see dom-compat.ts), keyboard/text input goes to document.activeElement.
@@ -34,9 +37,20 @@ export function pageEvent(page: MemoraPage, ctor: string, type: string, init: Re
 
 export function fire(page: MemoraPage, target: MemoraElement, ctor: string, type: string, init: Record<string, any> = {}): boolean {
   const event = pageEvent(page, ctor, type, { bubbles: true, cancelable: true, composed: true, ...init });
-  try { (event as any).__pwTrustedSynthetic = true; } catch { /* frozen */ }
-  return target._emit(event);
+  try { (event as any).__pwTrustedSynthetic = event.isTrusted = true; } catch { /* frozen */ }
+  if (type === 'pointerdown') { pointerDown(page.document); lightDismiss(page.document, target, false); }
+  if (type !== 'mouseup') return target._emit(event);
+  // The mouse is up: its capture ends, and a press beside the open popovers closes them
+  const doc = page.document;
+  const result = target._emit(event);
+  pointerUp(doc, captureEvent(page, init));
+  lightDismiss(doc, target, true);
+  return result;
 }
+
+const captureEvent = (page: MemoraPage, init: Record<string, any>) => (el: MemoraElement, type: string) => { fire(page, el, 'PointerEvent', type, { ...init, cancelable: false }); };
+// The element that gets the events of the mouse at `el`: the one that has captured the pointer, else `el`
+export const pointerTarget = (page: MemoraPage, el: MemoraElement, init: Record<string, any>): MemoraElement => captured(page.document, el, captureEvent(page, init));
 
 const BUTTONS: Record<string, number> = { left: 0, middle: 1, right: 2, back: 3, forward: 4 };
 
@@ -48,7 +62,7 @@ export async function dispatchMouseEvent(page: MemoraPage, params: any): Promise
   const state = mouseState(page);
   const x = Number(params.x) || 0;
   const y = Number(params.y) || 0;
-  const target = elementsFromPoint(page.document, x, y)[0];
+  let target = elementsFromPoint(page.document, x, y)[0];
   if (!target) return;
   const init = {
     clientX: x, clientY: y, screenX: x, screenY: y,
@@ -58,11 +72,13 @@ export async function dispatchMouseEvent(page: MemoraPage, params: any): Promise
     ...modifiers(params.modifiers),
   };
 
+  if (params.type === 'mouseMoved' || params.type === 'mouseReleased') target = pointerTarget(page, target, init);
   switch (params.type) {
     case 'mouseMoved': {
       if (state.hoverTarget !== target) {
         if (state.hoverTarget && state.hoverTarget.isConnected) fire(page, state.hoverTarget, 'MouseEvent', 'mouseout', init);
         state.hoverTarget = target;
+        (page.document as any).__memoraHover = target;
         fire(page, target, 'MouseEvent', 'mouseover', init);
       }
       fire(page, target, 'PointerEvent', 'pointermove', init);
@@ -74,11 +90,10 @@ export async function dispatchMouseEvent(page: MemoraPage, params: any): Promise
       fire(page, target, 'PointerEvent', 'pointerdown', init);
       const notPrevented = fire(page, target, 'MouseEvent', 'mousedown', init);
       if (notPrevented) {
-        let focusTarget: MemoraElement | null = target;
-        while (focusTarget && focusTarget.nodeType === 1 && !isFocusable(focusTarget)) focusTarget = focusTarget.parentNode;
+        const focusTarget = clickedFocus(target);
         const doc: any = page.document;
-        if (focusTarget && focusTarget.nodeType === 1) focusTarget.focus();
-        else if (doc.activeElement && doc.activeElement !== doc.body && typeof doc.activeElement.blur === 'function') doc.activeElement.blur();
+        if (focusTarget && focusTarget.nodeType === 1) { doc.__memoraPointing = true; try { focusNow(focusTarget); } finally { doc.__memoraPointing = false; } }
+        else if (focusedElement(doc) !== doc.body) (focusedElement(doc) as any)?.blur?.();
       }
       return;
     }
@@ -111,7 +126,7 @@ export async function dispatchMouseEvent(page: MemoraPage, params: any): Promise
 }
 
 export function activeEditable(page: MemoraPage): MemoraElement | null {
-  const el: any = (page.document as any).activeElement;
+  const el: any = focusedElement(page.document);
   if (!el || el.nodeType !== 1) return null;
   // Buttons, checkboxes, radios, file pickers... are focusable inputs, but nothing is typed into them
   if (el.localName === 'input') return NON_TEXT_INPUT.test(getAttr(el, 'type') || '') ? null : el;
@@ -154,20 +169,23 @@ export function insertText(page: MemoraPage, text: string): void {
 export async function implicitSubmit(page: MemoraPage, input: MemoraElement): Promise<void> {
   const form = page.formOwner(input);
   if (!form) return;
-  const submitter = form.querySelectorAll('button, input').find(b => {
+  const controls = (form as any).elements as MemoraElement[];
+  const submitter = controls.find(b => {
     const t = (getAttr(b, 'type') || '').toLowerCase();
-    return (b.localName === 'button' && (t === '' || t === 'submit')) || (b.localName === 'input' && (t === 'submit' || t === 'image'));
+    return (b.localName === 'button' && t !== 'reset' && t !== 'button') || (b.localName === 'input' && (t === 'submit' || t === 'image'));
   });
   if (submitter) {
     if (!hasAttr(submitter, 'disabled')) await page.activate(submitter);
     return;
   }
-  await page.submitForm(form);
+  // Without a submit button only a form with one text field is sent
+  if (controls.filter(c => c.localName === 'input' && !/^(hidden|date|month|week|time|datetime-local|range|color|checkbox|radio|file|submit|image|reset|button)$/i.test(getAttr(c, 'type') ?? '')).length > 1) return;
+  if (page.passesChecks(form)) await page.submitForm(form);
 }
 
 export async function dispatchKeyEvent(page: MemoraPage, params: any): Promise<void> {
   const doc: any = page.document;
-  const target: MemoraElement | null = doc.activeElement || doc.body;
+  const target: MemoraElement | null = focusedElement(doc);
   if (!target) return;
   const init = {
     key: params.key || '', code: params.code || '', location: params.location || 0,
@@ -193,6 +211,7 @@ export async function dispatchKeyEvent(page: MemoraPage, params: any): Promise<v
     anyEl.__selEnd = currentText(editable).length;
     return;
   }
+  if (key === 'Escape' && cancelTopModal(doc)) return;
   if (key === 'Enter') {
     if (editable && editable.localName === 'textarea') editText(page, editable, '\n', 'insert');
     else if (editable && editable.localName === 'input') await implicitSubmit(page, editable);

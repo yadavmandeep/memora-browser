@@ -1,7 +1,8 @@
 import * as CSSselect from 'css-select';
 import type { Options } from 'css-select';
-import { fastSelector } from './fast-selector.js';
-import { MemoraNode, MemoraElement, setSelectorEngine, getAttr, hasAttr, isTag, textOf } from './node.js';
+import { fastSelector, within } from './fast-selector.js';
+import { isModal } from './modals.js';
+import { MemoraNode, framesSeen, MemoraElement, setSelectorEngine, getAttr, hasAttr, isTag, textOf, treeIndex } from './node.js';
 
 export type Adapter<Node, ElementNode extends Node> = NonNullable<Options<Node, ElementNode>['adapter']>;
 
@@ -54,7 +55,7 @@ export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
 
   removeSubsets(nodes: MemoraNode[]): MemoraNode[] {
     const set = new Set(nodes);
-    return nodes.filter(node => {
+    return [...set].filter(node => {
       let cur = node.parentNode;
       while (cur) {
         if (set.has(cur as MemoraNode)) return false;
@@ -66,72 +67,75 @@ export const memoraAdapter: Adapter<MemoraNode, MemoraElement> = {
 
   equals(a: MemoraNode, b: MemoraNode): boolean {
     return a === b;
-  },
-
-  existsOne(test: (elem: MemoraElement) => boolean, elems: MemoraNode[]): boolean {
-    return elems.some(elem => (isTag(elem) && test(elem)) || 
-      this.existsOne(test, elem._kids));
-  },
-
-  findAll(test: (elem: MemoraElement) => boolean, nodes: MemoraNode[]): MemoraElement[] {
-    const result: MemoraElement[] = [];
-    const walk = (items: MemoraNode[]) => {
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        if (isTag(item)) {
-          if (test(item)) {
-            result.push(item);
-          }
-          walk(item._kids);
-        }
-      }
-    };
-    walk(nodes);
-    return result;
-  },
-
-  findOne(test: (elem: MemoraElement) => boolean, nodes: MemoraNode[]): MemoraElement | null {
-    for (let i = 0; i < nodes.length; i++) {
-      const item = nodes[i];
-      if (isTag(item)) {
-        if (test(item)) return item;
-        const sub = this.findOne(test, item._kids);
-        if (sub) return sub;
-      }
-    }
-    return null;
   }
 };
 
+type Test = (elem: MemoraElement) => boolean;
+const OPTIONS = { adapter: memoraAdapter, pseudos: { modal: (el: MemoraElement) => isModal(el) } };
+
+// Selectors that are not CSS but css-select knows (:contains()) work for callers of the engine; pages get an error (realm.ts)
+function findAll(test: Test, nodes: MemoraNode[], found: MemoraElement[] = []): MemoraElement[] {
+  for (const node of nodes) {
+    if (!isTag(node)) continue;
+    if (test(node)) found.push(node);
+    findAll(test, node._kids, found);
+  }
+  return found;
+}
+
+function findOne(test: Test, nodes: MemoraNode[]): MemoraElement | null {
+  for (const node of nodes) {
+    if (!isTag(node)) continue;
+    const found = test(node) ? node : findOne(test, node._kids);
+    if (found) return found;
+  }
+  return null;
+}
+
+// `.name`, `#name` and `name` alone: what most calls of pages are
+const PLAIN = /^([.#]?)([a-z_][\w-]*)$/i;
+function plain(selector: string, root: MemoraNode): readonly MemoraElement[] | null {
+  const m = root.nodeType === 9 && !(root as any)._quirks ? PLAIN.exec(selector) : null;
+  if (!m || (!m[1] && m[2] !== m[2].toLowerCase())) return null;
+  return treeIndex(root)?.list(m[1] as '#' | '.' | '', m[2]) ?? null;
+}
+
 export function selectOne(selector: string, root: MemoraNode): MemoraElement | null {
+  const known = plain(selector, root);
+  if (known) return known[0] ?? null;
   const fast = fastSelector(selector);
-  if (fast) return memoraAdapter.findOne(fast, root._kids);
+  if (fast) return within(root, () => findOne(fast, root._kids));
   try {
-    return CSSselect.selectOne(selector, root._kids, { adapter: memoraAdapter }) ?? null;
+    return CSSselect.selectOne(selector, root._kids, OPTIONS) ?? null;
   } catch (err) {
     return null;
   }
 }
 
 export function selectAll(selector: string, root: MemoraNode): MemoraElement[] {
+  const known = plain(selector, root);
+  if (known) return [...known];
   const fast = fastSelector(selector);
-  if (fast) return memoraAdapter.findAll(fast, root._kids);
+  if (fast) return within(root, () => findAll(fast, root._kids));
   try {
-    return CSSselect.selectAll(selector, root._kids, { adapter: memoraAdapter });
+    return CSSselect.selectAll(selector, root._kids, OPTIONS);
   } catch (err) {
     return [];
   }
 }
 
+// The <iframe> and <frame> elements of a document. Most documents have none
+export const frameElements = (doc: MemoraNode): MemoraElement[] => (framesSeen() ? selectAll('iframe, frame', doc) : []);
+
 // Compiled selectors, reused: matches()/closest() run the same few selectors on many elements
 const compiled = new Map<string, (el: MemoraElement) => boolean>();
 export function matchesSelector(elem: MemoraElement, selector: string): boolean {
   const fast = fastSelector(selector);
-  if (fast) return fast(elem);
+  if (fast) return within(elem, () => fast(elem));
   let test = compiled.get(selector);
   if (!test) {
     try {
-      test = CSSselect.compile(selector, { adapter: memoraAdapter }) as unknown as (el: MemoraElement) => boolean;
+      test = CSSselect.compile(selector, OPTIONS) as unknown as (el: MemoraElement) => boolean;
     } catch {
       test = () => false;
     }

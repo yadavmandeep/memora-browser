@@ -8,7 +8,7 @@ export interface NodeAttribute {
 }
 
 // Standard DOM numeric node types: ELEMENT_NODE, TEXT_NODE, COMMENT_NODE, DOCUMENT_NODE
-export type NodeType = 1 | 3 | 8 | 9 | 11;
+export type NodeType = 1 | 2 | 3 | 4 | 7 | 8 | 9 | 10 | 11;
 
 export interface BoundingRect {
   x: number;
@@ -208,6 +208,9 @@ export interface NetworkOptions {
   loadStylesheets?: boolean;
   // Native engine: let pages register service workers (default true)
   serviceWorkers?: boolean;
+  // Native engine: the rules between sites that browsers enforce: CORS for what page code requests, and SameSite for
+  // cookies (default true). False lets every page read every site with the cookies of the session. Chrome has its own
+  cors?: boolean;
   // Let top-level navigations open local and browser-internal URLs (file:, chrome:, view-source:...).
   // Off by default: an agent reading local files is a data leak (--allow-file-urls)
   allowFileUrls?: boolean;

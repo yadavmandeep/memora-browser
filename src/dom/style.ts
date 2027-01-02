@@ -1,8 +1,11 @@
 import { compile } from 'css-select';
-import { MemoraDocument, MemoraElement, MemoraNode, MemoraShadowRoot, bumpStyleSheetVersion, domVersion, getAttr, hasAttr, isElement, styleSheetVersion, textOf } from './node.js';
-import { fastSelector } from './fast-selector.js';
+import { asked, MemoraDocument, MemoraElement, MemoraNode, MemoraShadowRoot, bumpStyleSheetVersion, domVersion, matchVersion, steadyVersion, getAttr, hasAttr, isElement, styleSheetVersion, textOf } from './node.js';
+import { fastSelector, styleSelectors } from './fast-selector.js';
 import { memoraAdapter } from './selector.js';
 import { flatParent, treeRoot } from './flat-tree.js';
+import type { RuleNode } from './css-syntax.js';
+import { unescapeName } from './css-syntax.js';
+import { isPopoverOpen } from './popover.js';
 
 // What the page's stylesheets hide. Orbis does not render, so of all CSS only `display` and `visibility` are
 // evaluated: with media queries, layers, specificity, !important, @import and shadow trees, for the page's
@@ -215,12 +218,14 @@ interface Selector {
   specificity: number;
   // What the matching element itself must have, to find candidate rules by
   key: string;
+  // The same where it may be one of several
+  keys: string[];
   // Matches the shadow host instead of an element of the tree
   host: boolean;
 }
 
 // States nobody is in while the page is read: a rule needing one does not apply
-const STATES = '(?:hover|active|focus(?:-within|-visible)?|target|visited|fullscreen|popover-open|modal|autofill|-webkit-autofill|placeholder-shown|user-invalid|user-valid)';
+const STATES = '(?:hover|active|focus(?:-within|-visible)?|target|visited|fullscreen|modal|autofill|-webkit-autofill|placeholder-shown|user-invalid|user-valid)';
 const NOT_STATE = new RegExp(`:not\\(\\s*:${STATES}(?:\\s*,\\s*:${STATES})*\\s*\\)`, 'gi');
 const NEEDS_STATE = new RegExp(`:${STATES}(?![\\w-])`, 'i');
 const PSEUDO_ELEMENT = /::|:(?:before|after|first-line|first-letter)(?![\w-])/i;
@@ -253,9 +258,10 @@ function buildSelector(source: string): Selector | null {
   const simple = /^\.(-?[_a-zA-Z][\w-]*)$/.exec(css);
   let test: ((el: MemoraElement) => boolean) | undefined;
   // `.name` alone is found through its key already
-  if (simple) return { test: () => true, specificity, key, host };
+  if (simple) return { test: () => true, specificity, key, keys: [key], host };
   return {
     specificity: specificity + (shadowHost ? 1024 : 0), key: host ? '' : key, host,
+    keys: host ? [''] : key || !/:(?:is|where)\(/i.test(css) ? [key] : styleSelectors(css)?.[0]?.keys ?? [''],
     test: el => {
       if (!test) {
         try { test = fastSelector(css) ?? compile(css, { adapter: memoraAdapter }) as unknown as (el: MemoraElement) => boolean; } catch { test = () => false; }
@@ -271,13 +277,13 @@ const unescape = (name: string) => name.replace(/\\([0-9a-fA-F]{1,6})\s?|\\(.)/g
 // Specificity, and the most selective part of the last compound
 function analyse(css: string): { specificity: number; key: string } {
   let a = 0, b = 0, c = 0;
-  let id = '', cls = '', tag = '';
+  let id = '', cls = '', tag = '', attr = '';
   const name = (at: number) => { NAME.lastIndex = at; return NAME.exec(css)?.[0] ?? ''; };
   for (let i = 0; i < css.length;) {
     const ch = css[i];
     if (ch === '#') { const n = name(i + 1); a++; id = unescape(n); i += n.length + 1; }
     else if (ch === '.') { const n = name(i + 1); b++; cls = unescape(n); i += n.length + 1; }
-    else if (ch === '[') { b++; i = closing(css, i) + 1; }
+    else if (ch === '[') { b++; attr = /^\[\s*([\w-]+)\s*[\]~|^$*=]/.exec(css.slice(i, i + 80))?.[1].toLowerCase() ?? attr; i = closing(css, i) + 1; }
     else if (ch === ':') {
       const n = name(i + 1).toLowerCase();
       i += n.length + 1;
@@ -291,10 +297,10 @@ function analyse(css: string): { specificity: number; key: string } {
       } else b++;
     }
     else if (ch === '*') i++;
-    else if (/[\s>+~]/.test(ch)) { id = cls = tag = ''; i++; }
+    else if (/[\s>+~]/.test(ch)) { id = cls = tag = attr = ''; i++; }
     else { const n = name(i); if (!n) throw new SyntaxError(css); c++; tag = n.toLowerCase(); i += n.length; }
   }
-  return { specificity: Math.min(a, 1023) * 1048576 + Math.min(b, 1023) * 1024 + Math.min(c, 1023), key: id ? `#${id}` : cls ? `.${cls}` : tag };
+  return { specificity: Math.min(a, 1023) * 1048576 + Math.min(b, 1023) * 1024 + Math.min(c, 1023), key: id ? `#${id}` : cls ? `.${cls}` : attr ? `[${attr}` : tag };
 }
 
 function closing(css: string, open: number): number {
@@ -328,72 +334,34 @@ export function setInlineImports(style: MemoraElement, css: string, imports: Loa
   bumpStyleSheetVersion();
 }
 
-// CSSOM: element.sheet, new CSSStyleSheet(), adoptedStyleSheets. Rules are kept as text
-export class PageStyleSheet {
-  public readonly type = 'text/css';
-  public readonly href: string | null = null;
-  public readonly ownerNode: MemoraElement | null = null;
-  #rules: string[];
-  #disabled = false;
-  // The element's text these rules were made from
-  _source: string;
-  constructor(options?: { media?: string; disabled?: boolean } | null, owner?: MemoraElement, css = '', href: string | null = null) {
-    this.#rules = splitRules(css);
-    this._source = css;
-    this.#disabled = !!options?.disabled;
-    if (owner) this.ownerNode = owner;
-    this.href = href;
-  }
-  get _css(): string { return this.#rules.join('\n'); }
-  get cssRules(): Array<{ cssText: string; type: number; selectorText?: string }> {
-    return this.#rules.map(cssText => ({ cssText, type: cssText.startsWith('@') ? 4 : 1, ...(cssText.startsWith('@') ? {} : { selectorText: cssText.slice(0, cssText.indexOf('{')).trim() }) }));
-  }
-  get rules() { return this.cssRules; }
-  get disabled(): boolean { return this.#disabled; }
-  set disabled(v: boolean) { this.#disabled = !!v; bumpStyleSheetVersion(); }
-  insertRule(rule: string, index = 0): number {
-    if (index < 0 || index > this.#rules.length) throw new DOMException(`Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (${index}) is larger than the maximum index (${this.#rules.length}).`, 'IndexSizeError');
-    this.#rules.splice(index, 0, String(rule));
-    bumpStyleSheetVersion();
-    return index;
-  }
-  deleteRule(index: number): void {
-    if (!(index in this.#rules)) throw new DOMException("Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided is out of range.", 'IndexSizeError');
-    this.#rules.splice(index, 1);
-    bumpStyleSheetVersion();
-  }
-  addRule(selector: string, style: string, index = this.#rules.length): number { this.insertRule(`${selector} { ${style} }`, index); return -1; }
-  removeRule(index = 0): void { this.deleteRule(index); }
-  replaceSync(css: string): void { this.#rules = splitRules(String(css)); bumpStyleSheetVersion(); }
-  replace(css: string): Promise<this> { this.replaceSync(css); return Promise.resolve(this); }
+// What a CSSOM object (cssom.ts) makes of a stylesheet: its rules as text, and as parsed rules for computed styles
+export interface SheetState {
+  // Relative addresses in it, for sheets without an element
+  base?: string;
+  // The element's text the object was made from
+  source: string;
+  css(): string;
+  nodes(): RuleNode[];
+  disabled: boolean;
+  // undefined: that of the element
+  media?: string;
+  // Imported sheets, as far as they are still there and with the changes made to them
+  imports(loaded: LoadedImport[]): LoadedImport[];
 }
+const states = new WeakMap<object, SheetState>();
+export function setSheetState(sheet: object, state: SheetState): void { states.set(sheet, state); }
 
-function splitRules(css: string): string[] {
-  const out: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < css.length; i++) {
-    const c = css[i];
-    if (c === '\\') i++;
-    else if (c === '/' && css[i + 1] === '*') { const end = css.indexOf('*/', i + 2); i = end < 0 ? css.length : end + 1; }
-    else if (c === '"' || c === "'") { for (i++; i < css.length && css[i] !== c && css[i] !== '\n'; i++) if (css[i] === '\\') i++; }
-    else if (c === '{') depth++;
-    else if ((c === '}' && depth && --depth === 0) || (c === ';' && !depth)) { out.push(css.slice(start, i + 1).trim()); start = i + 1; }
-  }
-  const rest = css.slice(start).trim();
-  if (rest) out.push(depth ? `${rest}}` : rest);
-  return out.filter(Boolean);
-}
-
-const objects = new WeakMap<MemoraElement, PageStyleSheet>();
+const objects = new WeakMap<MemoraElement, object>();
+const stateOf = (el: MemoraElement): SheetState | undefined => { const own = objects.get(el); return own && states.get(own); };
+export const currentSheet = (el: MemoraElement): object | null => sheetOf(el, () => ({}) as never, false);
 // element.sheet: null while the stylesheet is not loaded
-export function sheetOf(el: MemoraElement, create: (el: MemoraElement, css: string, href: string | null) => PageStyleSheet): PageStyleSheet | null {
+export function sheetOf<T extends object>(el: MemoraElement, create: (el: MemoraElement, css: string, href: string | null, imports: LoadedImport[]) => T, fresh = true): T | null {
   const link = el.localName === 'link' ? loaded.get(el) : undefined;
   if (!el.isConnected || (el.localName !== 'style' && !link)) return null;
+  if (el.localName === 'style' && !/^\s*(text\/css\s*)?$/i.test(getAttr(el, 'type') ?? '')) return null;
   const css = link ? link.sheet.css : textOf(el);
-  let sheet = objects.get(el);
-  if (!sheet || sheet._source !== css) objects.set(el, (sheet = create(el, css, link?.href ?? null)));
-  return sheet;
+  if (stateOf(el)?.source !== css) if (!fresh) return null; else objects.set(el, create(el, css, link?.href ?? null, link ? link.sheet.imports : inlineImports.get(el)?.css === css ? inlineImports.get(el)!.imports : []));
+  return objects.get(el) as T;
 }
 
 export const isStylesheetLink = (el: MemoraElement): boolean =>
@@ -414,32 +382,62 @@ export function sheetElements(root: MemoraNode): MemoraElement[] {
   return out;
 }
 
-interface Applied { css: string; media: string; imports: LoadedImport[] }
-function appliedSheets(root: MemoraNode): Applied[] {
+// `nodes`: the rules when a page may have changed them; `base`: the address of the file
+export interface Applied { css: string; media: string; imports: LoadedImport[]; nodes?: RuleNode[]; base?: string }
+export function appliedSheets(root: MemoraNode): Applied[] {
   const out: Applied[] = [];
+  const put = (own: SheetState | undefined, source: string, media: string, imports: LoadedImport[], base?: string) => {
+    if (own?.source !== source) own = undefined;
+    const css = own ? own.css() : source;
+    if (css) out.push({ css, media: own?.media ?? media, imports: own ? own.imports(imports) : imports, nodes: own?.nodes(), base });
+  };
   for (const el of sheetElements(root)) {
     const media = getAttr(el, 'media') ?? '';
-    const own = objects.get(el);
+    const own = stateOf(el);
     if (own?.disabled) continue;
     if (el.localName === 'style') {
       const text = textOf(el);
-      const css = own && own._source === text ? own._css : text;
-      if (css) out.push({ css, media, imports: inlineImports.get(el)?.css === text ? inlineImports.get(el)!.imports : [] });
+      put(own, text, media, inlineImports.get(el)?.css === text ? inlineImports.get(el)!.imports : []);
     } else if (isStylesheetLink(el)) {
       const sheet = loaded.get(el);
-      if (sheet) out.push({ css: own && own._source === sheet.sheet.css ? own._css : sheet.sheet.css, media, imports: sheet.sheet.imports });
+      if (sheet) put(own, sheet.sheet.css, media, sheet.sheet.imports, sheet.href);
     }
   }
   const adopted: unknown = (root as any)._adopted;
-  if (Array.isArray(adopted)) for (const s of adopted) if (s instanceof PageStyleSheet && !s.disabled) out.push({ css: s._css, media: '', imports: [] });
+  if (Array.isArray(adopted)) for (const s of adopted) { const own = states.get(s); if (own && !own.disabled) put(own, own.source, '', [], own.base); }
   return out;
 }
 
 // ---- Cascade
 
 interface IndexedRule { selector: Selector; declarations: Rule['declarations']; layer: string; order: number }
+const covers = (later: Rule['declarations'], earlier: Rule['declarations']) => (['display', 'visibility'] as const).every(name => !earlier[name] || (later[name] && (later[name].important || !earlier[name].important)));
+// Rules by what the element must have: its id, class, name ('' for any), or an attribute
+class RuleTable {
+  public readonly byKey = new Map<string, IndexedRule[]>();
+  public readonly byAttribute = new Map<string, IndexedRule[]>();
+  public add(entry: IndexedRule): void {
+    for (const k of entry.selector.keys) {
+      const [map, key] = k[0] === '[' ? [this.byAttribute, k.slice(1)] : [this.byKey, k];
+      const list = map.get(key);
+      if (list) list.push(entry); else map.set(key, [entry]);
+    }
+  }
+}
+// Best declaration of each property so far, and why it won
+interface Best { won: Declarations; rank: Partial<Record<Property, Rank>> }
+// A selector that looks only at the element and what it is in: new nodes beside or inside do not change its answer
+const ABOVE_ONLY = /^(?:not|is|where|matches|-webkit-any|root|link|any-link)$/i;
+function looksUp(source: string): boolean {
+  const bare = source.replace(/\\[^]|"(?:\\[^]|[^"\\])*"|'(?:\\[^]|[^'\\])*'/g, '').replace(/\[[^\]]*\]/g, '');
+  return !/[+~]/.test(bare) && [...bare.matchAll(/:([\w-]+)/g)].every(m => ABOVE_ONLY.test(m[1]));
+}
 class RuleIndex {
-  private readonly byKey = new Map<string, IndexedRule[]>();
+  private readonly steady = new RuleTable();
+  private readonly other = new RuleTable();
+  // Answers of the steady rules for elements of the document
+  private found = new WeakMap<MemoraElement, Best>();
+  private foundAt = -1;
   private readonly hostRules: IndexedRule[] = [];
   private readonly layers = new Map<string, number>();
   private count = 0;
@@ -451,6 +449,7 @@ class RuleIndex {
       if (v === undefined) media.set(query, (v = !query.trim() || matchMedia(query)));
       return v;
     };
+    const latest = new Map<string, Map<Selector, IndexedRule>>();
     const add = (css: string, imports: LoadedImport[], depth: number) => {
       if (depth < 10) for (const i of imports) if (applies(i.media)) add(i.sheet.css, i.sheet.imports, depth + 1);
       const sheet = parseSheet(css);
@@ -462,9 +461,17 @@ class RuleIndex {
           const selector = compileSelector(source);
           if (!selector) continue;
           const entry: IndexedRule = { selector, declarations: rule.declarations, layer: rule.layer, order: this.count };
+          noteAttributes(source);
           if (selector.host) { this.hostRules.push(entry); continue; }
-          const list = this.byKey.get(selector.key);
-          if (list) list.push(entry); else this.byKey.set(selector.key, [entry]);
+          // Large sites ship the same rules over and over: one that a later copy overrides decides nothing
+          const same = latest.get(rule.layer)?.get(selector);
+          if (same && covers(entry.declarations, same.declarations)) Object.assign(same, entry);
+          else {
+            let of = latest.get(rule.layer);
+            if (!of) latest.set(rule.layer, (of = new Map()));
+            of.set(selector, entry);
+            (looksUp(source) ? this.steady : this.other).add(entry);
+          }
         }
       }
     };
@@ -474,9 +481,19 @@ class RuleIndex {
   public get empty(): boolean { return !this.count; }
 
   // Best declaration of each property for an element
-  public match(el: MemoraElement, host = false): Partial<Record<Property, Declaration>> {
-    const won: Partial<Record<Property, Declaration>> = {};
-    const rank: Partial<Record<Property, Rank>> = {};
+  public match(el: MemoraElement): Declarations {
+    if (this.foundAt !== steadyVersion()) { this.foundAt = steadyVersion(); this.found = new WeakMap(); }
+    let best = this.found.get(el);
+    if (!best) {
+      best = this.best(el, this.steady, { won: {}, rank: {} });
+      // One that is not in the document yet gets other ancestors without a trace
+      if (el.isConnected) this.found.set(el, best);
+    }
+    return this.best(el, this.other, { won: { ...best.won }, rank: { ...best.rank } }).won;
+  }
+  public matchHost(el: MemoraElement): Declarations { return this.best(el, null, { won: {}, rank: {} }).won; }
+  private best(el: MemoraElement, table: RuleTable | null, out: Best): Best {
+    const { won, rank } = out;
     const consider = (rules: IndexedRule[] | undefined) => {
       if (!rules) return;
       for (const r of rules) {
@@ -496,14 +513,16 @@ class RuleIndex {
         }
       }
     };
-    if (host) { consider(this.hostRules); return won; }
+    if (!table) { consider(this.hostRules); return out; }
+    const { byKey, byAttribute } = table;
     const id = getAttr(el, 'id');
-    if (id) consider(this.byKey.get(`#${id}`));
+    if (id) consider(byKey.get(`#${id}`));
     const cls = getAttr(el, 'class');
-    if (cls) for (const c of cls.split(/\s+/)) if (c) consider(this.byKey.get(`.${c}`));
-    consider(this.byKey.get(el.localName));
-    consider(this.byKey.get(''));
-    return won;
+    if (cls) for (const c of cls.split(/\s+/)) if (c) consider(byKey.get(`.${c}`));
+    if (byAttribute.size && el._attrs) for (const name of el._attrs.keys()) consider(byAttribute.get(name) ?? byAttribute.get(name.toLowerCase()));
+    consider(byKey.get(el.localName));
+    consider(byKey.get(''));
+    return out;
   }
 }
 
@@ -539,17 +558,36 @@ export function mediaChanged(doc: MemoraDocument): void {
   bumpStyleSheetVersion();
 }
 
+export const mediaEpochOf = (doc: MemoraDocument): number => mediaEpoch.get(doc) ?? 0;
+
 type Declarations = Partial<Record<Property, Declaration>>;
 const NONE: Declarations = {};
 // What was found for each element, until any document changes
-let memoVersion = -1;
+let memoVersion = -1, matchedVersion = -1, matchedSheets = -1;
+// Remembers what a selector asks of attributes. Where it cannot be told, every write counts
+const ASKS = /(\[(?:"(?:\\[^]|[^"\\])*"|'(?:\\[^]|[^'\\])*'|[^\]"'])*\])|([.#])((?:\\[\da-f]{1,6}\s?|\\[^]|[^\s.#:[\]()>+~,*|\\"'])+)|\\[^]|"(?:\\[^]|[^"\\])*"|'(?:\\[^]|[^'\\])*'/gi;
+function noteAttributes(selector: string): void {
+  if (asked.all) return;
+  for (const [, source, sign, name] of selector.matchAll(ASKS)) {
+    if (sign) asked.classes.add((sign === '#' ? sign : '') + unescapeName(name).toLowerCase());
+    if (!source) continue;
+    const key = /^\[\s*(?:[\w*-]*\|)?([\w-]+)\s*[\]~|^$*=]/.exec(source)?.[1].toLowerCase();
+    const test = key ? fastSelector(source) : null;
+    if (!test) { asked.all = true; return; }
+    let of = asked.tests.get(key!);
+    if (!of) asked.tests.set(key!, (of = new Map()));
+    of.set(source, test);
+    if (of.size > 500) asked.all = true;
+  }
+}
 let matched = new WeakMap<MemoraElement, Declarations>();
 let visibilities = new WeakMap<MemoraElement, string>();
 function checkMemo(): void {
   if (memoVersion === domVersion()) return;
   memoVersion = domVersion();
-  matched = new WeakMap();
   visibilities = new WeakMap();
+  const version = matchVersion(), sheets = styleSheetVersion();
+  if (version !== matchedVersion || sheets !== matchedSheets) { matchedVersion = version; matchedSheets = sheets; matched = new WeakMap(); }
 }
 function sheetDeclarations(el: MemoraElement): Declarations {
   if (!styleSheetVersion()) return NONE;
@@ -560,7 +598,7 @@ function sheetDeclarations(el: MemoraElement): Declarations {
     const shadow = el._shadow && scopeOf(el._shadow).index;
     // A page often hides everything until its scripts or fonts are ready. Nobody is meant to see an empty page
     found = !index || index.empty || el.localName === 'html' || el.localName === 'body' ? NONE : index.match(el);
-    if (shadow && !shadow.empty) found = { ...shadow.match(el, true), ...found };
+    if (shadow && !shadow.empty) found = { ...shadow.matchHost(el), ...found };
     matched.set(el, found);
   }
   return found;
@@ -590,7 +628,11 @@ export function declaredDisplay(el: MemoraElement): string | undefined {
     const parent = flatParent(el);
     return (parent && isElement(parent) && declaredDisplay(parent)) || 'inline';
   }
-  return value ?? (hasAttr(el, 'hidden') ? 'none' : undefined);
+  if (value !== undefined) return value;
+  // A closed popover is not shown, nor a closed dialog
+  const popover = hasAttr(el, 'popover');
+  if (popover && isPopoverOpen(el)) return hasAttr(el, 'hidden') ? 'none' : undefined;
+  return hasAttr(el, 'hidden') || ((popover || el.localName === 'dialog') && !(el.localName === 'dialog' && hasAttr(el, 'open'))) ? 'none' : undefined;
 }
 
 export function visibilityOf(el: MemoraElement): string {

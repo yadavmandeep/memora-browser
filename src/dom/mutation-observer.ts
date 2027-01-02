@@ -28,7 +28,7 @@ export interface MutationRecordData {
   previousSibling: MemoraNode | null;
   nextSibling: MemoraNode | null;
   attributeName: string | null;
-  attributeNamespace: null;
+  attributeNamespace: string | null;
   oldValue: string | null;
 }
 
@@ -61,7 +61,6 @@ export class PageMutationObserver {
   #nodes = new Set<MemoraNode>();
   #transient = new Set<MemoraNode>();
   #records: MutationRecordData[] = [];
-  static #scheduled = new WeakMap<MutationHost, { observers: Set<PageMutationObserver>; rounds: number; queued: boolean }>();
 
   constructor(host: MutationHost, callback: Function) {
     if (typeof callback !== 'function') throw new TypeError("Failed to construct 'MutationObserver': parameter 1 is not of type 'Function'.");
@@ -77,7 +76,7 @@ export class PageMutationObserver {
       characterData: init.characterData ?? init.characterDataOldValue !== undefined,
       attributeOldValue: !!init.attributeOldValue, characterDataOldValue: !!init.characterDataOldValue,
     };
-    if (init.attributeFilter) o.filter = new Set([...init.attributeFilter].map(a => String(a).toLowerCase()));
+    if (init.attributeFilter) o.filter = new Set([...init.attributeFilter].map(String));
     const fail = (why: string) => { throw new TypeError(`Failed to execute 'observe' on 'MutationObserver': ${why}`); };
     if (!o.childList && !o.attributes && !o.characterData) fail("The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
     if (!o.attributes && (o.attributeOldValue || o.filter)) fail("The options object may only set 'attributeOldValue' to true or specify 'attributeFilter' when 'attributes' is true or not present.");
@@ -123,28 +122,42 @@ export class PageMutationObserver {
 
   _queue(record: MutationRecordData): void {
     this.#records.push(record);
-    let state = PageMutationObserver.#scheduled.get(this.#host);
-    if (!state) PageMutationObserver.#scheduled.set(this.#host, (state = { observers: new Set(), rounds: 0, queued: false }));
-    state.observers.add(this);
-    if (state.queued) return;
-    state.queued = true;
-    const s = state;
-    const deliver = () => {
-      s.queued = false;
-      const due = [...s.observers];
-      s.observers.clear();
-      for (const o of due) o.#deliver();
-      if (!s.queued) s.rounds = 0;
-    };
-    if (++s.rounds > MAX_ROUNDS) this.#host.task(() => { s.rounds = 0; deliver(); });
-    else this.#host.microtask(deliver);
+    schedule(this.#host).observers.add(this);
   }
 
-  #deliver(): void {
+  _deliver(): void {
     const records = this.takeRecords();
     this.#dropTransient();
     if (records.length) this.#host.call(this.#callback, this, records);
   }
+}
+
+// Observers with records and slots with other nodes, told in one microtask: observers first
+interface Pending { observers: Set<PageMutationObserver>; slots: Set<MemoraElement>; rounds: number; queued: boolean }
+const scheduled = new WeakMap<MutationHost, Pending>();
+function schedule(host: MutationHost): Pending {
+  let state = scheduled.get(host);
+  if (!state) scheduled.set(host, (state = { observers: new Set(), slots: new Set(), rounds: 0, queued: false }));
+  if (state.queued) return state;
+  state.queued = true;
+  const s = state;
+  const deliver = () => {
+    s.queued = false;
+    const due = [...s.observers];
+    const slots = [...s.slots];
+    s.observers.clear();
+    s.slots.clear();
+    for (const o of due) o._deliver();
+    for (const slot of slots) slot._emit({ type: 'slotchange', target: slot, bubbles: true, cancelable: false });
+    if (!s.queued) s.rounds = 0;
+  };
+  if (++s.rounds > MAX_ROUNDS) host.task(() => { s.rounds = 0; deliver(); });
+  else host.microtask(deliver);
+  return state;
+}
+export function signalSlot(slot: MemoraElement): void {
+  const host = (slot[REALM] as any)?.mutationHost?.() as MutationHost | undefined;
+  if (host) schedule(host).slots.add(slot);
 }
 
 function forget(node: MemoraNode, test: (r: Registration) => boolean): void {
@@ -177,8 +190,9 @@ function children(parent: MemoraNode, added: MemoraNode[], removed: MemoraNode[]
   }
 }
 
-function attribute(el: MemoraElement, name: string, old: string | null): void {
-  report(el, o => !!o.attributes && (!o.filter || o.filter.has(name)), o => !!o.attributeOldValue, old, () => record('attributes', el, { attributeName: name }));
+function attribute(el: MemoraElement, name: string, old: string | null, ns: string | null): void {
+  const local = ns === null ? name : name.slice(name.indexOf(':') + 1);
+  report(el, o => !!o.attributes && (!o.filter || (ns === null && o.filter.has(local))), o => !!o.attributeOldValue, old, () => record('attributes', el, { attributeName: local, attributeNamespace: ns }));
 }
 
 function text(node: MemoraNode, old: string): void {

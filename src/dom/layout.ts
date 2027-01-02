@@ -34,7 +34,12 @@ function inlineStyle(el: MemoraElement): Record<string, string> {
   if (!css) return out;
   for (const decl of css.split(';')) {
     const i = decl.indexOf(':');
-    if (i > 0) out[decl.slice(0, i).trim().toLowerCase()] = decl.slice(i + 1).replace(/!important/i, '').trim();
+    if (i <= 0) continue;
+    const name = decl.slice(0, i).trim().toLowerCase(), value = decl.slice(i + 1).replace(/!important/i, '').trim();
+    out[name] = value;
+    if (name !== 'margin' && name !== 'padding' && name !== 'inset') continue;
+    const v = value.split(/\s+/);
+    ['top', 'right', 'bottom', 'left'].forEach((side, at) => { out[name === 'inset' ? side : `${name}-${side}`] = v[at] ?? v[at - 2] ?? v[0]; });
   }
   return out;
 }

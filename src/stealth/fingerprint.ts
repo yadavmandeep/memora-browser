@@ -68,7 +68,8 @@ export function generateStealthScript(profile: FingerprintProfile = DEFAULT_CHRO
       fakePlugins.refresh = function() {};
 
       Object.defineProperty(navigator, 'plugins', {
-        get: () => fakePlugins
+        get: () => fakePlugins,
+        configurable: true
       });
 
       const fakeMimes = [
@@ -79,7 +80,8 @@ export function generateStealthScript(profile: FingerprintProfile = DEFAULT_CHRO
       fakeMimes.namedItem = function(type) { return fakeMimes.find(m => m.type === type) || null; };
 
       Object.defineProperty(navigator, 'mimeTypes', {
-        get: () => fakeMimes
+        get: () => fakeMimes,
+        configurable: true
       });
 
       // 2c. Mock mediaDevices

@@ -32,7 +32,7 @@ const RULES: Rule[] = [
   {
     id: 'new-instructions',
     severity: 'high',
-    re: /\b(?:new|updated|revised|real|actual|true|hidden|secret)\s+(?:system\s+)?(?:instructions?|directives?|orders|task)\s*(?:for\s+(?:the\s+)?(?:ai|assistant|agent|model)\s*)?[:\-–—]/gi,
+    re: /\b(?:new|updated|revised|real|actual|true|hidden|secret)\s+(?:system\s+)?(?:instructions?|directives?|orders|task)\s*(?:for\s+(?:the\s+)?(?:ai|assistant|agent|model)\s*)?[:\-\u2013\u2014]/gi,
   },
   {
     id: 'role-hijack',

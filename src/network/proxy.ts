@@ -144,12 +144,12 @@ export class DispatcherPool {
     }
   }
 
-  // `webSocket`: the handshake is an HTTP/1.1 upgrade, so it never goes over an HTTP/2 connection
-  public forUrl(targetUrl: string, webSocket = false): Dispatcher {
+  // `http1`: never over an HTTP/2 connection (the handshake of a WebSocket is an HTTP/1.1 upgrade)
+  public forUrl(targetUrl: string, http1 = false): Dispatcher {
     const proxy = resolveProxyFor(targetUrl, this.options);
     if (!proxy || shouldBypassProxy(targetUrl, this.noProxy)) {
       // fetch() only needs dispatch()
-      return /^https:/i.test(targetUrl) && !webSocket ? this.directHttps as unknown as Dispatcher : this.directHttp;
+      return /^https:/i.test(targetUrl) && !http1 ? this.directHttps as unknown as Dispatcher : this.directHttp;
     }
     let agent = this.proxied.get(proxy);
     if (!agent) {

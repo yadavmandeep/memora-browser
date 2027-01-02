@@ -1,6 +1,6 @@
 import { getAttr, type MemoraElement } from '../dom/node.js';
 import { selectAll } from '../dom/selector.js';
-import { open, pack } from '../runtime/messaging.js';
+import { open, pack, required, targetUrl } from '../runtime/messaging.js';
 import { fireScope } from '../runtime/worker.js';
 import type { MemoraPage } from './page.js';
 
@@ -19,6 +19,13 @@ export function sameOriginPages(a: MemoraPage, b: MemoraPage): boolean {
   return a === b || (origin === originOfPage(b) && (origin !== 'null' || a.topPage === b.topPage));
 }
 
+// location.ancestorOrigins
+export function ancestorOrigins(page: MemoraPage): string[] {
+  const out: string[] = [];
+  for (let p = page.parentFrame; p; p = p.parentFrame) out.push(originOfPage(p));
+  return out;
+}
+
 const views = new WeakMap<MemoraPage, WeakMap<MemoraPage, object>>();
 export function windowOf(target: MemoraPage, viewer: MemoraPage): object {
   if (target === viewer) return viewer.sandbox.globalThis;
@@ -35,8 +42,7 @@ function post(from: MemoraPage, to: MemoraPage, message: any, target?: any, tran
   const wanted = String(options.targetOrigin ?? '/');
   const origin = originOfPage(from);
   if (wanted !== '*') {
-    let allowed: string;
-    try { allowed = wanted === '/' ? origin : new URL(wanted).origin; } catch { throw new DOMException(`Failed to execute 'postMessage' on 'Window': Invalid target origin '${wanted}' in a call to 'postMessage'.`, 'SyntaxError'); }
+    const allowed = wanted === '/' ? origin : new URL(targetUrl(wanted)).origin;
     if (allowed !== originOfPage(to)) return;
   }
   // Nobody listens in a document without scripts
@@ -49,16 +55,20 @@ function post(from: MemoraPage, to: MemoraPage, message: any, target?: any, tran
 }
 
 function createView(target: MemoraPage, viewer: MemoraPage): object {
-  const postMessage = (message: any, options?: any, transfer?: any) => post(viewer, target, message, options, transfer);
+  const postMessage = function (message: any, options?: any, transfer?: any) {
+    try { required(arguments.length, 'postMessage', 'Window'); post(viewer, target, message, options, transfer); } catch (err) { throw viewer.sandbox.realm.fault(err); }
+  };
   const nothing = () => {};
   const location = Object.freeze(Object.defineProperties(Object.create(null), {
     // Only the frames of a page may be sent elsewhere: a frame that wants to break out of its page is ignored
     href: { set: (url: string) => navigate(url) },
-    replace: { value: (url: string) => navigate(url) },
+    replace: { value: (url: string) => navigate(url, 'replace') },
   }));
-  const navigate = (url: string) => {
+  const navigate = (url: string, history: 'push' | 'replace' = 'push') => {
+    let href: string;
+    try { href = new URL(String(url), (viewer.document as any).baseURI || viewer.url).href; } catch { throw viewer.sandbox.realm.fault(new DOMException(`Failed to set the 'href' property on 'Location': '${url}' is not a valid URL.`, 'SyntaxError')); }
     if (!isInside(target, viewer)) return;
-    void target.goto(new URL(url, viewer.url).href).catch(() => {});
+    void target.goto(href, { history, initiator: viewer.initiator() }).catch(() => {});
   };
   const open_: Record<string, () => any> = {
     postMessage: () => postMessage, focus: () => nothing, blur: () => nothing, close: () => nothing,
@@ -75,7 +85,7 @@ function createView(target: MemoraPage, viewer: MemoraPage): object {
     return target.sandbox.globalThis;
   };
   const refuse = (what: PropertyKey): never => {
-    throw new DOMException(`Failed to read a named property '${String(what)}' from 'Window': Blocked a frame with origin "${originOfPage(viewer)}" from accessing a cross-origin frame.`, 'SecurityError');
+    throw viewer.sandbox.realm.fault(new DOMException(`Failed to read a named property '${String(what)}' from 'Window': Blocked a frame with origin "${originOfPage(viewer)}" from accessing a cross-origin frame.`, 'SecurityError'));
   };
   const child = (key: string) => {
     const page = frameByKey(target, key);
@@ -115,7 +125,7 @@ function createView(target: MemoraPage, viewer: MemoraPage): object {
   return view;
 }
 
-function isInside(page: MemoraPage, ancestor: MemoraPage): boolean {
+export function isInside(page: MemoraPage, ancestor: MemoraPage): boolean {
   for (let p = page.parentFrame; p; p = p.parentFrame) if (p === ancestor) return true;
   return false;
 }

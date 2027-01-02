@@ -3,6 +3,7 @@ import { MemoraBrowser } from './browser.js';
 import { MemoraPage } from './page.js';
 import { NetworkMonitor } from '../network/network-log.js';
 import type { StoredCookie } from '../network/cookie-jar.js';
+import type { Initiator } from '../network/site.js';
 import { collectPageSignals, type PageSignals } from './engine-fallback.js';
 import type { MemoraElement } from '../dom/node.js';
 import {
@@ -91,7 +92,7 @@ export class NativeEngineAdapter implements EngineAgentAPI {
     page.submitGuard = (req) => this.checkSubmit(req);
     page.fetcher.monitor = this.network;
     page.onDialog = (type, message, defaultValue) => this.handleDialog(page, type, message, defaultValue);
-    page.onPopup = (url, { foreground, opener }) => this.handlePopup(url, foreground, opener);
+    page.onPopup = (url, { foreground, opener, initiator }) => this.handlePopup(url, foreground, opener, initiator);
     return id;
   }
 
@@ -131,7 +132,7 @@ export class NativeEngineAdapter implements EngineAgentAPI {
   }
 
   // window.open / target=_blank / Ctrl+click: a new tab loading url in the background
-  private handlePopup(url: string, foreground: boolean, opener: MemoraPage): boolean {
+  private handlePopup(url: string, foreground: boolean, opener: MemoraPage, initiator?: Initiator): boolean {
     if (this.activation !== opener) {
       opener.sandbox.log('warn', [`[popup blocked] ${url}`]);
       return false;
@@ -140,7 +141,7 @@ export class NativeEngineAdapter implements EngineAgentAPI {
     const page = this.openTab();
     if (foreground) this.activate(page);
     if (url !== 'about:blank') {
-      page.goto(url).catch((err: any) => {
+      page.goto(url, { initiator }).catch((err: any) => {
         page.sandbox.log('error', [`Failed to load ${url}: ${err?.message || err}`]);
       });
     }
@@ -673,7 +674,7 @@ async function settleAction(page: MemoraPage, running: number): Promise<void> {
   else while (page.pendingFetches() > running && Date.now() < deadline) await new Promise<void>((r) => setTimeout(r, 20));
   await settleScriptNavigation(page);
 }
-const ACTION_SETTLE_MS = 2000;
+const ACTION_SETTLE_MS = 5000;
 
 // Page value -> JSON-safe value: undefined -> "undefined", functions and DOM nodes -> short strings
 function toPlainValue(val: any, depth = 0, seen: WeakSet<object> = new WeakSet()): any {

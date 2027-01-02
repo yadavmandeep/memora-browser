@@ -55,6 +55,8 @@ export class PageMessagePort extends PageEventTarget {
   get onmessage(): any { return this.#handler; }
   set onmessage(fn: any) { this.#handler = typeof fn === 'function' ? fn : null; if (this.#handler) this.start(); }
   postMessage(message: any, transfer?: any): void {
+    required(arguments.length, 'postMessage', 'MessagePort');
+    if (this.#core && listed(transfer).includes(this)) throw new DOMException("Failed to execute 'postMessage' on 'MessagePort': Port at index 0 contains the source port.", 'DataCloneError');
     const core = this.#core;
     const sent = pack(message, transfer);
     core?.other.receive(sent);
@@ -79,12 +81,24 @@ export class PageMessageChannel {
 
 // ---- Copying
 
+const listed = (transfer: any): any[] => (Array.isArray(transfer) ? transfer : Array.isArray(transfer?.transfer) ? transfer.transfer : []);
+// The second argument of window.postMessage()
+export function targetUrl(origin: string): string {
+  try { return new URL(origin).href; } catch { throw new DOMException(`Failed to execute 'postMessage' on 'Window': Invalid target origin '${origin}' in a call to 'postMessage'.`, 'SyntaxError'); }
+}
+export function required(given: number, name: string, on: string): void {
+  if (!given) throw new TypeError(`Failed to execute '${name}' on '${on}': 1 argument required, but only 0 present.`);
+}
+
 const isPort = (v: any): v is PageMessagePort => v instanceof PageMessagePort;
 const PLACEHOLDER = 'orbis-port';
 
 // structuredClone, with MessagePorts in the transfer list (structuredClone knows only Node's own)
 export function pack(message: any, transfer?: any): Message {
-  const list: any[] = Array.isArray(transfer) ? transfer : [...(transfer?.transfer ?? [])];
+  // A list, or { transfer }
+  if (typeof transfer?.[Symbol.iterator] !== 'function') transfer = transfer?.transfer;
+  if (transfer === null || (transfer !== undefined && typeof transfer[Symbol.iterator] !== 'function')) throw new TypeError("Failed to execute 'postMessage': The provided value cannot be converted to a sequence.");
+  const list: any[] = [...(transfer ?? [])];
   const ports = list.filter(isPort);
   if (!ports.length) return { copy: structuredClone(message, { transfer: list }), ports: [], places: [] };
   const places: Message['places'] = [];
@@ -136,6 +150,7 @@ export class PageBroadcastChannel extends PageEventTarget {
   #closed = false;
   constructor(name: string) {
     super();
+    if (!arguments.length) throw new TypeError("Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.");
     const host = hostOf(this);
     this.name = String(name);
     let byName = channels.get(host.storageKey);
@@ -147,6 +162,7 @@ export class PageBroadcastChannel extends PageEventTarget {
     this.#release = host.own({ dispose: () => this.close() });
   }
   postMessage(message: any): void {
+    required(arguments.length, 'postMessage', 'BroadcastChannel');
     if (this.#closed) throw new DOMException("Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed", 'InvalidStateError');
     const packed = pack(message);
     const origin = hostOf(this).origin;

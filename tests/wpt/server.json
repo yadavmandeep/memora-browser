@@ -1,0 +1,3 @@
+{ "browser_host": "localhost", "alternate_hosts": { "alt": "127.0.0.1" }, "check_subdomains": false, "bind_address": true, "server_host": "127.0.0.1",
+  "ports": { "http": [8100, 8101], "http-local": [], "http-public": [], "https": [8143, 8144], "https-local": [], "https-public": [8145], "ws": [8102], "wss": [8146], "h2": [], "webtransport-h3": [], "dns": [] },
+  "ssl": { "type": "pregenerated" } }

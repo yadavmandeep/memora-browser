@@ -99,7 +99,8 @@ await test('load events and readyState run in browser order, scripts added by co
   const o = value('o');
   assert.deepEqual(o.slice(0, 4), ['loading', 'inline', 'after', 'dcl interactive']);
   assert.ok(o.indexOf('late') < o.indexOf('script loaded') && o.includes('script failed'));
-  assert.ok(o.indexOf('load complete') < o.indexOf('onload'));
+  // The handler in the markup is there before the script adds its listener
+  assert.ok(o.indexOf('onload') >= 0 && o.indexOf('onload') < o.indexOf('load complete'));
   assert.ok(!o.includes('never'));
 });
 

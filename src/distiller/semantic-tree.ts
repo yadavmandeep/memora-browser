@@ -1,5 +1,5 @@
 import { MemoraDocument, MemoraElement, MemoraNode, MemoraShadowRoot, getAttr, hasAttr, isElement } from '../dom/node.js';
-import { matchesSelector } from '../dom/selector.js';
+import { matchesSelector, selectAll } from '../dom/selector.js';
 import { isDisplayNone, visibilityOf } from '../dom/style.js';
 import { PIERCE, deepQuery, flatKids, flatParent, flatText, treeRoot } from '../dom/flat-tree.js';
 import { InteractiveElement, SemanticPageSnapshot, SnapshotOptions } from '../types/index.js';
@@ -108,7 +108,7 @@ function compileExcludeMatcher(excludeSelectors: string[]): (elem: MemoraElement
 
 function isUnique(selector: string, node: MemoraElement, root: MemoraDocument | MemoraElement): boolean {
   try {
-    const matches = root.querySelectorAll(selector);
+    const matches = selectAll(selector, root);
     return matches.length === 1 && matches[0] === node;
   } catch {
     return false;

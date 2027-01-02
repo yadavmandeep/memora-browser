@@ -1,6 +1,6 @@
 # Orbis by Memora — Complete CLI Commands & Features Reference
 
-> **Applies to:** Orbis Engine v0.5.3 (`@memoracompany/memora-orbis` on npm, `memora-orbis` on PyPI)  
+> **Applies to:** Orbis Engine v0.6.0 (`@memoracompany/memora-orbis` on npm, `memora-orbis` on PyPI)  
 > **Target Audience:** AI Agent Developers, LLM Engineers, QA Automation Teams, and Scraping Architects.  
 > **Architecture Focus:** 100% Local-First Developer Experience (Zero cloud BaaS dependency required).
 
@@ -43,7 +43,7 @@
 Orbis by Memora is an **agentic browser engine** built from the ground up for autonomous AI workflows. Unlike traditional consumer browsers that prioritize rendering pixels for human vision, Orbis prioritizes **semantic token distillation**, **ultra-low memory footprint**, **deterministic locator execution**, and **local data privacy**.
 
 ### Core Performance Characteristics:
-- **7X faster and 12X less memory than Chrome in our local benchmarks:** 100 local pages in 442 ms vs 3,425 ms, and 87 MB vs 1,067 MB with 10 tabs open (0.5.3, Windows 11 laptop, Node 22, December 2026).
+- **8X faster and 18X less memory than Chrome in our local benchmarks:** 100 local pages in 338 ms vs 2,877 ms, and 96 MB vs 1,725 MB with 20 tabs open (0.6.0, Windows 11 laptop, Node 22, January 2027).
 - **46–52% Fewer LLM Tokens on the benchmark pages:** Distills complex HTML DOM trees into clean Markdown + an interactive numbered Action Map (`[@1]`, `[@2]`, `[@3]`).
 - **Zero-Login Friction:** Directly imports cookies from local desktop browsers into AES-256-GCM encrypted vaults.
 - **Resilient Automation:** Recovers automatically from broken selectors using 4-tier DOM fallback algorithms.
@@ -62,7 +62,7 @@ The `@memoracompany/memora-orbis` package exposes three executable aliases:
 ```bash
 # Verify installation
 npx orbis --version
-# Output: 0.5.3
+# Output: 0.6.0
 ```
 
 ---

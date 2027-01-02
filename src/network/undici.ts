@@ -25,7 +25,9 @@ function lite<T>(path: string, pick: (mod: any) => T, fallback: (u: typeof Undic
   return fallback(undiciFull());
 }
 
-export const fetch: typeof Undici.fetch = lite('undici/lib/web/fetch/index.js', m => m.fetch, u => u.fetch);
+// Navigations and most files go through plain-get.ts: fetch() is loaded with the first request that needs it
+let ownFetch: typeof Undici.fetch | undefined;
+export const fetch: typeof Undici.fetch = (input, init) => (ownFetch ??= lite('undici/lib/web/fetch/index.js', m => m.fetch, u => u.fetch))(input, init);
 export const Agent: typeof Undici.Agent = lite('undici/lib/dispatcher/agent.js', m => m, u => u.Agent);
 export type Dispatcher = Undici.Dispatcher;
 export const Client: typeof Undici.Client = lite('undici/lib/dispatcher/client.js', m => m, u => u.Client);

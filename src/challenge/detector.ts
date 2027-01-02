@@ -35,6 +35,7 @@ export interface DetectInput {
 
 // Challenge markers sit in <head> or near the top of <body>; huge pages are not scanned in full
 const MAX_SCAN_CHARS = 256 * 1024;
+const MARKS = /captcha|turnstile|arkose|geetest|incapsula/i;
 
 export function detectChallenge(input: DetectInput): ChallengeSignal | null {
   const headers: Record<string, string> = {};
@@ -101,11 +102,14 @@ export function detectChallenge(input: DetectInput): ChallengeSignal | null {
     return make('interstitial', 'datadome', html.includes('captcha-delivery.com') ? 'high' : 'medium', ev);
   }
 
-  if (/id=["']?px-captcha\b/i.test(html) || html.includes('captcha.px-cdn.net')) {
+  // Everything from here on names one of these. Ordinary pages are done after one look
+  const marked = MARKS.test(html);
+
+  if (marked && (/id=["']?px-captcha\b/i.test(html) || html.includes('captcha.px-cdn.net'))) {
     return make('interstitial', 'perimeterx', status === 403 ? 'high' : 'medium', [`HTTP ${status}`, 'markup px-captcha']);
   }
 
-  if (/incapsula incident id/i.test(html)) {
+  if (marked && /incapsula incident id/i.test(html)) {
     return make('blocked', 'imperva', 'high', [`HTTP ${status}`, 'text "Incapsula incident ID"']);
   }
 
@@ -117,6 +121,8 @@ export function detectChallenge(input: DetectInput): ChallengeSignal | null {
   if (status === 429) {
     return make('rate_limited', isCloudflare ? 'cloudflare' : 'unknown', 'high', ['HTTP 429']);
   }
+
+  if (!marked) return null;
 
   // ── Embedded widgets: the page is real, a protected submit will fail ────
   const widgets: Array<[ChallengeVendor, RegExp, RegExp]> = [

@@ -1,9 +1,11 @@
-import { MemoraElement } from '../dom/node.js';
-import { collectFormData } from '../dom/form-data.js';
+import { MemoraElement, getAttr } from '../dom/node.js';
+import { collectFormData, isCollecting } from '../dom/form-data.js';
 
 // FormData for page JS: `new FormData(formElement[, submitter])` reads the form's entries, files included
 // (Node's FormData rejects a form argument).
-export class PageFormData extends FormData {
+// Made for the first page that asks: Node loads its whole fetch library (5 MB) when FormData is first named
+let formData: (new (form?: unknown, submitter?: unknown) => FormData) | undefined;
+export const pageFormData = () => (formData ??= class PageFormData extends FormData {
   constructor(form?: unknown, submitter?: unknown) {
     super();
     if (form === undefined || form === null) return;
@@ -12,13 +14,21 @@ export class PageFormData extends FormData {
     }
     const doc = form.ownerDocument;
     if (!doc) return;
-    const sub = submitter instanceof MemoraElement ? submitter : undefined;
+    let sub: MemoraElement | undefined;
+    if (submitter !== undefined && submitter !== null) {
+      if (!(submitter instanceof MemoraElement)) throw new TypeError("Failed to construct 'FormData': parameter 2 is not of type 'HTMLElement'.");
+      const type = (getAttr(submitter, 'type') ?? '').toLowerCase();
+      if (!(submitter.localName === 'button' && type !== 'reset' && type !== 'button') && !(submitter.localName === 'input' && (type === 'submit' || type === 'image'))) throw new TypeError("Failed to construct 'FormData': The specified element is not a submit button.");
+      if ((submitter as any).form !== form) throw new DOMException("Failed to construct 'FormData': The specified element is not owned by this form element.", 'NotFoundError');
+      sub = submitter;
+    }
+    if (isCollecting(form)) throw new DOMException("Failed to construct 'FormData': The form is constructing entry list.", 'InvalidStateError');
     for (const [name, value] of collectFormData(form, doc, sub)) {
       if (typeof value === 'string') this.append(name, value);
       else this.append(name, value, value.name);
     }
   }
-}
+});
 
 // Minimal DataTransfer: enough for `dt.items.add(file); input.files = dt.files` (Playwright's
 // buffer-payload setInputFiles path and app code that builds file lists).

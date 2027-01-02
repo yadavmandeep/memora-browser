@@ -1,6 +1,7 @@
 import { PageEventTarget, emit, handlers, hostOf, originOf, type PageHost, type WorkerKind, type WorkerSandbox } from './page-host.js';
 import { PageMessageChannel, PageMessagePort, deliver, open, pack, type Message } from './messaging.js';
 import { inlineText } from '../network/local-urls.js';
+import { ENGINE } from '../network/cors.js';
 import { REALM } from '../dom/node.js';
 
 // Web workers. Each has a JS context of its own, without DOM, that shares the page's thread: messages, timers and
@@ -19,7 +20,7 @@ const scriptUrl = (what: string, url: any, host: PageHost): string => {
 export async function fetchSource(host: PageHost, url: string): Promise<string> {
   const own = await inlineText(url);
   if (own !== null) return own;
-  const resp = await host.fetch(url);
+  const resp = await host.fetch(url, { credentials: 'include', [ENGINE]: { unchecked: true } });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   return resp.text();
 }
@@ -79,7 +80,6 @@ function installScope(sandbox: WorkerSandbox, name: string, close: () => void): 
   const g = sandbox.globals;
   g.name = name;
   g.close = close;
-  g.onmessage = null;
   return g;
 }
 
@@ -150,13 +150,14 @@ handlers(PageWorker, 'message', 'messageerror', 'error');
 // Fires an event at a worker's global object
 export function fireScope(sandbox: WorkerSandbox, type: string, init: Record<string, any>): any {
   const g = sandbox.globalThis;
-  const event: any = {
+  const { messageEvent } = sandbox.realm as any;
+  const message = messageEvent && 'ports' in init && !('waitUntil' in init);
+  const event: any = message ? messageEvent(type, init) : {
     type, target: g, currentTarget: g, bubbles: false, cancelable: false, defaultPrevented: false, isTrusted: true, timeStamp: Date.now(),
     preventDefault() { event.defaultPrevented = true; }, stopPropagation() {}, stopImmediatePropagation() { event.__immediateStopped = true; }, ...init,
   };
-  sandbox.realm.adopt(event);
+  if (!message) sandbox.realm.adopt(event);
   sandbox.realm.host.run(() => {
-    if (typeof g[`on${type}`] === 'function') { try { g[`on${type}`](event); } catch (err) { event.__threw = true; sandbox.realm.host.report(err); } }
     g.dispatchEvent(event);
   });
   return event;
@@ -190,7 +191,7 @@ export class PageSharedWorker extends PageEventTarget {
       const own: Shared = { users: 0, started: undefined! };
       own.started = startWorker(host, href, name, 'shared', type, sandbox => {
         own.sandbox = sandbox;
-        installScope(sandbox, name, () => sandbox.dispose()).onconnect = null;
+        installScope(sandbox, name, () => sandbox.dispose());
         sandbox.onError = (message, err) => reportTo(this, href, message, err);
       });
       byName.set(key, (shared = own));

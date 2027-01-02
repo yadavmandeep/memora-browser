@@ -3,69 +3,73 @@ import vm from 'node:vm';
 import { BEACON } from '../network/network-log.js';
 import { webcrypto } from 'node:crypto';
 import { MemoraDocument, MemoraElement, REALM } from '../dom/node.js';
-import { PageMutationObserver, adoptRecords, disconnectAll } from '../dom/mutation-observer.js';
+import { revealTarget } from '../dom/html-members.js';
+import { forgetReactions } from '../dom/custom-elements.js';
+import { PageMutationObserver, adoptRecords, disconnectAll, type MutationHost } from '../dom/mutation-observer.js';
 import { mediaChanged } from '../dom/style.js';
+import { GLOBAL_EVENTS, TOUCH_EVENTS, WINDOW_EVENTS, WORKER_EVENTS, handlerMembers, installGlobalHandlers, noticeBody, type WindowHandlers } from '../dom/event-handlers.js';
+import { PAGE_HISTORY, canRewrite, installHistory, withPart, type HistoryBridge, type HistoryObjects } from './history.js';
+import { SessionHistory, type HistoryEntry } from './session-history.js';
+import { createPageConsole } from './page-console.js';
 import { originOf, type PageHost, type WorkerKind, type WorkerSandbox } from './page-host.js';
 import { PageEventSource } from './event-source.js';
-import { PageBroadcastChannel, PageMessageChannel, PageMessagePort, open as openMessage, pack } from './messaging.js';
+import { PageBroadcastChannel, PageMessageChannel, PageMessagePort, open as openMessage, pack, required, targetUrl } from './messaging.js';
 import { PageSharedWorker, PageWorker, fireScope } from './worker.js';
 import { IDB_CLASSES, PageIDBFactory } from './indexed-db.js';
 import { SERVICE_CLASSES, SERVICE_SCOPE_CLASSES, PageCacheStorage, PageServiceWorkerContainer, attachToServiceWorker, serviceWorkerFetch, serviceWorkersAvailable } from './service-worker.js';
 import { ModuleGraph } from './esm-loader.js';
 import { counters } from '../engine/metrics.js';
 import type { NetworkFetcher } from '../network/fetcher.js';
-import { PageFormData, PageDataTransfer } from './file-api.js';
+import { pageFormData, PageDataTransfer } from './file-api.js';
 import { createPageWebSocketClass, PageWebSocket, InnerWebSocket } from './websocket.js';
-import { PageRealm, defineLazy, nameApiClass, REALM_INTRINSICS_SOURCE } from './realm.js';
+import { PageRealm, runningRealm, setRunningRealm, defineLazy, isLazy, shareLazy, nameApiClass, REALM_INTRINSICS_SOURCE, type RealmIntrinsics } from './realm.js';
 import { undiciFull } from '../network/undici.js';
 import { generateStealthScript } from '../stealth/fingerprint.js';
-import { transformInlineModule } from './esm-loader.js';
+import { replaceImports, transformInlineModule } from './esm-loader.js';
+import { PagePerformance, type PageTiming } from './page-performance.js';
 import { baselineEnv, evaluateMediaQuery, type SandboxEnv } from '../engine/native-emulation.js';
-import { installWindow, type WindowControl } from '../engine/native-window.js';
+import { WEB_CLASSES, WEB_CLASS_NAMES } from './web-classes.js';
+import { PAGE_EVENTS } from './page-events.js';
+import { EVENTS } from './common-globals.js';
+import { WINDOW_SCRIPT, type WindowBridge, type WindowControl } from '../engine/native-window.js';
 
 export class MemoraStorage {
   private data: Map<string, string> = new Map();
 
-  public getItem(key: string): string | null {
-    return this.data.get(key) ?? null;
-  }
-
+  public getItem(key: string): string | null { need(arguments, 1, 'getItem'); return this.data.get(String(key)) ?? null; }
   public setItem(key: string, value: string): void {
-    this.data.set(key, String(value));
+    need(arguments, 2, 'setItem');
+    [key, value] = [String(key), String(value)];
+    this.data.set(key, value);
   }
-
-  public removeItem(key: string): void {
-    this.data.delete(key);
-  }
-
-  public clear(): void {
-    this.data.clear();
-  }
-
-  public key(index: number): string | null {
-    const keys = Array.from(this.data.keys());
-    return keys[index] ?? null;
-  }
-
-  public get length(): number {
-    return this.data.size;
-  }
-
-  public dump(): Record<string, string> {
-    const out: Record<string, string> = {};
-    for (const [k, v] of this.data.entries()) {
-      out[k] = v;
-    }
-    return out;
-  }
-
+  public removeItem(key: string): void { need(arguments, 1, 'removeItem'); this.data.delete(String(key)); }
+  public clear(): void { this.data.clear(); }
+  public key(index: number): string | null { need(arguments, 1, 'key'); return [...this.data.keys()][Number(index) >>> 0] ?? null; }
+  public get length(): number { return this.data.size; }
+  public dump(): Record<string, string> { return Object.fromEntries(this.data); }
   public restore(items: Record<string, string>): void {
     this.data.clear();
-    for (const [k, v] of Object.entries(items)) {
-      this.data.set(k, v);
-    }
+    for (const [k, v] of Object.entries(items)) this.data.set(k, v);
   }
 }
+const need = (given: ArrayLike<unknown>, n: number, method: string) => {
+  if (given.length < n) throw new TypeError(`Failed to execute '${method}' on 'Storage': ${n} argument${n > 1 ? 's' : ''} required, but only ${given.length} present.`);
+};
+
+// Items are properties too (localStorage.theme = 'dark')
+const storageView = (target: object, store: MemoraStorage): object => new Proxy(target, {
+  get: (own, key) => (typeof key === 'symbol' || key in own ? Reflect.get(own, key, own) : store.getItem(key) ?? undefined),
+  has: (own, key) => key in own || (typeof key === 'string' && store.getItem(key) !== null),
+  set: (own, key, value) => { if (typeof key === 'symbol') return Reflect.set(own, key, value); store.setItem(key, value); return true; },
+  defineProperty: (own, key, d) => { if (typeof key === 'symbol') return Reflect.defineProperty(own, key, d); if ('value' in d) store.setItem(key, d.value); return true; },
+  deleteProperty: (own, key) => { if (typeof key === 'symbol') return Reflect.deleteProperty(own, key); store.removeItem(key); return true; },
+  ownKeys: own => [...new Set([...Object.keys(store.dump()), ...Reflect.ownKeys(own).filter(k => typeof k === 'symbol')])],
+  getOwnPropertyDescriptor: (own, key) => {
+    if (typeof key === 'symbol') return Reflect.getOwnPropertyDescriptor(own, key);
+    const value = key in own ? null : store.getItem(key);
+    return value === null ? undefined : { value, writable: true, enumerable: true, configurable: true };
+  },
+});
 
 // ── Host code-generation guard ──────────────────────────────────────────────
 // Page code runs in a vm context, but the DOM and the APIs it uses are host (Node.js) objects. Every host
@@ -96,94 +100,6 @@ function installCodeGenGuard(): void {
   }
 }
 
-// XMLHttpRequest on top of the page's fetch() (same proxy, cookies, robots and firewall rules), and a
-// History object; both created inside the page realm so page code only sees page-realm objects.
-const WEB_APIS_SCRIPT = new vm.Script(`(() => {
-  const g = globalThis;
-  if (!g.XMLHttpRequest) {
-    class XMLHttpRequest {
-      constructor() {
-        this.readyState = 0; this.status = 0; this.statusText = ''; this.responseText = ''; this.response = '';
-        this.responseType = ''; this.responseURL = ''; this.timeout = 0; this.withCredentials = false;
-        this.onreadystatechange = null; this.onload = null; this.onerror = null; this.onloadend = null;
-        this.onabort = null; this.ontimeout = null; this.upload = { addEventListener() {}, removeEventListener() {} };
-        this._h = {}; this._l = {}; this._rh = {};
-      }
-      open(method, url) { this._m = String(method || 'GET').toUpperCase(); this._u = String(url); this.readyState = 1; this._fire('readystatechange'); }
-      setRequestHeader(k, v) { this._h[k] = String(v); }
-      getResponseHeader(k) { const v = this._rh[String(k).toLowerCase()]; return v === undefined ? null : v; }
-      getAllResponseHeaders() { return Object.keys(this._rh).map((k) => k + ': ' + this._rh[k]).join('\\r\\n'); }
-      overrideMimeType(type) { this._mime = String(type); }
-      addEventListener(t, f) { (this._l[t] = this._l[t] || []).push(f); }
-      removeEventListener(t, f) { this._l[t] = (this._l[t] || []).filter((x) => x !== f); }
-      _fire(t) {
-        const ev = { type: t, target: this, currentTarget: this };
-        const h = this['on' + t];
-        if (typeof h === 'function') { try { h.call(this, ev); } catch (e) { console.error(String(e)); } }
-        for (const f of this._l[t] || []) { try { f.call(this, ev); } catch (e) { console.error(String(e)); } }
-      }
-      abort() { this._aborted = true; if (this._ac) this._ac.abort(); this.readyState = 0; this._fire('abort'); this._fire('loadend'); }
-      send(body) {
-        const ac = new AbortController(); this._ac = ac;
-        const init = { method: this._m, headers: this._h, signal: ac.signal };
-        if (body !== undefined && body !== null && this._m !== 'GET' && this._m !== 'HEAD') init.body = body;
-        fetch(this._u, init).then(async (r) => {
-          this.status = r.status; this.statusText = r.statusText; this.responseURL = r.url || this._u;
-          r.headers.forEach((v, k) => { this._rh[String(k).toLowerCase()] = v; });
-          this.readyState = 2; this._fire('readystatechange');
-          const type = this.responseType;
-          if (type === 'arraybuffer') this.response = await r.arrayBuffer();
-          else if (type === 'blob') this.response = await r.blob();
-          else {
-            // Unlike fetch(), text follows the charset of the Content-Type
-            const label = (/charset\s*=\s*"?([^\s;"]+)/i.exec(this._mime || this._rh['content-type'] || '') || [])[1];
-            let text;
-            try { text = label && !/^utf-?8$/i.test(label) ? new TextDecoder(label).decode(await r.arrayBuffer()) : await r.text(); }
-            catch (e) { if (this._aborted) return; text = await r.text(); }
-            if (type === '' || type === 'text') this.responseText = text;
-            if (type === 'json') { try { this.response = JSON.parse(text); } catch (e) { this.response = null; } }
-            else if (type === 'document') this.response = g.DOMParser ? new DOMParser().parseFromString(text, 'text/html') : null;
-            else this.response = text;
-          }
-          if (this._aborted) return;
-          this.readyState = 4; this._fire('readystatechange'); this._fire('load'); this._fire('loadend');
-        }, () => {
-          if (this._aborted) return;
-          this.readyState = 4; this._fire('readystatechange'); this._fire('error'); this._fire('loadend');
-        });
-      }
-    }
-    XMLHttpRequest.UNSENT = 0; XMLHttpRequest.OPENED = 1; XMLHttpRequest.HEADERS_RECEIVED = 2; XMLHttpRequest.LOADING = 3; XMLHttpRequest.DONE = 4;
-    g.XMLHttpRequest = XMLHttpRequest;
-  }
-  if (!g.history) {
-    const setUrl = g.__orbisSetUrl;
-    delete g.__orbisSetUrl;
-    const entries = [{ state: null, url: location.href }];
-    let idx = 0;
-    const resolve = (url) => (url === undefined || url === null ? location.href : new URL(String(url), location.href).href);
-    g.history = {
-      get length() { return entries.length; },
-      get state() { return entries[idx].state; },
-      scrollRestoration: 'auto',
-      pushState(state, _title, url) { const u = resolve(url); entries.splice(idx + 1); entries.push({ state, url: u }); idx++; setUrl(u); },
-      replaceState(state, _title, url) { const u = resolve(url); entries[idx] = { state, url: u }; setUrl(u); },
-      back() { this.go(-1); },
-      forward() { this.go(1); },
-      go(n) {
-        n = Number(n) || 0;
-        if (n === 0) { location.reload(); return; }
-        const j = idx + n;
-        if (j < 0 || j >= entries.length) return;
-        idx = j; setUrl(entries[idx].url);
-        const ev = { type: 'popstate', state: entries[idx].state };
-        try { if (typeof g.onpopstate === 'function') g.onpopstate(ev); } catch (e) { console.error(String(e)); }
-        if (typeof g.dispatchEvent === 'function') g.dispatchEvent(ev);
-      },
-    };
-  }
-})();`, { filename: 'orbis-web-apis.js' });
-
 export interface V8ConsoleLog {
   type: 'log' | 'warn' | 'error' | 'info';
   text: string;
@@ -200,6 +116,8 @@ export interface SandboxOptions {
   userAgent?: string;
   // Opens page WebSockets (proxy / cookie / firewall aware). Default: direct undici client
   webSocket?: (url: string, protocols: string[]) => InnerWebSocket;
+  // The page's part in the session history of its tab. Omitted: a history of its own, within this document
+  history?: { session: SessionHistory; go?(delta: number): void; ancestors?(): string[]; shown?(): boolean };
   // history.pushState / replaceState changed the URL without loading a page
   onUrlChange?: (url: string) => void;
   // location was assigned: a navigation is pending (see takePendingNavigation)
@@ -226,6 +144,8 @@ export interface SandboxOptions {
   serviceWorkers?: boolean;
   // Whether a URL belongs to another site than the page; only given when the page load uses waitForReady()
   thirdParty?: (url: string) => boolean;
+  // When the page started to load, and its events
+  timing?: PageTiming;
 }
 
 export type DialogKind = 'alert' | 'confirm' | 'prompt';
@@ -235,39 +155,194 @@ export type DialogKind = 'alert' | 'confirm' | 'prompt';
 // window / self / globalThis must be the real global so builtins (eval, Array, ...) and
 // globals declared by page scripts are reachable through window.*
 // window is an EventTarget (load, message, custom events used by automation scripts)
-const PRELUDE_SCRIPT = new vm.Script(`globalThis.window = globalThis; globalThis.self = globalThis; globalThis.top = globalThis; globalThis.parent = globalThis;
-(() => {
-  const listeners = new Map();
-  const heard = Object.create(null);
-  globalThis.addEventListener = (type, fn, options) => {
-    if (!fn) return;
-    heard[type] = true;
-    if (!listeners.has(type)) listeners.set(type, new Map());
-    if (!listeners.get(type).has(fn)) listeners.get(type).set(fn, !!(options && options.once));
-    if (options && options.signal) options.signal.addEventListener('abort', () => globalThis.removeEventListener(type, fn));
+const PRELUDE_SCRIPT = `() => {
+  globalThis.window = globalThis; globalThis.self = globalThis; globalThis.top = globalThis; globalThis.parent = globalThis;
+  const g = globalThis;
+  // Node loses the value (or getter) of a property of the window when a page changes only its flags, as in
+  // Object.defineProperty(window, 'x', { writable: false }): what is not given is added from the property as it is
+  const { getOwnPropertyDescriptor, defineProperty, defineProperties } = Object;
+  const { defineProperty: reflectDefine, ownKeys } = Reflect;
+  const whole = (key, d) => {
+    if (d === null || (typeof d !== 'object' && typeof d !== 'function')) return d;
+    const own = getOwnPropertyDescriptor(g, key);
+    if (!own || ('value' in own ? 'get' in d || 'set' in d : 'value' in d || 'writable' in d)) return d;
+    for (const k of ['value', 'writable', 'get', 'set', 'enumerable', 'configurable']) if (k in d) own[k] = d[k];
+    return own;
   };
-  globalThis.removeEventListener = (type, fn) => { listeners.get(type)?.delete(fn); };
-  globalThis.dispatchEvent = (event) => {
-    for (const [fn, once] of [...(listeners.get(event.type) || [])]) {
-      if (event.__immediateStopped) break;
-      if (once) listeners.get(event.type).delete(fn);
-      try { typeof fn === 'function' ? fn.call(globalThis, event) : fn.handleEvent(event); } catch (e) { console.error(String(e)); }
+  const keyOf = (key) => (typeof key === 'symbol' ? key : String(key));
+  const patch = (owner, name, length, fn) => defineProperty(owner, name, { value: defineProperties(fn.bind(null), { name: { value: name }, length: { value: length } }), writable: true, enumerable: false, configurable: true });
+  patch(Object, 'defineProperty', 3, (target, key, d) => (target === g ? defineProperty(g, (key = keyOf(key)), whole(key, d)) : defineProperty(target, key, d)));
+  patch(Reflect, 'defineProperty', 3, (target, key, d) => (target === g ? reflectDefine(g, (key = keyOf(key)), whole(key, d)) : reflectDefine(target, key, d)));
+  // Node lists: see PageRealm.isList()
+  const { isArray } = Array, { getPrototypeOf } = Object, arrayProto = Array.prototype, isList = g.__orbisIsList;
+  delete g.__orbisIsList;
+  if (isList) patch(Array, 'isArray', 1, (value) => isArray(value) && (getPrototypeOf(value) === arrayProto || !isList(value)));
+  // What is built when it is first read (realm.ts, defineLazy()) is built for whoever asks for its descriptor too
+  const isLazy = g.__orbisIsLazy;
+  delete g.__orbisIsLazy;
+  const described = (target, key) => {
+    const d = getOwnPropertyDescriptor(target, key);
+    if (d === undefined || d.get === undefined || !isLazy(d.get)) return d;
+    target[key];
+    return getOwnPropertyDescriptor(target, key);
+  };
+  const { getOwnPropertyDescriptor: reflectDescriptor } = Reflect;
+  patch(Object, 'getOwnPropertyDescriptor', 2, (target, key) => described(target, typeof key === 'symbol' ? key : (key = String(key))));
+  patch(Reflect, 'getOwnPropertyDescriptor', 2, (target, key) => { reflectDescriptor(target, key = typeof key === 'symbol' ? key : String(key)); return described(target, key); });
+  patch(Object, 'getOwnPropertyDescriptors', 1, (target) => {
+    const all = {}, from = Object(target);
+    for (const key of ownKeys(from)) { const d = described(from, key); if (d !== undefined) defineProperty(all, key, { value: d, writable: true, enumerable: true, configurable: true }); }
+    return all;
+  });
+  patch(Object, 'defineProperties', 2, (target, all) => {
+    if (target !== g) return defineProperties(target, all);
+    const from = Object(all);
+    for (const key of ownKeys(from)) if (getOwnPropertyDescriptor(from, key)?.enumerable) defineProperty(g, key, whole(key, from[key]));
+    return g;
+  });
+  const heard = Object.create(null);
+  // Listeners of an EventTarget: type -> [{ fn, capture, once, passive }]
+  const lists = new WeakMap();
+  const listsOf = (target) => { let m = lists.get(target); if (!m) lists.set(target, (m = new Map())); return m; };
+  const add = (target, type, fn, options) => {
+    if (fn === undefined) fn = null;
+    if (typeof fn !== 'function' && typeof fn !== 'object') throw new TypeError("Failed to execute 'addEventListener' on 'EventTarget': parameter 2 is not of type 'Object'.");
+    const o = options !== null && (typeof options === 'object' || typeof options === 'function') ? options : { capture: !!options };
+    const capture = !!o.capture, once = !!o.once, asked = o.passive, signal = o.signal;
+    if (signal === null) throw new TypeError("Failed to execute 'addEventListener' on 'EventTarget': member signal is not of type 'AbortSignal'.");
+    // Pages ask this way which options there are
+    if (fn === null || (signal && signal.aborted)) return;
+    type = String(type);
+    const passive = asked === undefined ? target === g && /^(touchstart|touchmove|wheel|mousewheel)$/.test(type) : !!asked;
+    if (target === g) bridge.notice();
+    const map = listsOf(target);
+    const list = map.get(type) || [];
+    if (list.some((l) => l.fn === fn && l.capture === capture)) return;
+    const entry = { fn, capture, once, passive, removed: false };
+    map.set(type, [...list, entry]);
+    if (target === g) heard[type] = true;
+    if (signal) signal.addEventListener('abort', () => remove(target, type, fn, capture));
+  };
+  const remove = (target, type, fn, options) => {
+    const capture = options !== null && typeof options === 'object' ? !!options.capture : !!options;
+    type = String(type);
+    const map = lists.get(target);
+    const entry = map && (map.get(type) || []).find((l) => l.fn === fn && l.capture === capture);
+    // A new array: a dispatch that is running keeps its own
+    if (entry) { entry.removed = true; map.set(type, map.get(type).filter((l) => l !== entry)); }
+  };
+  const report = (e) => { if (typeof g.reportError === 'function') g.reportError(e); else console.error(String(e)); };
+  // Handlers of the window (window.onload, <body onload>): one of the listeners each, at the place where it was first set
+  const on = Object.create(null);
+  let bridge;
+  const current = (type) => {
+    const h = on[type];
+    if (!h) return null;
+    if (h.code === undefined) return h.value;
+    const code = h.code;
+    h.code = undefined;
+    try { h.value = bridge.compile(type, code); } catch (e) { report(e); }
+    return h.value;
+  };
+  const run = (target, event, h) => {
+    const fn = current(h.type);
+    if (typeof fn !== 'function') return;
+    // window.onerror gets the parts of the event, and says "handled" with true
+    if (h.type === 'error' && 'lineno' in event && 'colno' in event) { if (fn.call(target, event.message, event.filename, event.lineno, event.colno, event.error) === true) event.preventDefault(); }
+    else if (fn.call(target, event) === false) event.preventDefault();
+  };
+  const handlers = {
+    get(type) { bridge.notice(); return current(type); },
+    set(type, value, code) {
+      if (code === undefined) bridge.notice();
+      const h = on[type] || (on[type] = { type, value: null, code: undefined, entry: null });
+      h.value = value;
+      h.code = code;
+      const map = listsOf(g);
+      const list = map.get(type) || [];
+      if (value === null && code === undefined) {
+        if (h.entry) { h.entry.removed = true; map.set(type, list.filter((l) => l !== h.entry)); h.entry = null; }
+      } else if (!h.entry) {
+        h.entry = { fn: h, handler: h, capture: false, once: false, passive: false, removed: false };
+        map.set(type, [...list, h.entry]);
+        heard[type] = true;
+      }
+    },
+  };
+  // capture: true, false, or undefined for both
+  const call = (target, event, capture) => {
+    const map = lists.get(target);
+    for (const l of (map && map.get(event.type)) || []) {
+      if (event.__immediateStopped) return;
+      if (l.removed || (capture !== undefined && l.capture !== capture)) continue;
+      if (l.once) remove(target, event.type, l.fn, l.capture);
+      const outer = event.__passive, before = windowEvent.event;
+      if (l.passive) event.__passive = true;
+      windowEvent.event = event;
+      try {
+        if (l.handler) run(target, event, l.handler);
+        else if (typeof l.fn === 'function') l.fn.call(target, event);
+        else { const h = l.fn.handleEvent; if (typeof h !== 'function') throw new TypeError('EventListener.handleEvent is not a function'); h.call(l.fn, event); }
+      } catch (e) { if (l.handler) event.__threw = true; report(e); }
+      windowEvent.event = before;
+      if (l.passive) event.__passive = outer;
     }
+  };
+  const checked = (event) => {
+    if (event === null || typeof event !== 'object' || !('type' in event)) throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
+    if (event.__dispatching || event.__blank) throw new DOMException("Failed to execute 'dispatchEvent' on 'EventTarget': The event is " + (event.__blank ? 'not initialized.' : 'already being dispatched.'), 'InvalidStateError');
+    return event;
+  };
+  const dispatch = (target, event) => {
+    checked(event);
+    if (!event.isTrusted) event.isTrusted = false;
+    if (event.srcElement !== undefined || event.target === undefined || event.target === null) { try { event.target = target; } catch (e) { /* read-only */ } }
+    event.currentTarget = target;
+    event.eventPhase = 2;
+    event.__dispatching = true;
+    // As in browsers: capturing listeners first, also on the target itself
+    call(target, event, true);
+    if (!event.__stopped) call(target, event, false);
+    event.__dispatching = false;
+    event.currentTarget = null;
+    event.eventPhase = 0;
+    event.__stopped = event.__immediateStopped = false;
     return !event.defaultPrevented;
   };
-  // Events bubbling up from the document: listeners, then the on<type> property
-  globalThis.__orbisWindowEvent = (event) => {
-    event.currentTarget = globalThis;
-    globalThis.dispatchEvent(event);
-    const handler = globalThis['on' + event.type];
-    if (typeof handler === 'function') { try { if (handler.call(globalThis, event) === false) event.preventDefault(); } catch (e) { console.error(String(e && e.stack || e)); } }
+  class EventTarget {
+    addEventListener(type, callback, options) { if (arguments.length < 2) throw new TypeError("Failed to execute 'addEventListener' on 'EventTarget': 2 arguments required, but only " + arguments.length + ' present.'); add(this === undefined || this === null ? g : this, type, callback, options); }
+    removeEventListener(type, callback, options) { if (arguments.length < 2) throw new TypeError("Failed to execute 'removeEventListener' on 'EventTarget': 2 arguments required, but only " + arguments.length + ' present.'); remove(this === undefined || this === null ? g : this, type, callback, options); }
+    dispatchEvent(event) { return dispatch(this === undefined || this === null ? g : this, event); }
+  }
+  for (const k of ['addEventListener', 'removeEventListener', 'dispatchEvent']) Object.defineProperty(EventTarget.prototype, k, { enumerable: true });
+  Object.defineProperty(EventTarget.prototype, Symbol.toStringTag, { value: 'EventTarget', configurable: true });
+  if (!('EventTarget' in g)) Object.defineProperty(g, 'EventTarget', { value: EventTarget, writable: true, configurable: true, enumerable: false });
+  g.addEventListener = (...a) => EventTarget.prototype.addEventListener.apply(g, a);
+  g.removeEventListener = (...a) => EventTarget.prototype.removeEventListener.apply(g, a);
+  g.dispatchEvent = (event) => dispatch(g, event);
+  // An event of the document at the window: in the capturing phase, or after it bubbled up
+  // Its property "event" is window.event
+  const windowEvent = g.__orbisWindowEvent = (event, capture) => {
+    event.currentTarget = g;
+    if (capture === undefined) { event.eventPhase = 2; call(g, event, true); }
+    if (!event.__stopped || capture === undefined) call(g, event, capture === true);
   };
-  globalThis.__orbisWindowEvent.heard = heard;
-})();`, { filename: 'memora-prelude.js' });
+  Object.assign(g.__orbisWindowEvent, { heard, handlers, connect(b) { bridge = b; } });
+  // document.open()
+  g.__orbisWindowEvent.forget = () => {
+    for (const list of (lists.get(g) || new Map()).values()) for (const l of list) l.removed = true;
+    lists.delete(g);
+    for (const k in heard) delete heard[k];
+    for (const k in on) delete on[k];
+  };
+  // Whether a capturing listener waits there
+  g.__orbisWindowEvent.captures = (type) => { const map = lists.get(g); return !!map && (map.get(type) || []).some((l) => l.capture); };
+}`;
 
 let stealthScript: vm.Script | undefined;
 
 const SCRIPT_TIMEOUT_MS = 5000;
+const IMPORTER = '__orbisImportFrom';
 const SCRIPT_RUNNER_GLOBAL = '__memoraRunPageScripts__';
 const RUN_SCRIPTS = new vm.Script(`${SCRIPT_RUNNER_GLOBAL}()`, { filename: 'memora-script-runner.js' });
 
@@ -360,13 +435,28 @@ function installRejectionGuard(): void {
   process.on('unhandledRejection', (reason: any, promise: Promise<any>) => {
     const owner = hostPagePromises.get(promise) || contextPromiseProtos.get(Object.getPrototypeOf(promise)) || realmOf(reason);
     if (owner) {
-      owner.reportError('Uncaught (in promise)', reason);
+      if (owner.rejected(promise, reason)) owner.reportError('Uncaught (in promise)', reason);
       return;
     }
     // Not page work: keep Node's default (crash) unless the application handles rejections itself
     if (process.listenerCount('unhandledRejection') > 1) return;
     throw reason;
   });
+}
+
+const reportedRejections = new WeakMap<object, { page: V8Sandbox; reason: unknown }>();
+process.on('rejectionHandled', (promise: Promise<any>) => {
+  const known = reportedRejections.get(promise);
+  if (known) known.page.guard(() => (known.page.globals.dispatchEvent as any)?.(new (known.page.globals.PromiseRejectionEvent)('rejectionhandled', { promise, reason: known.reason })));
+});
+
+// The calls in progress, without those of the engine
+function pageStack(): string {
+  const { stackTraceLimit } = Error;
+  Error.stackTraceLimit = 40;
+  const { stack } = new Error();
+  Error.stackTraceLimit = stackTraceLimit;
+  return String(stack).replace(/^.*file:.*$/gm, '');
 }
 
 function formatLogArg(a: any): string {
@@ -384,10 +474,10 @@ for (const [Class, name, illegal] of [
   [PageWorker, 'Worker'], [PageSharedWorker, 'SharedWorker'],
 ] as Array<[Function, string, boolean?]>) nameApiClass(Class, name, illegal);
 
-const GLOBAL_THIS = new vm.Script('globalThis');
+const WINDOW_HANDLERS = [...GLOBAL_EVENTS, ...WINDOW_EVENTS];
 const NOTHING = new vm.Script('0', { filename: 'orbis-drain.js' });
 // Taken before page code can replace Promise
-const PROMISE_TOOLS = new vm.Script(`(() => {
+const PROMISE_TOOLS = `(() => {
   const P = Promise, done = P.resolve(), { then } = P.prototype, { call } = then;
   const run = call.bind(then, done);
   const indirect = eval;
@@ -396,10 +486,39 @@ const PROMISE_TOOLS = new vm.Script(`(() => {
     enqueue(fn) { run(() => { fn(); }); },
     evaluate(code) { indirect(code); },
   };
-})()`, { filename: 'orbis-promises.js' });
-const PROMISE_PROTO = new vm.Script('Promise.prototype');
-const OBJECT_PROTO = new vm.Script('Object.prototype');
-const REALM_INTRINSICS = new vm.Script(REALM_INTRINSICS_SOURCE);
+})()`;
+// What the engine needs from a new context, and the classes of a page that are written as page code. One script: each run of a
+// script has a cost of its own, and a function in it is compiled once per process, when it is first called
+const BOOT = new vm.Script(`({
+  global: globalThis,
+  promises: ${PROMISE_TOOLS},
+  promiseProto: Promise.prototype,
+  objectProto: Object.prototype,
+  intrinsics: ${REALM_INTRINSICS_SOURCE},
+  newPromise: (executor) => new Promise(executor),
+  events: ${EVENTS},
+  pageEvents: ${PAGE_EVENTS},
+  webClasses: ${WEB_CLASSES},
+  prelude: ${PRELUDE_SCRIPT},
+  history: ${PAGE_HISTORY},
+  historyGetter: (read) => Object.getOwnPropertyDescriptor({ get history() { return read(); } }, 'history'),
+  window: ${WINDOW_SCRIPT},
+})`, { filename: 'orbis-boot.js' });
+export interface SandboxBoot {
+  prelude(): void;
+  history(bridge: HistoryBridge): HistoryObjects;
+  historyGetter(read: () => any): PropertyDescriptor;
+  window(bridge: WindowBridge, navigator: object, globals: object): WindowControl;
+  global: any;
+  promises: { create(): { promise: Promise<any>; resolve(v: any): void; reject(e: any): void }; enqueue(fn: () => void): void; evaluate(code: string): void };
+  promiseProto: object;
+  objectProto: object;
+  intrinsics: RealmIntrinsics;
+  newPromise(executor: (resolve: (v: any) => void, reject: (e: any) => void) => void): Promise<any>;
+  events(): { classes: Record<string, any>; message(type: string, init: object): any };
+  pageEvents(Event: any): Record<string, any>;
+  webClasses(EventTarget: any, fetch: any, setTimeout: any): NonNullable<PageRealm['webParts']> & { classes: Record<string, any> };
+}
 
 export class V8Sandbox {
   private context: vm.Context;
@@ -407,8 +526,8 @@ export class V8Sandbox {
   // The object behind the page's globalThis. Defining a global here skips the vm module's slow property interceptors
   public get globals(): any { return this.context; }
   // globalThis as page code has it: another object than `globals`
-  private _globalThis?: any;
-  public get globalThis(): any { return (this._globalThis ??= GLOBAL_THIS.runInContext(this.context)); }
+  public get globalThis(): any { return this.boot.global; }
+  public readonly boot: SandboxBoot;
   private document: MemoraDocument;
   private url: URL;
   private pendingNavigation: string | null = null;
@@ -435,6 +554,7 @@ export class V8Sandbox {
   private consoleHook?: (type: string, args: any[]) => void;
   private env: SandboxEnv;
   private windowControl!: WindowControl;
+  private readonly windowHandlers: WindowHandlers;
   // Inside a call that has a time limit already
   private timed = false;
   private readonly resources = new Set<{ dispose(): void }>();
@@ -461,43 +581,43 @@ export class V8Sandbox {
 
     const self = this;
     // Assigning location records a navigation the page performs once the script returns
-    const navigate = (v: string) => {
-      try {
-        self.pendingNavigation = new URL(String(v), self.url).toString();
-        options.onNavigationRequested?.();
-      } catch {
-        // invalid URL: browsers throw, scripts usually don't care
-      }
+    const navigate = (v: string, what = "set the 'href' property on", replace = false) => {
+      if (self.disposed) return;
+      let to: URL;
+      try { to = new URL(v, (V8Sandbox.entered ?? self).baseUrl()); } catch { throw new DOMException(`Failed to ${what} 'Location': '${v}' is not a valid URL.`, 'SyntaxError'); }
+      if (to.protocol === 'javascript:') { self.runJavaScriptUrl(to.href); return; }
+      // To another place of the same document
+      if (to.href.includes('#') && to.href.split('#')[0] === self.url.href.split('#')[0]) { self.toFragment(to, replace); return; }
+      leave(to.href, replace || to.href === self.url.href ? 'replace' : undefined);
     };
-    const locationObj = {
-      get href(): string { return self.url.href; },
-      set href(v: string) { navigate(v); },
-      get origin(): string { return self.url.origin; },
-      get protocol(): string { return self.url.protocol; },
-      get host(): string { return self.url.host; },
-      get hostname(): string { return self.url.hostname; },
-      get port(): string { return self.url.port; },
-      get pathname(): string { return self.url.pathname; },
-      get search(): string { return self.url.search; },
-      get hash(): string { return self.url.hash; },
-      assign: (url: string) => navigate(url),
-      replace: (url: string) => navigate(url),
-      reload: () => navigate(self.url.href),
-      toString: () => self.url.href,
+    const leave = (url: string, mode?: 'replace' | 'none') => {
+      self.pendingNavigation = url;
+      self.pendingHistory = mode;
+      options.onNavigationRequested?.();
     };
 
     // userAgent, language(s), onLine, maxTouchPoints and geolocation are live accessors (installWindow)
+    this.performance = new PagePerformance(options.timing);
+    // Navigator.prototype: the page gets an object without members of its own, as in browsers
     const navigatorObj = {
       webdriver: false,
       hardwareConcurrency: 8,
       deviceMemory: 8,
       platform: 'Win32',
       cookieEnabled: true,
+      javaEnabled: (): boolean => false,
+      // The same in every browser (HTML Standard, NavigatorID)
+      appCodeName: 'Mozilla',
+      appName: 'Netscape',
+      product: 'Gecko',
+      ...(this.kind === 'page' ? { productSub: '20030107', vendorSub: '' } : {}),
       get onLine(): boolean { return !self.env.offline; },
       // Fire-and-forget POST: never delays load or settle
       sendBeacon: (url: string, body?: any): boolean => {
-        const target = new URL(String(url), self.url);
-        if (!/^https?:$/.test(target.protocol)) throw new TypeError(`Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).`);
+        const refused = (why: string) => self.realm.fault(new TypeError(`Failed to execute 'sendBeacon' on 'Navigator': ${why}`));
+        let target: URL;
+        try { target = new URL(String(url), self.url); } catch { throw refused('The URL argument is ill-formed or unsupported.'); }
+        if (!/^https?:$/.test(target.protocol)) throw refused('Beacons are only supported over HTTP(S).');
         rawFetch(target.href, { method: 'POST', body, keepalive: true, [BEACON]: true }).then((r: any) => r?.body?.cancel?.(), () => {});
         return true;
       },
@@ -514,16 +634,9 @@ export class V8Sandbox {
 
     const sandbox = {
       document: this.document,
-      location: locationObj,
       navigator: navigatorObj,
       screen: screenObj,
-      console: {
-        log: (...args: any[]) => this.log('log', args),
-        warn: (...args: any[]) => this.log('warn', args),
-        error: (...args: any[]) => this.log('error', args),
-        info: (...args: any[]) => this.log('info', args),
-        debug: (...args: any[]) => this.log('log', args),
-      },
+      console: createPageConsole((type, args) => this.log(type, args)),
       setTimeout: (fn: any, delay?: number, ...args: any[]) => this.addTimer(fn, delay, args, false),
       clearTimeout: (id: any) => this.clearTimer(id),
       setInterval: (fn: any, delay?: number, ...args: any[]) => this.addTimer(fn, delay, args, true),
@@ -533,8 +646,8 @@ export class V8Sandbox {
         this.microtask(fn);
       },
       crypto: this.pageCrypto(),
-      fetch: (input: any, init?: any) => this.toPagePromise(this.trackedFetch(
-        this.kind === 'page' ? (i, o) => serviceWorkerFetch(this.realm.host, i, o, () => rawFetch(i, o)) : rawFetch, input, init)),
+      fetch: (input: any, init?: any, ...from: any[]) => this.toPagePromise(this.trackedFetch(this.noted(
+        this.kind === 'page' ? (i, o) => serviceWorkerFetch(this.realm.host, i, o, () => rawFetch(i, o)) : rawFetch, from[0] === 'xmlhttprequest' ? from[0] : 'fetch'), input, init)),
       WebSocket: createPageWebSocketClass({
         open: (url, protocols) => {
           if (this.disposed) throw new DOMException('The page was unloaded', 'InvalidStateError');
@@ -551,51 +664,72 @@ export class V8Sandbox {
     };
     const rawFetch = options.fetch || ((input: any, init?: any) => fetch(input, init));
 
-    // Used once by the History object, then removed from the page's global scope
-    (sandbox as any).__orbisSetUrl = (u: string) => {
-      try {
-        self.url = new URL(String(u), self.url);
-        options.onUrlChange?.(self.url.href);
-      } catch {}
-    };
-
     installCodeGenGuard();
     // Promise callbacks of the page run in a queue of its own, at the end of each call into the page and within that call's
     // time limit. In the queue of the process, code after an await could run forever and nothing would stop it
     this.context = vm.createContext(sandbox, { microtaskMode: 'afterEvaluate' });
-    this.promises = PROMISE_TOOLS.runInContext(this.context);
+    this.boot = BOOT.runInContext(this.context) as SandboxBoot;
+    this.promises = this.boot.promises;
+    shareLazy(sandbox, this.boot.global);
     installRejectionGuard();
-    contextPromiseProtos.set(PROMISE_PROTO.runInContext(this.context), this);
-    contextObjectProtos.set(OBJECT_PROTO.runInContext(this.context), this);
+    contextPromiseProtos.set(this.boot.promiseProto, this);
+    contextObjectProtos.set(this.boot.objectProto, this);
     // Documents of a page are parsed into its realm; others (a document built by the embedding application) join one now
     this.realm = (document[REALM] as PageRealm | undefined) ?? new PageRealm();
     this.realm.attach({
-      intrinsics: REALM_INTRINSICS.runInContext(this.context),
+      intrinsics: this.boot.intrinsics,
       promise: host => this.toPagePromise(host),
-      track: (work, source) => this.track(work, !!source && this.optionalResponses.has(source)),
+      drainLater: () => this.drainLater(),
+      track: (work, source) => this.track(this.bodyOf(work, source), !!source && this.optionalResponses.has(source)),
       run: fn => this.guard(fn),
       enter: fn => this.enter(fn),
       report: err => this.reportError('Uncaught', err),
       host: this.createHost(rawFetch, options),
     });
+    let mutationHost: MutationHost | undefined;
+    this.realm.mutationHost = () => (mutationHost ??= this.mutationHost());
     if (!document[REALM]) this.realm.place(document);
     this.installPageClasses(sandbox);
     if (options.serviceWorkers !== false && serviceWorkersAvailable(this.realm.host.origin)) this.installServiceWorkers(navigatorObj);
     // window/self/top/parent aliases + window EventTarget, compiled once per process
-    PRELUDE_SCRIPT.runInContext(this.context);
+    (this.context as any).__orbisIsLazy = isLazy;
+    (this.context as any).__orbisIsList = (value: object) => this.realm.isList(value);
+    this.boot.prelude();
     const windowEvent = (this.context as any).__orbisWindowEvent;
     const { heard } = windowEvent;
+    this.windowHandlers = windowEvent.handlers;
     (document as any).__window = windowEvent;
     // Whether the window may have a listener: plain lookups that run no page code
-    (document as any).__windowHears = (type: string): boolean => {
-      if (heard[type]) return true;
-      const own = Object.getOwnPropertyDescriptor(this.context, `on${type}`);
-      return !!own && (!('value' in own) || typeof own.value === 'function');
-    };
+    const notice = this.kind === 'page' ? () => noticeBody(document, windowEvent.handlers) : () => {};
+    (document as any).__windowHears = (type: string): boolean => { notice(); return !!heard[type]; };
+    windowEvent.connect({
+      notice,
+      compile: (type: string, code: string) => document.inlineHandlerCompiler!(code, `on${type}`, type === 'error' ? ['event', 'source', 'lineno', 'colno', 'error'] : ['event'], [document]),
+    });
+    installGlobalHandlers(sandbox, this.globalThis, this.kind === 'page' ? WINDOW_HANDLERS : WORKER_EVENTS[this.kind], windowEvent.handlers);
     delete (this.context as any).__orbisWindowEvent;
-    WEB_APIS_SCRIPT.runInContext(this.context);
-    if (this.kind === 'page') this.installPostMessage();
-    this.windowControl = installWindow(this.context, {
+    this.forgetListeners = windowEvent.forget;
+    if (this.kind === 'page') replaceable(this.context, 'event', () => windowEvent.event);
+    this.session = options.history?.session ?? new SessionHistory(this);
+    this.setUrl = url => { self.url = url; options.onUrlChange?.(url.href); };
+    const makeHistory = this.createHistory(options, navigate, leave);
+    let shown: HistoryObjects | undefined;
+    this.shown = () => (shown ??= makeHistory());
+    if (this.kind === 'page') {
+      Object.defineProperty(sandbox, 'history', this.boot.historyGetter(() => this.shown().history));
+      defineLazy(this.context, { Location: () => this.shown().Location, History: () => this.shown().History }, true, true);
+    }
+    if (this.kind !== 'service') {
+      const { EventTarget, fetch, setTimeout } = this.context as any;
+      let parts: ReturnType<SandboxBoot['webClasses']> | undefined;
+      const make = () => (parts ??= this.boot.webClasses(EventTarget, fetch, setTimeout));
+      Object.defineProperty(this.realm, 'webParts', { get: make, configurable: true });
+      defineLazy(this.context, Object.fromEntries(WEB_CLASS_NAMES.map(name => [name, () => make().classes[name]])), true, true);
+    }
+    Object.defineProperty(sandbox, 'location', this.kind === 'page' ? { get: () => this.shown().location, set: v => { try { navigate(String(v)); } catch (err) { throw this.realm.fault(err); } }, configurable: true, enumerable: true } : { value: this.shown().location, writable: true, configurable: true, enumerable: true });
+    if (this.kind === 'page') this.installPostMessage(); else (sandbox as any).origin = this.url.protocol === 'data:' ? 'null' : this.realm.host.origin;
+    this.windowControl = this.boot.window({
+      page: this.kind === 'page',
       env: () => self.env,
       mq: (q: string) => evaluateMediaQuery(q, self.env),
       dialog: (type: DialogKind, message: string, defaultValue?: string) => {
@@ -607,7 +741,7 @@ export class V8Sandbox {
       },
       open: (url: string, target: string) => {
         let href: string;
-        try { href = new URL(url, self.url).href; } catch { throw new DOMException(`Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '${url}'.`, 'SyntaxError'); }
+        try { href = new URL(url, self.url).href; } catch { throw this.realm.fault(new DOMException(`Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '${url}'.`, 'SyntaxError')); }
         if (target === '_self' || target === '_top' || target === '_parent') {
           navigate(href);
           return href;
@@ -615,12 +749,12 @@ export class V8Sandbox {
         if (!options.onWindowOpen) return null;
         return options.onWindowOpen(href) ? href : null;
       },
-    }, navigatorObj);
+    }, navigatorObj, sandbox);
     this.applyEnvToRealm();
 
     // Lets the DOM run inline handlers like onclick="..." inside this page's context
-    this.document.inlineHandlerCompiler = (code: string) =>
-      vm.compileFunction(code, ['event'], { parsingContext: this.context });
+    this.document.inlineHandlerCompiler = (code, name = 'onclick', params = ['event'], scope = []) =>
+      Object.defineProperty(vm.compileFunction(code, params, { parsingContext: this.context, contextExtensions: scope }), 'name', { value: name, configurable: true });
 
     if (enableStealth) {
       try {
@@ -631,6 +765,105 @@ export class V8Sandbox {
     }
     // The stealth script replaces screen and redefines navigator.languages with constants
     this.windowControl.installAfterStealth();
+    Object.defineProperty(navigatorObj, Symbol.toStringTag, { value: this.kind === 'page' ? 'Navigator' : 'WorkerNavigator', configurable: true });
+    this.context.navigator = Object.create(navigatorObj);
+  }
+
+  // history and location (history.ts)
+  private readonly session: SessionHistory;
+  // Built when first read: most pages use neither
+  private readonly shown: () => HistoryObjects;
+  private readonly setUrl: (url: URL) => void;
+  private createHistory(options: SandboxOptions, navigate: (url: string, what?: string, replace?: boolean) => void, leave: (url: string, mode?: 'replace' | 'none') => void): () => HistoryObjects {
+    const { session } = this;
+    const nowhere = new URL('about:blank');
+    const reload = () => { if (shown()) leave(this.url.href, 'none'); };
+    const none: string[] = [];
+    let ancestors: string[] | undefined;
+    // Not for a document that was left, or whose frame was removed
+    const shown = () => !this.disposed && options.history?.shown?.() !== false;
+    const bridge: Omit<HistoryBridge, 'find' | 'own'> = {
+      url: () => (shown() ? this.url : nowhere).href,
+      read: part => (shown() ? this.url : nowhere)[part],
+      navigate: (url, what, replace) => { if (shown()) navigate(url, what, replace); },
+      write: (part, value) => {
+        if (!shown()) return;
+        if (part === 'hash') {
+          const to = new URL(this.url);
+          to.hash = value;
+          if (to.hash === this.url.hash) return;
+          // An empty one stays visible
+          if (!to.hash) to.href = `${to.href.split('#')[0]}#`;
+          this.toFragment(to);
+          return;
+        }
+        const to = withPart(this.url, part, value);
+        if (to) navigate(to.href);
+      },
+      reload,
+      ancestors: () => (shown() ? (ancestors ??= options.history?.ancestors?.() ?? []) : none),
+      active: () => { if (!shown()) throw new DOMException('May not use a History object associated with a Document that is not fully active', 'SecurityError'); },
+      length: () => session.tab.length,
+      state: () => this.state(),
+      scroll: mode => (mode ? (session.current.scroll = mode) : session.current.scroll),
+      change: (state, url, replace) => {
+        const copy = state !== null && /^(object|function|symbol)$/.test(typeof state) ? structuredClone(state) : state;
+        let to: URL | null = this.url;
+        if (url) try { to = new URL(url, this.baseUrl()); } catch { to = null; }
+        if (!to || !canRewrite(this.url, to)) throw new DOMException(`Failed to execute '${replace ? 'replaceState' : 'pushState'}' on 'History': A history state object with URL '${to?.href ?? url}' cannot be created in a document with origin '${originOf(this.url.href)}' and URL '${this.url.href}'.`, 'SecurityError');
+        session[replace ? 'replace' : 'push'](to.href, copy, session.current.document);
+        this.setUrl(new URL(to));
+      },
+      go: delta => {
+        if (!delta) { reload(); return; }
+        this.realm.host.task(() => {
+          if (options.history?.go) options.history.go(delta);
+          else for (const { entry } of session.tab.move(delta) ?? []) if (entry.document === session.current.document) this.showEntry(entry);
+        });
+      },
+    };
+    return () => {
+    const safe = Object.fromEntries(Object.entries(bridge).map(([key, fn]) => [key, (...args: any[]) => { try { return (fn as any)(...args); } catch (err) { throw this.realm.fault(err); } }]));
+    return installHistory(this.context, safe as unknown as typeof bridge, this.kind === 'page' ? this.boot.history : undefined);
+    };
+  }
+
+  private baseUrl(): string { return (this.document as any).baseURI || this.url.href; }
+
+  // history.state: the same object until the entry changes
+  private stateView?: { entry: HistoryEntry; value: any };
+  private state(): any {
+    const { current } = this.session;
+    if (this.stateView?.entry !== current) this.stateView = { entry: current, value: current.state !== null && typeof current.state === 'object' ? this.realm.adoptDeep(structuredClone(current.state)) : current.state };
+    return this.stateView.value;
+  }
+
+  // Another entry of this document: nothing is loaded
+  public showEntry(entry: HistoryEntry): void {
+    const from = this.url.href;
+    this.session.select(entry);
+    this.setUrl(new URL(entry.url));
+    this.moved(from, () => this.state());
+  }
+
+  // Goes to a place in the same document: the URL changes, "popstate" and "hashchange" follow, nothing is loaded
+  public toFragment(to: URL, replace = false): void {
+    const from = this.url.href;
+    if (to.href !== from) {
+      this.session[replace ? 'replace' : 'push'](to.href, null, this.session.current.document);
+      this.setUrl(new URL(to));
+    }
+    this.moved(from, () => null);
+    const target = to.hash.length > 1 ? this.document.querySelector(':target') : null;
+    if (target) revealTarget(target);
+  }
+
+  private moved(from: string, state: () => any): void {
+    const trusted = (event: any) => { event.isTrusted = true; };
+    this.guard(() => {
+      const later = this.shown().moved(state(), from, this.url.href, trusted);
+      if (later) this.realm.host.task(later);
+    });
   }
 
   private installServiceWorkers(navigator: object): void {
@@ -638,7 +871,7 @@ export class V8Sandbox {
     const classes = this.kind === 'service' ? { ...SERVICE_CLASSES, ...SERVICE_SCOPE_CLASSES } : SERVICE_CLASSES;
     const entries: Record<string, () => any> = { caches: () => realm.build(PageCacheStorage, []) };
     for (const [name, Host] of Object.entries(classes)) entries[name] = () => realm.expose(Host);
-    defineLazy(this.context, entries);
+    defineLazy(this.context, entries, true, true);
     if (this.kind !== 'page') return;
     let container: PageServiceWorkerContainer | undefined;
     Object.defineProperty(navigator, 'serviceWorker', { get: () => (container ??= realm.build(PageServiceWorkerContainer, [])), configurable: true, enumerable: true });
@@ -647,12 +880,14 @@ export class V8Sandbox {
 
   // window.postMessage
   private installPostMessage(): void {
-    this.context.postMessage = (message: any, target?: any, transfer?: any) => {
+    const { realm } = this;
+    this.context.postMessage = function (message: any, target?: any, transfer?: any) { try { required(arguments.length, 'postMessage', 'Window'); send(message, target, transfer); } catch (err) { throw realm.fault(err); } };
+    const send = (message: any, target?: any, transfer?: any) => {
       const options = target !== null && typeof target === 'object' ? target : { targetOrigin: target, transfer };
       const packed = pack(message, options.transfer);
       const { host } = this.realm;
       const wanted = String(options.targetOrigin ?? '/');
-      if (wanted !== '*' && wanted !== '/' && originOf(new URL(wanted).href) !== host.origin) return;
+      if (wanted !== '*' && wanted !== '/' && originOf(targetUrl(wanted)) !== host.origin) return;
       host.task(() => {
         const { data, ports } = openMessage(packed, this.realm);
         fireScope(this, 'message', { data, ports, origin: host.origin, lastEventId: '', source: this.globalThis });
@@ -664,7 +899,7 @@ export class V8Sandbox {
   private installPageClasses(globals: any): void {
     const { realm } = this;
     const entries: Record<string, () => any> = {
-      FormData: () => realm.expose(PageFormData),
+      FormData: () => { const Host = pageFormData(); nameApiClass(Host, 'FormData'); return realm.expose(Host); },
       DataTransfer: () => realm.expose(PageDataTransfer),
       MutationObserver: () => this.mutationObserverClass(),
       EventSource: () => realm.expose(PageEventSource),
@@ -676,20 +911,35 @@ export class V8Sandbox {
       indexedDB: () => realm.build(PageIDBFactory, []),
     };
     for (const [name, Host] of Object.entries(IDB_CLASSES)) entries[name] = () => realm.expose(Host);
-    for (const Host of [URL, URLSearchParams, Headers, Request, Response, AbortController, AbortSignal, Blob, File]) entries[Host.name] = () => realm.expose(Host as any);
+    // By name: see pageFormData()
+    for (const name of ['URL', 'URLSearchParams', 'Headers', 'Request', 'Response', 'AbortController', 'AbortSignal', 'Blob', 'File']) entries[name] = () => realm.expose((globalThis as any)[name]);
     let storage: ReturnType<typeof realm.facade> | undefined;
     const storages = () => (storage ??= realm.facade('Storage', this.localStorage, this.sessionStorage));
     entries.Storage = () => storages().Class;
-    entries.localStorage = () => storages().objects[0];
-    entries.sessionStorage = () => storages().objects[1];
-    defineLazy(globals, entries);
-    for (const name of ['location', 'navigator', 'screen', 'console', 'crypto']) Object.setPrototypeOf(globals[name], realm.objectProto);
+    entries.localStorage = () => storages().alias(storageView(storages().objects[0], this.localStorage), storages().objects[0]);
+    entries.sessionStorage = () => storages().alias(storageView(storages().objects[1], this.sessionStorage), storages().objects[1]);
+    defineLazy(globals, entries, true, true);
+    for (const name of ['navigator', 'screen', 'crypto']) Object.setPrototypeOf(globals[name], realm.objectProto);
+    Object.setPrototypeOf(globals.console, Object.create(realm.objectProto));
+    Object.defineProperty(globals, 'console', { enumerable: false });
     Object.setPrototypeOf(globals.crypto.subtle, realm.objectProto);
   }
 
   private applyEnvToRealm(): void {
     this.windowControl.zone(this.env.timezoneId, this.env.locale);
-    this.windowControl.touch(this.env.hasTouch);
+    this.setTouch(this.env.hasTouch);
+  }
+
+  // The handlers of touch events: pages tell a touch screen by them
+  private touch = false;
+  private setTouch(has: boolean): void {
+    if (has === this.touch) return;
+    this.touch = has;
+    const nodes = [this.realm.htmlProto('HTMLElement'), this.realm.htmlProto('SVGElement'), this.realm.dom('document')];
+    if (has) {
+      if (this.kind === 'page') installGlobalHandlers(this.context, this.globalThis, TOUCH_EVENTS, this.windowHandlers);
+      for (const proto of nodes) Object.defineProperties(proto, handlerMembers(TOUCH_EVENTS));
+    } else for (const type of TOUCH_EVENTS) for (const target of [this.context, ...nodes]) delete target[`on${type}`];
   }
 
   public getEnv(): SandboxEnv {
@@ -723,10 +973,21 @@ export class V8Sandbox {
     }
   }
 
+  // <a href="javascript:..."> and location = 'javascript:...'
+  public runJavaScriptUrl(url: string): void {
+    let code = url.slice('javascript:'.length);
+    try { code = decodeURIComponent(code); } catch { /* run as written */ }
+    this.realm.host.task(() => { this.guard(() => vm.runInContext(code, this.context, { filename: 'javascript-url.js', timeout: SCRIPT_TIMEOUT_MS })); });
+  }
+
+  public peekPendingNavigation(): string | null { return this.pendingNavigation; }
+
   public hasPendingNavigation(): boolean {
     return this.pendingNavigation !== null;
   }
 
+  // How the pending navigation enters the history; undefined: as a new entry
+  public pendingHistory?: 'replace' | 'none';
   public takePendingNavigation(): string | null {
     const nav = this.pendingNavigation;
     this.pendingNavigation = null;
@@ -775,7 +1036,7 @@ export class V8Sandbox {
     const runAll = () => {
       for (; next < scripts.length; next++) {
         const s = scripts[next];
-        const code = typeof s === 'string' ? s : s.code;
+        const code = this.withImports(typeof s === 'string' ? s : s.code, typeof s === 'string' ? undefined : s.filename);
         doc.currentScript = typeof s === 'string' ? null : s.element ?? null;
         try {
           vm.runInContext(code, this.context, typeof s !== 'string' && s.filename ? { filename: s.filename } : undefined);
@@ -800,6 +1061,29 @@ export class V8Sandbox {
     }
   }
 
+  // Those of the window
+  public forgetListeners!: () => void;
+  // window.performance
+  public readonly performance: PagePerformance;
+
+  // import() in ordinary scripts: vm has none, so they call the page's module loader. `from`: address of the script
+  public importFrom?: (from?: string) => (spec: any) => Promise<any>;
+  private readonly importers = new Map<string, (spec: any) => Promise<any>>();
+  private withImports(code: string, from?: string): string {
+    if (!this.importFrom || !/\bimport\s*\(/.test(code)) return code;
+    this.queued = true;
+    if (!(IMPORTER in this.context)) {
+      Object.defineProperty(this.context, IMPORTER, { value: (at: string) => {
+        let load = this.importers.get(at);
+        if (!load) this.importers.set(at, (load = this.importFrom!(at || undefined)));
+        return load;
+      }, enumerable: false });
+    }
+    const changed = replaceImports(code, `${IMPORTER}(${JSON.stringify(from ?? '')})`);
+    // Taken for an import() what is none: only code that still is valid counts
+    try { new vm.Script(changed); return changed; } catch { return code; }
+  }
+
   // Runs an inline script the page just inserted: right now, in the middle of the script that inserted it
   public runInserted(script: PageScript): void {
     if (this.disposed) return;
@@ -809,19 +1093,28 @@ export class V8Sandbox {
     try {
       // vm runs the page's waiting promise callbacks after a script, which is too early inside another one. eval does not,
       // but keeps let, const and class to itself, and var in strict code
-      const { code, filename } = script;
+      const { filename } = script;
+      const code = this.withImports(script.code, filename);
       this.guard(() => (this.timed && !/\b(let|const|class|use strict)\b/.test(code)
         ? this.promises.evaluate(code)
         : vm.runInContext(code, this.context, filename ? { filename } : undefined)));
     } finally { doc.currentScript = outer; }
   }
 
+  // The page whose code was called first. Addresses are relative to it, also when it uses the location of a frame
+  private static entered?: V8Sandbox;
   // Marks the time a call with its own limit runs: page code calling back into the engine needs no second one
   private limited<T>(fn: () => T): T {
     const outer = this.timed;
+    const { entered } = V8Sandbox;
     this.timed = true;
+    V8Sandbox.entered ??= this;
+    const running = runningRealm();
+    setRunningRealm(this.realm);
     try { return fn(); } finally {
       this.timed = outer;
+      setRunningRealm(running);
+      V8Sandbox.entered = entered;
       if (!outer && this.linked.size) this.drainLinked();
     }
   }
@@ -863,6 +1156,9 @@ export class V8Sandbox {
 
   // The nesting depth of messages the page sends itself while handling one (a scheduler working in slices)
   private taskDepth = 0;
+  // Tasks without a delay run in order: a timer set after one of them must not overtake it
+  private tasksAsked = 0;
+  private tasksRun = 0;
   private addTask(fn: () => void, tracked: boolean, delayMs: number): void {
     if (this.disposed) return;
     const depth = this.taskDepth + 1;
@@ -877,20 +1173,14 @@ export class V8Sandbox {
       // Its promise continuations run first: work they start counts by then
       if (counted) setImmediate(() => { this.pendingOps--; this.notify(); });
     };
-    if (delayMs > 0) setTimeout(run, delayMs).unref(); else setImmediate(run);
+    if (delayMs > 0) { setTimeout(run, delayMs).unref(); return; }
+    this.tasksAsked++;
+    setImmediate(() => { this.tasksRun++; run(); });
   }
 
   private mutationObserverClass(): any {
     const { observers } = this;
-    const host = {
-      microtask: (fn: () => void) => { if (!this.disposed) this.microtask(fn); },
-      task: (fn: () => void) => this.addTask(fn, false, 0),
-      call: (callback: Function, observer: PageMutationObserver, records: any[]) => {
-        if (this.disposed) return;
-        for (const r of adoptRecords(records, records[0].target)) this.realm.adopt(r);
-        try { callback.call(observer, this.realm.list(records), observer); } catch (err) { this.reportError('Uncaught', err); }
-      },
-    };
+    const host = this.realm.mutationHost!();
     const Host = class MutationObserver extends PageMutationObserver {
       constructor(callback: Function) { super(host, callback); observers.add(this); }
       public takeRecords() { const r = super.takeRecords(); return r.length ? adoptRecords(r, r[0].target) : r; }
@@ -898,11 +1188,24 @@ export class V8Sandbox {
     return this.realm.expose(Host);
   }
 
+  private mutationHost(): MutationHost {
+    return {
+      microtask: (fn: () => void) => { if (!this.disposed) this.microtask(fn); },
+      task: (fn: () => void) => this.addTask(fn, false, 0),
+      call: (callback: Function, observer: PageMutationObserver, records: any[]) => {
+        if (this.disposed) return;
+        for (const r of adoptRecords(records, records[0].target)) this.realm.adopt(r);
+        try { callback.call(observer, this.realm.array(records), observer); } catch (err) { this.reportError('Uncaught', err); }
+      },
+    };
+  }
+
   // Runs one classic script and the microtasks it queued; resolves when both are done
   public async runScriptElement(script: PageScript): Promise<void> {
     this.executeScriptElements([script]);
     this.document.currentScript = script.element ?? null;
-    await new Promise<void>(r => setImmediate(r));
+    // A tick asked for by a microtask comes after all microtasks and before any other task
+    await Promise.resolve().then(() => new Promise<void>(r => { process.nextTick(r); }));
     if (this.document.currentScript === script.element) this.document.currentScript = null;
   }
 
@@ -956,22 +1259,45 @@ export class V8Sandbox {
 
   // Host promises handed to page code: a chain the page builds on one (fetch(url).then(...)) would be a host
   // promise too, and its unhandled rejection would end the Node process instead of reaching the page console
-  private promises: { create(): { promise: Promise<any>; resolve(v: any): void; reject(e: any): void }; enqueue(fn: () => void): void; evaluate(code: string): void };
+  private promises: SandboxBoot['promises'];
   private toPagePromise(host: Promise<any>): Promise<any> {
+    this.queued = true;
     const { promise, resolve, reject } = this.promises.create();
-    host.then(v => { resolve(this.realm.adopt(v)); this.drain(); }, e => { reject(e); this.drain(); });
+    host.then(v => { resolve(this.realm.adopt(v)); this.drain(); }, e => { reject(this.realm.fault(e)); this.drain(); });
+    this.drainLater();
     return promise;
+  }
+  // Steps of Node's own async functions that page code called wait in the page's queue, one after the other
+  private drainRounds = 0;
+  private drainLater(): void {
+    this.queued = true;
+    const planned = this.drainRounds > 0;
+    this.drainRounds = 3;
+    const round = () => { if (!this.disposed) { this.drain(); if (--this.drainRounds > 0) setImmediate(round); } };
+    if (!planned) setImmediate(round);
   }
 
   private microtask(fn: () => void): void {
+    this.queued = true;
     this.promises.enqueue(() => { try { fn(); } catch (err) { this.reportError('Uncaught', err); } });
     this.drainSoon();
+  }
+
+  // Whether something outside of a call into the page may have put callbacks into its queue: a call empties the queue at its end.
+  // Most pages without requests never have such work, and looking for it costs a timer thread
+  private queued = false;
+  // The engine waits for a promise that page code made (a module with top-level await)
+  public usesModules(): void { this.queued = true; }
+  // A promise of the page that the engine settles
+  public newPromise(executor: (resolve: (v: any) => void, reject: (e: any) => void) => void): Promise<any> {
+    this.queued = true;
+    return this.boot.newPromise(executor);
   }
 
   // Runs the promise callbacks waiting in the page's queue. Calls into the page do so by themselves; this is for what the
   // engine settled or queued in between
   public drain(): void {
-    if (this.timed) return;
+    if (this.timed || (!this.queued && !this.linked.size)) return;
     try {
       this.limited(() => NOTHING.runInContext(this.context, { timeout: SCRIPT_TIMEOUT_MS }));
     } catch { this.terminated(); }
@@ -986,6 +1312,7 @@ export class V8Sandbox {
 
   // For host code waiting on a page value. `await` would leave its first step in the page's queue, which nobody runs then
   public settled(value: any): Promise<any> {
+    this.queued = true;
     if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return Promise.resolve(value);
     return new Promise((resolve, reject) => {
       this.enter(() => {
@@ -1001,7 +1328,9 @@ export class V8Sandbox {
   // Times page code ran into its time limit
   private overruns = 0;
   private terminated(): void {
+    this.queued = true;
     this.overruns++;
+    forgetReactions();
     counters.scriptsTerminated++;
     this.log('error', [`Script terminated after ${SCRIPT_TIMEOUT_MS}ms`]);
   }
@@ -1010,14 +1339,22 @@ export class V8Sandbox {
   private readonly linked = new Set<V8Sandbox>();
   public link(other: V8Sandbox): void {
     if (other === this) return;
+    this.queued = other.queued = true;
     this.linked.add(other);
     other.linked.add(this);
   }
+  // One round at a time: the others would otherwise start one for this window again, and so on
+  private static inRound = false;
   private drainLinked(): void {
-    for (const other of this.linked) {
-      if (other.disposed) this.linked.delete(other);
-      else if (!other.timed) { try { other.limited(() => NOTHING.runInContext(other.context, { timeout: SCRIPT_TIMEOUT_MS })); } catch { other.terminated(); } }
-    }
+    if (V8Sandbox.inRound || !this.linked.size) return;
+    V8Sandbox.inRound = true;
+    try {
+      // This window last: the others may have settled promises of it
+      for (const one of [...this.linked, this]) {
+        if (one.disposed) this.linked.delete(one);
+        else if (!one.timed) { try { one.limited(() => NOTHING.runInContext(one.context, { timeout: SCRIPT_TIMEOUT_MS })); } catch { one.terminated(); } }
+      }
+    } finally { V8Sandbox.inRound = false; }
   }
 
   // Calls page code from the engine: under the time limit, unless a call with one is running already. Errors are thrown
@@ -1032,12 +1369,49 @@ export class V8Sandbox {
     } catch {}
   }
 
+  // "unhandledrejection"; false when the page dealt with it
+  public rejected(promise: Promise<any>, reason: unknown): boolean {
+    const Class = this.globals.PromiseRejectionEvent;
+    if (this.disposed || typeof Class !== 'function' || contextPromiseProtos.get(Object.getPrototypeOf(promise)) !== this) return true;
+    // Dealt with by a listener of this event: no "rejectionhandled"
+    setImmediate(() => reportedRejections.set(promise, { page: this, reason }));
+    return this.tellWindow(() => new Class('unhandledrejection', { cancelable: true, promise, reason }));
+  }
+
+  // window.onerror and "error" listeners. False when the page dealt with it
+  private windowError(err: any): boolean {
+    const Class = this.globals.ErrorEvent;
+    if (typeof Class !== 'function') return true;
+    // A value without a stack: where the page reported it
+    const stack = typeof err?.stack === 'string' ? err.stack : pageStack();
+    const at = /(?:\(|at |@)((?:https?|file|blob|data):[^\s)]*?):(\d+):(\d+)/.exec(stack);
+    const message = `Uncaught ${err !== null && typeof err === 'object' && typeof err.message === 'string' ? `${err.name}: ${err.message}` : formatLogArg(err)}`;
+    return this.tellWindow(() => new Class('error', { cancelable: true, message, filename: at?.[1] ?? this.url.href, lineno: Number(at?.[2] ?? 0), colno: Number(at?.[3] ?? 0), error: err }));
+  }
+
+  // Dispatches an event at the window. False when a listener called preventDefault()
+  private telling = false;
+  private tellWindow(make: () => any): boolean {
+    if (this.telling) return true;
+    this.telling = true;
+    try {
+      let go = true;
+      this.enter(() => { const event = make(); event.isTrusted = true; go = this.globals.dispatchEvent(event); });
+      return go;
+    } catch { return true; } finally { this.telling = false; }
+  }
+
   public reportError(prefix: string, err: any): void {
+    if (!this.disposed && prefix === 'Uncaught' && (this.kind !== 'page' || !this.onError) && !this.windowError(err)) return;
     if (this.onError) { this.onError(String(err?.message ?? err), err); return; }
     this.log('error', [`${prefix} ${formatLogArg(err)}`]);
   }
 
   // ---- timers (ids are per page; every handle is unref'd and cleared on dispose)
+
+  // A page callback the engine runs once, counted like the page's own timers
+  public later(fn: () => void, ms: number): number { return this.addTimer(fn, ms, [], false); }
+  public cancel(id: any): void { this.clearTimer(id); }
 
   private addTimer(fn: any, delay: any, args: any[], repeat: boolean): number {
     if (this.disposed) return 0;
@@ -1067,7 +1441,9 @@ export class V8Sandbox {
         else if (this.overruns !== overruns) this.clearTimer(id);
       }
     };
-    const handle = repeat ? setInterval(run, Math.max(ms, 1)) : setTimeout(run, ms);
+    const before = this.tasksAsked;
+    const due = () => { if (this.tasksRun >= before) run(); else setImmediate(() => { if (this.timers.has(id)) run(); }); };
+    const handle = repeat ? setInterval(due, Math.max(ms, 1)) : setTimeout(due, ms);
     // Page timers never keep the Node process alive on their own (navigation / settle waits do)
     handle.unref();
     this.timers.set(id, { handle, tracked, optional });
@@ -1110,6 +1486,31 @@ export class V8Sandbox {
     });
     hostPagePromises.set(tracked, this);
     return tracked;
+  }
+
+  // Requests of page code as entries of performance: a request is over when its body is read, or when nobody reads it
+  private readonly requests = new WeakMap<object, (size?: number) => void>();
+  private noted(fetch: (input: any, init?: any) => Promise<any>, initiator: string): typeof fetch {
+    return async (input, init) => {
+      const start = performance.now();
+      let url = '';
+      try { url = new URL(String(input?.url ?? input), (this.document as any).baseURI || this.url).href; } catch { /* fetch() refuses it */ }
+      const note = (end: number, resp?: any, response?: number, size = 0) => {
+        if (!this.disposed) this.performance.request({ url, initiator, start, response, end, size, status: resp?.status ?? 0, headers: resp ? { 'timing-allow-origin': resp.headers?.get('timing-allow-origin') ?? '' } : {}, finalUrl: resp?.url || url });
+      };
+      let resp: any;
+      try { resp = await fetch(input, init); } catch (err) { if (!init?.signal?.aborted) note(performance.now()); throw err; }
+      const response = performance.now();
+      const unread = setTimeout(() => { if (this.requests.delete(resp)) note(response, resp, response); }, 100);
+      unread.unref();
+      this.requests.set(resp, size => { clearTimeout(unread); this.requests.delete(resp); note(performance.now(), resp, response, size); });
+      return resp;
+    };
+  }
+  private bodyOf<T>(work: Promise<T>, source?: object): Promise<T> {
+    const over = source && this.requests.get(source);
+    if (!over) return work;
+    return work.then(v => { over(typeof v === 'string' ? Buffer.byteLength(v) : (v as any)?.byteLength ?? (v as any)?.size); return v; }, err => { over(); throw err; });
   }
 
   private trackedFetch(rawFetch: (input: any, init?: any) => Promise<any>, input: any, init?: any): Promise<any> {
@@ -1261,6 +1662,11 @@ export class V8Sandbox {
   public get isDisposed(): boolean {
     return this.disposed;
   }
+}
+
+// [Replaceable] attributes of the window: what a page assigns takes their place
+export function replaceable(target: object, name: string, get: () => any): void {
+  Object.defineProperty(target, name, { get, set(value) { Object.defineProperty(target, name, { value, writable: true, configurable: true, enumerable: true }); }, configurable: true, enumerable: true });
 }
 
 function serializeV8Result(val: any): any {

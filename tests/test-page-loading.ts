@@ -88,6 +88,29 @@ await test('HTTP/2: parallel requests share one connection and are really concur
   server.close();
 });
 
+await test('a server that ends HTTP/2 connections (GOAWAY) is asked again over HTTP/1.1, except for a POST', async () => {
+  const seen: string[] = [];
+  const server = http2.createSecureServer({ ...tls, allowHTTP1: true });
+  server.on('session', session => { session.on('error', () => {}); });
+  server.on('request', (req: any, res: any) => {
+    seen.push(`${req.httpVersion} ${req.method} ${req.url}`);
+    if (req.httpVersion === '2.0' && req.url !== '/') { req.stream.on('error', () => {}); req.stream.session.goaway(http2.constants.NGHTTP2_HTTP_1_1_REQUIRED); req.stream.session.destroy(); return; }
+    res.writeHead(200, { 'content-type': req.url === '/' ? 'text/html' : 'text/plain' });
+    res.end(req.url === '/' ? '<p>x' : 'data');
+  });
+  const port = await listen(server);
+  const b = new MemoraBrowser({ network: { insecureTls: true } });
+  const p: any = b.newPage();
+  await p.goto(`https://127.0.0.1:${port}/`);
+  p.evaluate(`fetch('/a').then(r => r.text()).then(t => { window.got = t; }, e => { window.got = String(e); }); fetch('/b', { method: 'POST', body: 'x' }).then(() => { window.posted = true; }, () => { window.posted = false; });`);
+  await p.waitForIdle(3000);
+  assert.equal(p.evaluate('got').result.value, 'data');
+  assert.equal(p.evaluate('posted').result.value, false);
+  assert.ok(seen.includes('1.1 GET /a') && !seen.includes('1.1 POST /b'), seen.join());
+  await b.close();
+  server.close();
+});
+
 await test('HTTPS without HTTP/2: requests run on parallel connections', async () => {
   let active = 0, peak = 0;
   const server = https.createServer(tls, async (req, res) => {
@@ -258,10 +281,10 @@ await test('DOM members: fragments, templates, insertion, traversal, token lists
   assert.equal(out.walk, '12');
   assert.deepEqual(out.back, ['#text', 'B', '#comment', '#text', 'A', 'DIV']);
   assert.equal(out.comment, 'c');
-  assert.deepEqual(out.frag, ['<a>1</a>m<u></u><b>2</b>', 0]);
-  assert.equal(out.move, 'm<u></u><a>1</a><b>2</b>');
-  assert.equal(out.replace, 'mr<s></s><a>1</a><b>2</b>');
-  assert.equal(out.insert, '<em></em>mr<s></s><a>1</a><b>2</b>z');
+  assert.deepEqual(out.frag, ['<a>1</a><!--c-->m<u></u><b>2</b>', 0]);
+  assert.equal(out.move, '<!--c-->m<u></u><a>1</a><b>2</b>');
+  assert.equal(out.replace, '<!--c-->mr<s></s><a>1</a><b>2</b>');
+  assert.equal(out.insert, '<em></em><!--c-->mr<s></s><a>1</a><b>2</b>z');
   assert.deepEqual(out.template, ['<i>x</i>', 0]);
   assert.deepEqual(out.cls, ['a', 'c']);
   assert.equal(out.text, 'changed');
@@ -277,6 +300,280 @@ await test('nomodule scripts are skipped, inline and external; token lists are r
     '/legacy.js': `window.legacy = 'external'`,
   });
   assert.deepEqual(json('out'), ['undefined', 'a', 'b', 'undefined', true, false, ['a', 'b'], ['a', 'b']]);
+  assert.deepEqual(errors(), []);
+});
+
+await test('scripts run while the page is read: they see what is above them', async () => {
+  const { json, errors } = await load({
+    '/': `<!doctype html><head><script>var out = [document.body, document.readyState, document.scripts.length];</script><script src="/x.js"></script></head>
+      <body><p id="a"></p><script>out.push(document.getElementById('a').id, document.getElementById('b'), document.body.lastChild === document.currentScript);</script><p id="b"></p>
+      <script defer src="/d.js"></script><script type="module">out.push('module', !!document.getElementById('end'));</script><i id="end"></i></body>`,
+    '/x.js': `out.push('x', document.head.lastChild.src.endsWith('/x.js'), document.body);`,
+    '/d.js': `out.push('defer', document.readyState);`,
+  });
+  assert.deepEqual(json('out'), [null, 'loading', 1, 'x', true, null, 'a', null, true, 'defer', 'interactive', 'module', true]);
+  assert.deepEqual(errors(), []);
+});
+
+await test('document.write: into the page while it loads, with scripts, in order', async () => {
+  const { json, errors, p: page } = await load({
+    '/': `<body><div id="here"><script>
+        var out = [];
+        document.write('<b id="w">now</b><scr' + 'ipt>out.push("inner"); document.write("<i id=n></i>");</scr' + 'ipt>');
+        out.push(document.getElementById('w').textContent, !!document.getElementById('n'), document.getElementById('after'));
+        document.write('<scr' + 'ipt src="/w.js"></scr' + 'ipt><u id="u"></u>');
+        out.push(document.getElementById('u'));
+      </script><p id="after"></p></div><script>out.push('next', document.getElementById('here').querySelectorAll('b,i,u,p,s').length);</script></body>`,
+    '/w.js': `out.push('external'); document.write('<s></s>');`,
+  });
+  assert.deepEqual(json('out'), ['inner', 'now', true, null, null, 'external', 'next', 5]);
+  assert.deepEqual(json(`[...document.getElementById('here').children].map(e => e.localName).filter(n => n !== 'script')`), ['b', 'i', 's', 'u', 'p']);
+  assert.equal(page.document.readyState, 'complete');
+  assert.deepEqual(errors(), []);
+});
+
+await test('document.write: after the page has loaded it replaces the page; scripts from files cannot do that by accident', async () => {
+  const { json, p: page } = await load({
+    '/': `<body><p id="old"></p><script async src="/late.js"></script></body>`,
+    '/late.js': `document.write('<p id="bad"></p>'); window.ranLate = true;`,
+  });
+  assert.deepEqual(json(`[ranLate, !!document.getElementById('old'), document.getElementById('bad')]`), [true, true, null]);
+  page.evaluate(`window.onloadCount = 0; addEventListener('x', () => { window.heard = true; }); document.open(); document.write('<title>new</title><p id="new">text'); window.partly = document.getElementById('new').textContent;
+    document.write(' more</p><script>window.inNew = document.readyState; addEventListener("load", () => { window.onloadCount++; });</scr' + 'ipt>'); document.close(); dispatchEvent(new Event('x'));`);
+  await page.waitForIdle(2000);
+  assert.deepEqual(json(`[document.title, partly, document.getElementById('new').textContent, inNew, onloadCount, document.readyState, document.getElementById('old'), typeof heard]`), ['new', 'text', 'text more', 'loading', 1, 'complete', null, 'undefined']);
+});
+
+await test('document.write: an iframe written by the page, with a script and relative addresses', async () => {
+  const { json, errors } = await load({
+    '/': `<head><base href="/dir/"></head><body><iframe id="f"></iframe><script>
+        var loads = 0; const f = document.getElementById('f'), d = f.contentDocument;
+        d.open(); d.write('<body><p>in</p><script src="in.js"></scr' + 'ipt></body>'); d.close();
+        f.onload = () => { loads++; };
+      </script></body>`,
+    '/dir/in.js': `parent.fromFrame = document.querySelector('p').textContent;`,
+  });
+  assert.deepEqual(json(`[fromFrame, loads, f.contentDocument.body.children.length]`), ['in', 1, 2]);
+  assert.deepEqual(errors(), []);
+});
+
+await test('import() works in classic scripts, relative to the page or to the script file; a method named import stays as it is', async () => {
+  const { json, errors } = await load({
+    '/': `<body><script src="/dir/classic.js"></script><script>
+      var o = { import(x) { return 'method ' + x; } }, called = o.import(1), text = "import('no')";
+      import('./own.js').then(m => { window.fromPage = m.default; });
+      import('/missing.js').catch(e => { window.missing = e instanceof TypeError; });
+    </script></body>`,
+    '/dir/classic.js': `import('./own.js').then(m => { window.fromFile = m.default; });`,
+    '/dir/own.js': `export default 'of the file';`,
+    '/own.js': `export default 'of the page';`,
+  });
+  assert.deepEqual(json(`[called, text, fromPage, fromFile, missing]`), ['method 1', "import('no')", 'of the page', 'of the file', true]);
+  assert.deepEqual(errors(), []);
+});
+
+await test('performance: times count from the start of the page, with a navigation entry', async () => {
+  const { json, p: page } = await load({ '/': `<body><script>var early = performance.now(); requestAnimationFrame(t => { window.frame = t; });</script></body>` });
+  await page.waitForIdle(1000);
+  const [early, frame, type, order, legacy] = json(`(() => { const n = performance.getEntriesByType('navigation')[0], t = performance.timing;
+    return [early, frame, n.type, [n.startTime, n.responseStart, n.domInteractive, n.domContentLoadedEventEnd, n.loadEventStart, n.loadEventEnd], t.navigationStart <= t.responseStart && t.responseStart <= t.loadEventEnd && t.loadEventEnd <= Date.now()]; })()`);
+  assert.ok(early >= 0 && early < 10_000 && frame >= early, `${early} ${frame}`);
+  assert.equal(type, 'navigate');
+  assert.deepEqual(order, [...order].sort((a: number, b: number) => a - b));
+  assert.equal(legacy, true);
+});
+
+await test('Object.defineProperty(window, ...) with flags only keeps the value or getter', async () => {
+  const { json } = await load({ '/': `<body></body>` });
+  assert.deepEqual(json(`(() => {
+    window.kept = () => 1; Object.defineProperty(window, 'kept', { writable: false }); window.kept = 2;
+    window.two = 5; Object.defineProperties(window, { two: { writable: false }, three: { value: 3 } });
+    window.four = 4; Reflect.defineProperty(window, 'four', { writable: false });
+    Object.defineProperty(window, 'five', { get: () => 5, configurable: true }); Object.defineProperty(window, 'five', { enumerable: true });
+    const o = Object.defineProperty({}, 'x', { writable: true });
+    return [typeof kept, two, three, four, five, Object.keys(window).includes('five'), Object.getOwnPropertyDescriptor(o, 'x').value === undefined];
+  })()`), ['function', 5, 3, 4, 5, true, true]);
+});
+
+await test('repeated lookups answer from an index that follows every change', async () => {
+  const { json } = await load({ '/': `<body>${'<p class="a b"></p><i id="x"></i>'.repeat(20)}</body>` });
+  assert.deepEqual(json(`(() => {
+    const ask = () => { let r; for (let i = 0; i < 6; i++) r = [document.querySelectorAll('.a').length, document.querySelectorAll('#x').length, document.querySelectorAll('p').length, document.getElementById('x') === document.querySelectorAll('i')[0]]; return r; };
+    const out = [ask()];
+    document.querySelector('p').className = 'b'; out.push(ask());
+    document.querySelector('i').remove(); out.push(ask());
+    document.body.innerHTML = '<p class="a">'; out.push(ask());
+    return out;
+  })()`), [[20, 20, 20, true], [19, 20, 20, true], [19, 19, 20, true], [1, 0, 1, false]]);
+});
+
+await test('<base href> added, changed and removed by a script', async () => {
+  const { json } = await load({ '/': `<body><a href="x"></a></body>` });
+  assert.deepEqual(json(`(() => {
+    const a = document.querySelector('a'), path = () => new URL(a.href).pathname, out = [path()], b = document.createElement('base');
+    b.href = '/one/'; out.push(path()); document.head.append(b); out.push(path()); b.setAttribute('href', '/two/'); out.push(path()); b.remove(); out.push(path());
+    return out;
+  })()`), ['/x', '/x', '/one/x', '/two/x', '/x']);
+});
+
+await test('scripts wait for the stylesheets above them, and performance lists the requests', async () => {
+  const { json, p: page } = await load({
+    '/': `<head><link rel="stylesheet" href="/a.css"><script>var color = getComputedStyle(document.documentElement).color, sheet = !!document.querySelector('link').sheet;</script>
+      <script src="/b.js"></script></head><body><script>
+      fetch('/c.js').then(r => r.text()).then(() => { const x = new XMLHttpRequest(); x.open('GET', '/d.js'); x.onload = () => { window.seen = performance.getEntriesByType('resource').map(e => [e.initiatorType, new URL(e.name).pathname, e.decodedBodySize, e.responseStatus, e.responseEnd >= e.startTime]); }; x.send(); });
+    </script></body>`,
+    '/a.css': 'html { color: rgb(1, 2, 3) }', '/b.js': `var own = performance.getEntriesByName(document.currentScript.src)[0]?.initiatorType;`, '/c.js': '12345', '/d.js': '1',
+  });
+  await page.waitForIdle(1000);
+  assert.deepEqual(json(`[color, sheet, own]`), ['rgb(1, 2, 3)', true, 'script']);
+  assert.deepEqual(json(`seen`).sort(), [['fetch', '/c.js', 5, 200, true], ['link', '/a.css', 28, 200, true], ['script', '/b.js', 85, 200, true], ['xmlhttprequest', '/d.js', 1, 200, true]]);
+});
+
+await test('every node has listeners, and the methods can be taken from Node.prototype', async () => {
+  const { json } = await load({ '/': `<body>text</body>` });
+  assert.deepEqual(json(`(() => { const out = [], add = Node.prototype.addEventListener; for (const n of [document, document.body, document.body.firstChild, document.createDocumentFragment()]) { add.call(n, 'x', e => out.push(e.target === n)); n.dispatchEvent(new Event('x')); } return out; })()`), [true, true, true, true]);
+});
+
+await test('document.fonts knows the fonts of a stylesheet of another origin, whose rules are closed to the page', async () => {
+  const other = http.createServer((_, res) => { res.writeHead(200, { 'content-type': 'text/css' }); res.end('@font-face { font-family: Far; src: url(far.woff2) }'); });
+  await new Promise<void>(r => other.listen(0, '127.0.0.1', () => r()));
+  const { json, p: page } = await load({ '/': `<head><link rel="stylesheet" href="http://127.0.0.1:${(other.address() as any).port}/f.css"></head><body><script>
+    var closed = ''; try { document.styleSheets[0].cssRules; } catch (e) { closed = e.name; }
+    var check = document.fonts.check('16px Far'), loaded; document.fonts.load('16px Far').then(f => { loaded = f.length; }, e => { loaded = e.name; });
+  </script></body>` });
+  await page.waitForIdle(1000);
+  other.close();
+  const [closed, check, loaded] = json(`[closed, check, loaded]`);
+  assert.deepEqual([closed, check], ['SecurityError', false]);
+  assert.notEqual(loaded, 'SecurityError');
+});
+
+await test('animation frames and timers have ids of their own', async () => {
+  const { json, p: page } = await load({ '/': `<body><script>function status() { return 'own'; } var n = 0; setTimeout(() => {}, 1); var id = requestAnimationFrame(() => { n++; }); clearTimeout(id); cancelAnimationFrame(requestAnimationFrame(() => { n += 10; }));</script></body>` });
+  await page.waitForIdle(1000);
+  assert.deepEqual(json(`[id, n, status()]`), [1, 1, 'own']);
+});
+
+await test('what CSS says follows every kind of change, whatever the selectors ask for', async () => {
+  // Each step changes one thing; the answer after it must be the one of a page that was made that way from the start
+  const css = `[data-off] { display: none } [data-kind="b" i] { display: none } #gone { display: none } .off { display: none } .md\\:off { display: none }
+    .wrap :is(.x1, i) { display: none } .wrap > .y > :where(.z) { display: none } p:nth-child(2) { display: none } .first + .next { display: none } .box:has(.inner) { display: none }
+    .void:empty { display: none } body:not(.calm) .loud { display: none } [viewBox="0 0 1 1"] { display: none } a:link.l { display: none } .late { color: red }`;
+  const { json } = await load({ '/': `<!doctype html><style>${css}</style><body class="calm"><div id="t">t</div><div class="wrap" id="w"><div id="in"><b id="b">b</b></div></div><div id="list"><p>1</p></div><div class="box" id="box">b</div><div class="void" id="void"></div>
+    <div class="first" id="first">f</div><div id="after">a</div><div class="loud" id="loud">l</div><svg id="svg"></svg><a class="l" id="link">a</a>
+    <script>
+      var out = [], $ = id => document.getElementById(id), seen = el => el.getBoundingClientRect().height > 0 || el.checkVisibility();
+      // Asks before and after, so that the first answer is known when the change comes
+      function step(name, el, change, undo) { var a = seen(el); change(); var b = seen(el); undo && undo(); out.push([name, a, b, undo ? seen(el) : a]); }
+      var t = $('t'), b = $('b');
+      step('data', t, () => t.setAttribute('data-off', ''), () => t.removeAttribute('data-off'));
+      step('value', t, () => { t.dataset.kind = 'a'; seen(t); t.dataset.kind = 'B'; }, () => { t.dataset.kind = 'c'; });
+      step('class', t, () => t.classList.add('off'), () => { t.className = 'other'; });
+      step('escaped', t, () => { t.className = 'md:off'; }, () => { t.className = ''; });
+      step('id', b, () => { b.id = 'gone'; }, () => { b.id = 'b'; });
+      step('is', b, () => { b.className = 'x1'; }, () => { b.className = ''; });
+      step('parent', b, () => { b.className = 'z'; seen(b); $('in').className = 'y'; }, () => { $('in').className = ''; });
+      step('moved', t, () => { t.className = 'x1'; seen(t); $('w').append(t); }, () => { document.body.append(t); });
+      step('made', t, () => { var d = document.createElement('div'); d.className = 'wrap'; var k = document.createElement('div'); k.className = 'x1'; k.textContent = 'k'; d.append(k); seen(k); document.body.append(d); t = k; }, null);
+      out.push(['made inside', seen(t)]);
+      var p = $('list').firstChild;
+      step('sibling', p, () => $('list').prepend(document.createElement('p')), () => $('list').firstChild.remove());
+      step('next', $('after'), () => { $('after').className = 'next'; }, () => $('first').remove());
+      step('has', $('box'), () => { var i = document.createElement('u'); i.className = 'inner'; $('box').append(i); }, () => $('box').lastChild.remove());
+      step('empty', $('void'), () => $('void').append('text'), () => { $('void').textContent = ''; });
+      step('body', $('loud'), () => { document.body.className = ''; }, () => { document.body.className = 'calm'; });
+      step('svg', $('svg'), () => $('svg').setAttribute('viewBox', '0 0 1 1'), () => $('svg').removeAttribute('viewBox'));
+      step('link', $('link'), () => { $('link').href = '/x'; }, () => $('link').removeAttribute('href'));
+      var late = document.createElement('style');
+      step('later sheet', $('loud'), () => { $('loud').setAttribute('data-new', '1'); seen($('loud')); late.textContent = '[data-new] { display: none }'; document.head.append(late); }, () => late.remove());
+    </script>` });
+  const hides = (name: string) => [name, true, false, true];
+  assert.deepEqual(json('out'), [...['data', 'value', 'class', 'escaped', 'id', 'is', 'parent', 'moved'].map(hides), ['made', true, true, true], ['made inside', false],
+    ...['sibling', 'next', 'has'].map(hides), ['empty', false, true, false], ...['body', 'svg', 'link', 'later sheet'].map(hides)]);
+});
+
+await test('innerText is the text that is shown, and writing it makes line breaks', async () => {
+  const { json } = await load({ '/': `<style>.up { text-transform: uppercase } .no { display: none }</style><div id="a">one <b>two</b>  three<p class="up">four</p><span class="no">secret</span><script>1</script><table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table><pre>x  y</pre><textarea>typed</textarea></div><div id="b">old</div><p>before <i id="c">c</i> after</p>
+    <script>var t = document.getElementById('a').innerText, b = document.getElementById('b'), c = document.getElementById('c'), p = c.parentNode; b.innerText = 'x\\ny<'; c.outerText = 'new'; var none = document.querySelector('.no').innerText;</script>` });
+  assert.deepEqual(json('[t, b.innerHTML, p.innerHTML, p.childNodes.length, none]'), ['one two three\n\nFOUR\n\na\tb\nc\nx  y', 'x<br>y&lt;', 'before new after', 1, 'secret']);
+});
+
+await test('moveBefore keeps the focus and the document of a frame; custom elements are told', async () => {
+  const { json } = await load({ '/': `<div id="from"><input id="i"><iframe id="f" srcdoc="<p>in</p>"></iframe><x-one id="x"></x-one><x-two id="y"></x-two></div><div id="to"></div>
+    <script>
+      var log = [], $ = id => document.getElementById(id);
+      customElements.define('x-one', class extends HTMLElement { connectedCallback() { log.push('in 1'); } disconnectedCallback() { log.push('out 1'); } connectedMoveCallback() { log.push('moved 1'); } });
+      customElements.define('x-two', class extends HTMLElement { connectedCallback() { log.push('in 2'); } disconnectedCallback() { log.push('out 2'); } });
+      log.length = 0; $('i').focus(); var blurred = 0; $('i').onblur = () => blurred++;
+      var doc = $('f').contentDocument;
+      for (const id of ['i', 'f', 'x', 'y']) $('to').moveBefore($(id), $('to').firstChild);
+      var order = [...$('to').children].map(e => e.id).join(''), refused; try { $('to').moveBefore(document.createElement('b'), null); } catch (e) { refused = e.name; }
+    </script>` });
+  assert.deepEqual(json(`[order, log, document.activeElement.id, blurred, doc === $('f').contentDocument, refused]`), ['yxfi', ['moved 1', 'out 2', 'in 2'], 'i', 0, true, 'HierarchyRequestError']);
+});
+
+await test('members of nodes called on something else throw the TypeError of the page', async () => {
+  const { json } = await load({ '/': `<div id="d"></div><script>
+    var threw = f => { try { f(); return 'no error'; } catch (e) { return e instanceof TypeError; } }, get = (o, k) => Object.getOwnPropertyDescriptor(o, k).get;
+    var r = [threw(() => HTMLInputElement.prototype.value), threw(() => get(Node.prototype, 'firstChild').call({})), threw(() => Node.prototype.appendChild.call(null, d)), threw(() => d.appendChild()), threw(() => d.setAttribute('a')),
+      threw(() => get(HTMLElement.prototype, 'onclick').call({})), HTMLElement.prototype.onmouseenter === undefined, Object.keys(Node.prototype).includes('appendChild'), threw(() => { 'use strict'; Node.ELEMENT_NODE = 5; }), window.constructor === Window,
+      [window, new EventTarget(), d].every(t => { var asked = false; t.addEventListener('x', null, { get passive() { asked = true; } }); return asked; }), [window, document, document.body].every(t => { var e = new WheelEvent('wheel', { cancelable: true }); t.onwheel = null; t.addEventListener('wheel', e => e.preventDefault(), { once: true }); return t.dispatchEvent(e); })];
+  </script>` });
+  assert.deepEqual(json('r'), Array(12).fill(true));
+});
+
+await test('the load event of a script follows it at once, and tasks keep their order with timers', async () => {
+  const { json } = await load({ '/': `<body><script>
+      var log = [], done = () => log.length;
+      for (const n of [1, 2, 3]) { const s = document.createElement('script'); s.src = '/s' + n + '.js'; s.onload = () => { log.push('load ' + n, document.currentScript); setTimeout(() => log.push('timer'), 0); }; document.body.append(s); }
+      var d = document.createElement('details'), order = []; d.ontoggle = e => order.push(e.oldState + ' ' + e.newState); d.open = true; setTimeout(() => order.push('timer'), 0);
+    </script>`, '/s1.js': `log.push('run 1')`, '/s2.js': `log.push('run 2')`, '/s3.js': `log.push('run 3'); Promise.resolve().then(() => Promise.resolve()).then(() => log.push('micro 3'))` });
+  const log: any[] = json('log').filter((x: any) => x !== 'timer');
+  for (const n of [1, 2]) assert.deepEqual(log.slice(log.indexOf(`run ${n}`), log.indexOf(`run ${n}`) + 3), [`run ${n}`, `load ${n}`, null]);
+  assert.deepEqual(log.slice(log.indexOf('run 3'), log.indexOf('run 3') + 4), ['run 3', 'micro 3', 'load 3', null]);
+  assert.deepEqual(json('order'), ['closed open', 'timer']);
+});
+
+await test('of <details> with the same name one is open', async () => {
+  const { json } = await load({ '/': `<div id="w"><details name="a" id="d1" open></details><details name="a" id="d2" open></details><details name="a" id="d3"><p id="in">x</p></details><details name="b" id="d4" open></details></div>
+    <script>
+      var $ = id => document.getElementById(id), now = () => ['d1', 'd2', 'd3', 'd4'].map(id => +$(id).open).join(''), steps = [now()], events = [];
+      for (const d of document.querySelectorAll('details')) d.addEventListener('toggle', e => events.push(d.id + e.newState));
+      $('d2').setAttribute('open', ''); steps.push(now());
+      $('d4').name = 'a'; steps.push(now());
+      var late = document.createElement('details'); late.name = 'a'; late.open = true; $('w').append(late); steps.push(now() + +late.open);
+      location.hash = 'in'; steps.push(now());
+    </script>` });
+  assert.deepEqual(json('steps'), ['1001', '0101', '0100', '01000', '0010']);
+  assert.ok(json('events').includes('d3open') && json('events').includes('d2closed'));
+});
+
+await test('document.name finds images and objects, document.body can be replaced, submit() is replaced by the button', async () => {
+  const { json } = await load({ '/': `<head></head><body><img id="i1" name="n1"><img id="i2"><object id="o1"></object><iframe name="f1" id="f1"></iframe><iframe name="f2" id="f2"></iframe>
+    <form id="f" target="f1" action="/got"><input type="hidden" name="a" value="1"><button id="b">go</button></form>
+    <script>
+      var r = [document.i1 && document.i1 === document.n1, document.i2 === undefined, !!document.o1], threw; try { document.body = document.createElement('div'); } catch (e) { threw = e.name; }
+      var other = document.implementation.createHTMLDocument('t'), b = other.createElement('body'); other.body = b; r.push(other.body === b, other.querySelectorAll('body').length === 1, threw === 'HierarchyRequestError');
+      onload = () => { f.onclick = () => { f.submit(); f.target = 'f2'; }; document.getElementById('b').click(); };
+    </script>`, '/got': '<p>got</p>' });
+  assert.deepEqual(json('r'), Array(6).fill(true));
+  for (let i = 0; i < 40 && !json(`document.getElementById('f2').contentWindow.location.href.includes('/got')`); i++) await new Promise(r => setTimeout(r, 50));
+  assert.deepEqual(json(`['f1', 'f2'].map(id => document.getElementById(id).contentWindow.location.href.includes('/got?a=1'))`), [false, true]);
+});
+
+await test('videos have text tracks, and a canvas says that it has no drawing context', async () => {
+  const { json, errors } = await load({ '/': `<video id="v"><track id="a" kind="captions" srclang="en" label="En" default><track id="b"></video><canvas id="c"></canvas><script>
+      var log = [], t = v.textTracks[0], is = f => { try { f(); return false; } catch (e) { return e instanceof TypeError; } };
+      v.textTracks.onchange = () => log.push('change'); v.textTracks.onaddtrack = e => log.push('add ' + e.track.label);
+      var r = [v.textTracks === v.textTracks, v.textTracks.length, t.kind, t.label, t.language, t.mode, t.cues.length, v.textTracks[1].cues, a.track === t];
+      t.mode = 'hidden'; t.mode = 'bad';
+      var n = v.addTextTrack('metadata', 'M'); n.addCue(new VTTCue(5, 6, 'z')); n.addCue(new VTTCue(1, 2, 'y'));
+      r.push(t.mode, n.cues[0].text, n.cues.length, v.textTracks.length); b.remove();
+      r.push(v.textTracks.length, c.getContext('2d'), c.toDataURL(), is(() => new TextTrack()), is(() => v.addTextTrack('x')), is(() => c.getContext())); c.toBlob(x => log.push('blob ' + x));
+    </script>` });
+  await sleep(50);
+  assert.deepEqual(json('r'), [true, 2, 'captions', 'En', 'en', 'showing', 0, null, true, 'hidden', 'y', 2, 3, 2, null, 'data:,', true, true, true]);
+  assert.deepEqual(json('log').sort(), ['add M', 'blob null', 'change']);
   assert.deepEqual(errors(), []);
 });
 

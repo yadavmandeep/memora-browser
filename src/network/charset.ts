@@ -47,13 +47,19 @@ function declaredInMarkup(bytes: Uint8Array): string | null {
   return name?.startsWith('utf-16') ? 'utf-8' : name;
 }
 
+// Node 20 reads windows-1252 as latin1 (curly quotes and the euro sign become control characters), but not when streaming
+export function decodeAs(label: string, bytes: Uint8Array | ArrayBuffer): string {
+  const decoder = new TextDecoder(label);
+  return decoder.decode(bytes, { stream: true }) + decoder.decode();
+}
+
 export function decodeBytes(bytes: Uint8Array, encoding: string): string {
   // Node's own UTF-8 path is the fastest
   if (encoding === 'utf-8') {
     const start = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
     return Buffer.from(bytes.buffer, bytes.byteOffset + start, bytes.byteLength - start).toString('utf8');
   }
-  return new TextDecoder(encoding).decode(bytes);
+  return decodeAs(encoding, bytes);
 }
 
 export function decodeHtml(bytes: Uint8Array, contentType?: string): { text: string; charset: string } {
@@ -78,14 +84,25 @@ function tableOf(encoding: string): Map<string, number[]> {
   let table = tables.get(encoding);
   if (table) return table;
   tables.set(encoding, (table = new Map()));
-  const decoder = new TextDecoder(encoding);
   const add = (bytes: number[]) => {
-    const text = decoder.decode(new Uint8Array(bytes));
+    const text = decodeAs(encoding, new Uint8Array(bytes));
     if ([...text].length === 1 && text !== '\ufffd' && !table!.has(text)) table!.set(text, bytes);
   };
   for (let a = 0x80; a < 0x100; a++) add([a]);
   if (!/^(windows-|iso-8859|koi8|ibm866|macintosh|x-mac)/.test(encoding)) for (let a = 0x81; a < 0xff; a++) for (let b = 0x30; b < 0xff; b++) add([a, b]);
   return table;
+}
+
+function bytesOf(ch: string, table: Map<string, number[]>): number[] {
+  const code = ch.codePointAt(0)!;
+  return code < 0x80 ? [code] : table.get(ch) ?? [...`&#${code};`].map(c => c.charCodeAt(0));
+}
+// Form text that is sent as it is (text/plain and multipart forms), in the page's encoding
+export function encodeText(text: string, encoding: string): Buffer {
+  const name = encodingName(encoding) ?? 'utf-8';
+  if (/^utf-|^iso-2022/.test(name)) return Buffer.from(text);
+  const table = tableOf(name);
+  return Buffer.from([...text].flatMap(ch => bytesOf(ch, table)));
 }
 
 // Percent-encodes a form field in the page's encoding. Characters it does not have become &#N;, as in browsers
@@ -96,9 +113,7 @@ export function encodeFormComponent(text: string, encoding: string): string {
   const table = tableOf(name);
   let out = '';
   for (const ch of text) {
-    const code = ch.codePointAt(0)!;
-    const bytes = code < 0x80 ? [code] : table.get(ch) ?? [...`&#${code};`].map(c => c.charCodeAt(0));
-    for (const b of bytes) out += b === 0x20 ? '+' : (b < 0x80 && /[\w*.-]/.test(String.fromCharCode(b))) ? String.fromCharCode(b) : `%${b.toString(16).toUpperCase().padStart(2, '0')}`;
+    for (const b of bytesOf(ch, table)) out += b === 0x20 ? '+' : (b < 0x80 && /[\w*.-]/.test(String.fromCharCode(b))) ? String.fromCharCode(b) : `%${b.toString(16).toUpperCase().padStart(2, '0')}`;
   }
   return out;
 }

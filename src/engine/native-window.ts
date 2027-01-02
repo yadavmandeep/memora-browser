@@ -2,9 +2,9 @@
 // live viewport/scroll/screen/navigator values, matchMedia, geolocation, alert/confirm/prompt,
 // window.open, and Intl/Date honouring an emulated default locale and timezone.
 // Everything is created inside the page realm; the host bridge `h` is only reachable through closures.
-import vm from 'node:vm';
 
 export interface WindowBridge {
+  page: boolean;
   env(): {
     viewport: { width: number; height: number };
     screen: { width: number; height: number };
@@ -29,12 +29,13 @@ export interface WindowControl {
   installAfterStealth(): void;
   mediaChanged(): void;
   geoChanged(): void;
-  touch(has: boolean): void;
   fire(type: string): void;
   scrollBy(dx: number, dy: number): void;
 }
 
-const WINDOW_SCRIPT = new vm.Script(`(function installOrbisWindow(h, nav) {
+// Part of the boot script of a page (runtime/v8-sandbox.ts)
+export const WINDOW_SCRIPT = `(function installOrbisWindow(h, nav, own) {
+  // own: the object behind the global one, where a definition does not pass the interceptors of the vm module
   const g = globalThis;
   const st = { tz: null, locale: null };
   const mkEvent = (type, init) => {
@@ -44,14 +45,10 @@ const WINDOW_SCRIPT = new vm.Script(`(function installOrbisWindow(h, nav) {
     return ev;
   };
   const callHandler = (fn, thisArg, ev) => { try { typeof fn === 'function' ? fn.call(thisArg, ev) : fn && fn.handleEvent && fn.handleEvent(ev); } catch (e) { console.error(String(e && e.stack || e)); } };
-  // Window events: addEventListener listeners plus the on<type> property
-  const fireWindow = (ev) => {
-    if (typeof g.dispatchEvent === 'function') g.dispatchEvent(ev);
-    if (typeof g['on' + ev.type] === 'function') callHandler(g['on' + ev.type], g, ev);
-  };
+  const fireWindow = (ev) => { if (typeof g.dispatchEvent === 'function') g.dispatchEvent(ev); };
 
   // [Replaceable] attributes: a page assignment shadows the live value, as in browsers
-  const live = (name, get) => Object.defineProperty(g, name, {
+  const live = (name, get) => Object.defineProperty(own, name, {
     get, set(v) { Object.defineProperty(g, name, { value: v, writable: true, configurable: true, enumerable: true }); },
     configurable: true, enumerable: true,
   });
@@ -81,9 +78,9 @@ const WINDOW_SCRIPT = new vm.Script(`(function installOrbisWindow(h, nav) {
     if (a !== null && typeof a === 'object') return [Number(a.left ?? (rel ? 0 : sx)), Number(a.top ?? (rel ? 0 : sy))];
     return [Number(a) || 0, Number(b) || 0];
   };
-  g.scrollTo = function scrollTo(a, b) { const [x, y] = args(a, b, false); scrollToXY(x, y); };
-  g.scroll = g.scrollTo;
-  g.scrollBy = function scrollBy(a, b) { const [x, y] = args(a, b, true); scrollToXY(sx + x, sy + y); };
+  own.scrollTo = function scrollTo(a, b) { const [x, y] = args(a, b, false); scrollToXY(x, y); };
+  own.scroll = own.scrollTo;
+  own.scrollBy = function scrollBy(a, b) { const [x, y] = args(a, b, true); scrollToXY(sx + x, sy + y); };
 
   // matchMedia: matches is live; change listeners fire when emulation changes the result
   const watched = new Set();
@@ -99,8 +96,8 @@ const WINDOW_SCRIPT = new vm.Script(`(function installOrbisWindow(h, nav) {
     removeEventListener(type, f) { if (type === 'change') this._l.delete(f); }
     dispatchEvent(ev) { if (this._on) callHandler(this._on, this, ev); for (const f of [...this._l]) callHandler(f, this, ev); return !ev.defaultPrevented; }
   }
-  g.MediaQueryList = MediaQueryList;
-  g.matchMedia = function matchMedia(query) {
+  own.MediaQueryList = MediaQueryList;
+  own.matchMedia = function matchMedia(query) {
     if (arguments.length === 0) throw new TypeError("Failed to execute 'matchMedia' on 'Window': 1 argument required, but only 0 present.");
     return new MediaQueryList(query);
   };
@@ -109,6 +106,18 @@ const WINDOW_SCRIPT = new vm.Script(`(function installOrbisWindow(h, nav) {
   const navLive = (name, get) => Object.defineProperty(nav, name, { get, configurable: true, enumerable: true });
   navLive('userAgent', () => h.env().userAgent);
   navLive('appVersion', () => h.env().userAgent.replace(/^Mozilla\\//, ''));
+  // As the browser the user agent names says it
+  const engine = () => { const ua = h.env().userAgent; return /\\bGecko\\/|\\bFirefox\\//.test(ua) ? 'gecko' : /\\bChrom(e|ium)\\//.test(ua) ? 'chrome' : /\\bAppleWebKit\\//.test(ua) ? 'webkit' : ''; };
+  // Workers do not have these
+  if (h.page) {
+    navLive('vendor', () => ({ chrome: 'Google Inc.', webkit: 'Apple Computer, Inc.' })[engine()] || '');
+    navLive('vendorSub', () => '');
+    navLive('productSub', () => (engine() === 'gecko' ? '20100101' : '20030107'));
+    navLive('doNotTrack', () => (engine() === 'gecko' ? 'unspecified' : null));
+  }
+  navLive('product', () => 'Gecko');
+  navLive('appName', () => 'Netscape');
+  navLive('appCodeName', () => 'Mozilla');
   navLive('language', () => h.env().language);
   navLive('languages', () => Object.freeze([...h.env().languages]));
   navLive('maxTouchPoints', () => (h.env().hasTouch ? 5 : 0));
@@ -140,15 +149,15 @@ const WINDOW_SCRIPT = new vm.Script(`(function installOrbisWindow(h, nav) {
   navLive('geolocation', () => geolocation);
 
   // Dialogs: answered synchronously by the page's dialog policy
-  g.alert = function alert(message) { h.dialog('alert', arguments.length ? String(message) : ''); };
-  g.confirm = function confirm(message) { return !!h.dialog('confirm', arguments.length ? String(message) : ''); };
-  g.prompt = function prompt(message, defaultValue) {
+  own.alert = function alert(message) { h.dialog('alert', arguments.length ? String(message) : ''); };
+  own.confirm = function confirm(message) { return !!h.dialog('confirm', arguments.length ? String(message) : ''); };
+  own.prompt = function prompt(message, defaultValue) {
     const r = h.dialog('prompt', arguments.length ? String(message) : '', defaultValue === undefined ? '' : String(defaultValue));
     return r === null || r === undefined ? null : String(r);
   };
-  g.print = function print() {};
+  own.print = function print() {};
 
-  g.open = function open(url, target) {
+  own.open = function open(url, target) {
     const u = url === undefined || url === null || url === '' ? 'about:blank' : String(url);
     const t = target === undefined || target === null || target === '' ? '_blank' : String(target);
     const href = h.open(u, t);
@@ -366,23 +375,24 @@ const WINDOW_SCRIPT = new vm.Script(`(function installOrbisWindow(h, nav) {
     },
     installAfterStealth() {
       navLive('languages', () => Object.freeze([...h.env().languages]));
-      const screenObj = {};
-      const sLive = (name, get) => Object.defineProperty(screenObj, name, { get, enumerable: true, configurable: true });
-      sLive('width', () => h.env().screen.width);
-      sLive('height', () => h.env().screen.height);
-      sLive('availWidth', () => h.env().screenAvail.width);
-      sLive('availHeight', () => h.env().screenAvail.height);
-      sLive('availLeft', () => 0);
-      sLive('availTop', () => 0);
-      sLive('colorDepth', () => 24);
-      sLive('pixelDepth', () => 24);
       const orientation = {};
       Object.defineProperty(orientation, 'type', { get: () => (h.env().screen.height >= h.env().screen.width ? 'portrait-primary' : 'landscape-primary'), enumerable: true });
       Object.defineProperty(orientation, 'angle', { get: () => (h.env().isMobile && h.env().screen.width > h.env().screen.height ? 90 : 0), enumerable: true });
       orientation.addEventListener = () => {};
       orientation.removeEventListener = () => {};
-      sLive('orientation', () => orientation);
-      g.screen = screenObj;
+      const screenObj = { // Screen.prototype
+        get width() { return h.env().screen.width; },
+        get height() { return h.env().screen.height; },
+        get availWidth() { return h.env().screenAvail.width; },
+        get availHeight() { return h.env().screenAvail.height; },
+        get availLeft() { return 0; },
+        get availTop() { return 0; },
+        get colorDepth() { return 24; },
+        get pixelDepth() { return 24; },
+        get orientation() { return orientation; },
+      };
+      Object.defineProperty(screenObj, Symbol.toStringTag, { value: 'Screen', configurable: true });
+      own.screen = Object.create(screenObj);
     },
     mediaChanged() {
       for (const m of [...watched]) {
@@ -395,16 +405,7 @@ const WINDOW_SCRIPT = new vm.Script(`(function installOrbisWindow(h, nav) {
       }
     },
     geoChanged() { for (const w of watches.values()) report(w.ok, w.err); },
-    touch(has) {
-      if (has) { if (!('ontouchstart' in g)) g.ontouchstart = null; }
-      else delete g.ontouchstart;
-    },
     fire(type) { fireWindow(mkEvent(type, {})); },
     scrollBy(dx, dy) { scrollToXY(sx + dx, sy + dy); },
   };
-})`, { filename: 'orbis-window.js' });
-
-export function installWindow(context: vm.Context, bridge: WindowBridge, navigator: object): WindowControl {
-  const install = WINDOW_SCRIPT.runInContext(context);
-  return install(bridge, navigator) as WindowControl;
-}
+})`;

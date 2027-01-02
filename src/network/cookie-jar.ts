@@ -1,3 +1,5 @@
+import { isPublicSuffix } from './site.js';
+
 /**
  * ⬡ Orbis CookieJar — per-context cookie store.
  * Cookies are scoped like a browser does it (RFC 6265 subset): a cookie set by one site is only sent back
@@ -16,6 +18,35 @@ export interface StoredCookie {
   httpOnly: boolean;
   // Unix ms; undefined = session cookie
   expires?: number;
+  // Undefined: the site did not say, which browsers treat as 'lax'
+  sameSite?: SameSite;
+  // Unix ms
+  created?: number;
+}
+
+export type SameSite = 'strict' | 'lax' | 'none';
+
+export function parseSameSite(value: unknown): SameSite | undefined {
+  const v = String(value ?? '').toLowerCase();
+  return v === 'strict' || v === 'lax' || v === 'none' ? v : undefined;
+}
+
+// Where a request comes from, for SameSite. Without it a request counts as the user's own
+export interface CookieContext {
+  crossSite: boolean;
+  // The page in the tab changes, not a frame or something a page loads
+  navigation?: boolean;
+  method?: string;
+}
+
+// Chrome lets a new cookie without SameSite pass a cross-site POST navigation, for logins that come back with a form post
+const LAX_POST_MS = 120_000;
+
+function sentTo(c: StoredCookie, ctx: CookieContext | undefined): boolean {
+  // Unscoped cookies were set by the user of the library, for every site
+  if (!ctx?.crossSite || !c.domain || c.sameSite === 'none') return true;
+  if (c.sameSite === 'strict' || !ctx.navigation) return false;
+  return /^(GET|HEAD|OPTIONS|TRACE)$/.test(ctx.method ?? 'GET') || (!c.sameSite && Date.now() - (c.created ?? 0) < LAX_POST_MS);
 }
 
 export interface CookieScope {
@@ -88,7 +119,7 @@ export class CookieJar {
   }
 
   // Cookies that would be sent to `url` (all cookies when no URL is given)
-  public forUrl(url?: string): StoredCookie[] {
+  public forUrl(url?: string, ctx?: CookieContext): StoredCookie[] {
     const all = this.live();
     if (!url) return all;
     let u: URL;
@@ -100,7 +131,7 @@ export class CookieJar {
     const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     const secureOk = u.protocol === 'https:' || u.protocol === 'wss:' || host === 'localhost' || host === '127.0.0.1' || host === '::1';
     return all
-      .filter((c) => domainMatches(host, c.domain, c.hostOnly) && pathMatches(u.pathname || '/', c.path) && (!c.secure || secureOk))
+      .filter((c) => domainMatches(host, c.domain, c.hostOnly) && pathMatches(u.pathname || '/', c.path) && (!c.secure || secureOk) && sentTo(c, ctx))
       // Longer paths first, as browsers order them
       .sort((a, b) => b.path.length - a.path.length);
   }
@@ -122,6 +153,7 @@ export class CookieJar {
       secure: !!scope.secure,
       httpOnly: !!scope.httpOnly,
       expires: scope.expires,
+      created: Date.now(),
     };
     // Replacing a cookie: drop any same-name cookie for the same scope (and legacy unscoped duplicates)
     for (const [k, old] of this.cookies) {
@@ -141,6 +173,8 @@ export class CookieJar {
       secure: !!cookie.secure,
       httpOnly: !!cookie.httpOnly,
       expires: typeof cookie.expires === 'number' ? cookie.expires : undefined,
+      sameSite: parseSameSite(cookie.sameSite),
+      created: cookie.created ?? Date.now(),
     };
     for (const [k, old] of this.cookies) {
       if (old.name === c.name && old.domain === c.domain && old.path === c.path) this.cookies.delete(k);
@@ -202,6 +236,8 @@ export class CookieJar {
           secure: !!c.secure,
           httpOnly: !!c.httpOnly,
           expires: typeof c.expires === 'number' ? c.expires : undefined,
+          sameSite: parseSameSite(c.sameSite),
+          created: c.created,
         };
         this.cookies.set(key(sc), sc);
       }
@@ -212,23 +248,23 @@ export class CookieJar {
   }
 
   // Cookie header for a request to `url` (every cookie when no URL is given, as before 0.2.0)
-  public getCookieHeader(url?: string): string {
-    return this.forUrl(url).map((c) => `${c.name}=${c.value}`).join('; ');
+  public getCookieHeader(url?: string, ctx?: CookieContext): string {
+    return this.forUrl(url, ctx).map((c) => `${c.name}=${c.value}`).join('; ');
   }
 
   // document.cookie (read): cookies `url` would receive, minus HttpOnly ones (scripts never see those)
-  public scriptCookieString(url: string): string {
-    return this.forUrl(url).filter((c) => !c.httpOnly).map((c) => `${c.name}=${c.value}`).join('; ');
+  public scriptCookieString(url: string, ctx?: CookieContext): string {
+    return this.forUrl(url, ctx).filter((c) => !c.httpOnly).map((c) => `${c.name}=${c.value}`).join('; ');
   }
 
   // document.cookie = "..." : one Set-Cookie-style line, with the limits browsers put on scripts
-  public setFromScript(line: string, url: string): void {
-    this.storeSetCookies({ 'set-cookie': [String(line)] }, url, { fromScript: true });
+  public setFromScript(line: string, url: string, ctx?: CookieContext): void {
+    this.storeSetCookies({ 'set-cookie': [String(line)] }, url, { fromScript: true, ctx });
   }
 
   // Stores Set-Cookie headers of a response from `url`. fromScript (document.cookie): HttpOnly can't be
   // set, an existing HttpOnly cookie can't be replaced or deleted, Secure only from a secure origin.
-  public storeSetCookies(headers: { getSetCookie?(): string[] } | any, url?: string, opts: { fromScript?: boolean } = {}): void {
+  public storeSetCookies(headers: { getSetCookie?(): string[] } | any, url?: string, opts: { fromScript?: boolean; ctx?: CookieContext } = {}): void {
     const lines: string[] = typeof headers?.getSetCookie === 'function'
       ? headers.getSetCookie()
       : Array.isArray(headers?.['set-cookie'])
@@ -252,6 +288,7 @@ export class CookieJar {
       let httpOnly = false;
       let expires: number | undefined;
       let maxAge: number | undefined;
+      let sameSite: SameSite | undefined;
       for (const part of attrParts) {
         const i = part.indexOf('=');
         const k = (i < 0 ? part : part.slice(0, i)).trim().toLowerCase();
@@ -260,6 +297,7 @@ export class CookieJar {
         else if (k === 'path') path = v;
         else if (k === 'secure') secure = true;
         else if (k === 'httponly') httpOnly = true;
+        else if (k === 'samesite') sameSite = parseSameSite(v);
         else if (k === 'max-age' && /^-?\d+$/.test(v)) maxAge = Number(v);
         else if (k === 'expires') {
           const t = Date.parse(v);
@@ -267,20 +305,26 @@ export class CookieJar {
         }
       }
       if (maxAge !== undefined) expires = now + maxAge * 1000;
+      // What browsers refuse: SameSite=None without Secure, and SameSite cookies of what another site embeds
+      if (sameSite === 'none' && !secure) continue;
+      if (opts.ctx?.crossSite && !opts.ctx.navigation && sameSite !== 'none') continue;
 
       let hostOnly = true;
       if (host) {
         if (domain) {
           // A site may only set cookies for itself or a parent domain, never for another site
           if (!domainMatches(host, domain, false) || isIpLiteral(host) && host !== domain) continue;
-          hostOnly = false;
+          // Domain=com or Domain=github.io would reach the sites of others
+          const everyones = isPublicSuffix(domain);
+          if (everyones && domain !== host) continue;
+          hostOnly = everyones;
         } else {
           domain = host;
         }
       }
       if (!path || !path.startsWith('/')) path = url ? defaultPath(url) : '/';
 
-      const c: StoredCookie = { name, value, domain, hostOnly, path, secure, httpOnly, expires };
+      const c: StoredCookie = { name, value, domain, hostOnly, path, secure, httpOnly, expires, sameSite, created: now };
       if (opts.fromScript) {
         if (httpOnly) continue;
         if (secure && !isSecureOrigin(url)) continue;
